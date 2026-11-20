@@ -1,6 +1,5 @@
 use std::{
     cmp::{Ordering, max},
-    fmt,
     hash::{Hash, Hasher},
     iter::ExactSizeIterator,
     ops::{Range, RangeInclusive},
@@ -10,6 +9,13 @@ use std::{
 #[derive(Clone, Default, PartialEq, Eq, Hash)]
 pub struct CharacterSet {
     ranges: Vec<Range<u32>>,
+}
+
+/// A borrowed [`CharacterSet`].
+#[derive(PartialEq, Eq, Hash)]
+#[repr(transparent)]
+pub struct CharacterSlice {
+    ranges: [Range<u32>],
 }
 
 /// The id of a state in an [`Nfa`], its index in [`Nfa::states`].
@@ -217,7 +223,7 @@ impl CharacterSet {
 
     #[must_use]
     #[allow(clippy::should_implement_trait)]
-    pub fn add(mut self, other: &Self) -> Self {
+    pub fn add(mut self, other: &CharacterSlice) -> Self {
         let mut index = 0;
         for range in &other.ranges {
             index = self.add_int_range(index, range.start, range.end);
@@ -225,7 +231,7 @@ impl CharacterSet {
         self
     }
 
-    pub fn assign(&mut self, other: &Self) {
+    pub fn assign(&mut self, other: &CharacterSlice) {
         self.ranges.clear();
         self.ranges.extend_from_slice(&other.ranges);
     }
@@ -259,33 +265,6 @@ impl CharacterSet {
         }
         self.ranges.push(start..end);
         i
-    }
-
-    #[must_use]
-    pub fn does_intersect(&self, other: &Self) -> bool {
-        self.first_overlap(other).is_some()
-    }
-
-    /// The indices of the first range in `self` and the first range in `other` that overlap.
-    fn first_overlap(&self, other: &Self) -> Option<(usize, usize)> {
-        let mut left_index = 0;
-        let mut right_index = 0;
-        while let (Some(left), Some(right)) =
-            (self.ranges.get(left_index), other.ranges.get(right_index))
-        {
-            if left.end <= right.start {
-                // [ L ]
-                //     [ R ]
-                left_index += 1;
-            } else if left.start >= right.end {
-                //     [ L ]
-                // [ R ]
-                right_index += 1;
-            } else {
-                return Some((left_index, right_index));
-            }
-        }
-        None
     }
 
     /// Get the set of characters that are present in both this set
@@ -375,6 +354,82 @@ impl CharacterSet {
         self.remove_intersection(&mut other);
         self.add(&other)
     }
+}
+
+impl Ord for CharacterSet {
+    fn cmp(&self, other: &Self) -> Ordering {
+        (**self).cmp(&**other)
+    }
+}
+
+impl PartialOrd for CharacterSet {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl std::fmt::Debug for CharacterSet {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        (**self).fmt(f)
+    }
+}
+
+impl CharacterSlice {
+    const fn new(ranges: &[Range<u32>]) -> &Self {
+        // SAFETY: `CharacterSlice` is a transparent `[Range<u32>]`.
+        unsafe { &*(std::ptr::from_ref(ranges) as *const Self) }
+    }
+
+    /// How many characters the set has.
+    #[must_use]
+    pub fn char_count(&self) -> usize {
+        self.ranges.iter().map(ExactSizeIterator::len).sum()
+    }
+
+    /// Orders two sets with the same number of characters, like [`Ord`].
+    fn cmp_ranges(&self, other: &Self) -> Ordering {
+        for (left_range, right_range) in self.ranges.iter().zip(other.ranges.iter()) {
+            let cmp = left_range.len().cmp(&right_range.len());
+            if cmp != Ordering::Equal {
+                return cmp;
+            }
+
+            for (left, right) in left_range.clone().zip(right_range.clone()) {
+                let cmp = left.cmp(&right);
+                if cmp != Ordering::Equal {
+                    return cmp;
+                }
+            }
+        }
+        Ordering::Equal
+    }
+
+    #[must_use]
+    pub fn does_intersect(&self, other: &Self) -> bool {
+        self.first_overlap(other).is_some()
+    }
+
+    /// The indices of the first range in `self` and the first range in `other` that overlap.
+    fn first_overlap(&self, other: &Self) -> Option<(usize, usize)> {
+        let mut left_index = 0;
+        let mut right_index = 0;
+        while let (Some(left), Some(right)) =
+            (self.ranges.get(left_index), other.ranges.get(right_index))
+        {
+            if left.end <= right.start {
+                // [ L ]
+                //     [ R ]
+                left_index += 1;
+            } else if left.start >= right.end {
+                //     [ L ]
+                // [ R ]
+                right_index += 1;
+            } else {
+                return Some((left_index, right_index));
+            }
+        }
+        None
+    }
 
     pub fn char_codes(&self) -> impl Iterator<Item = u32> + '_ {
         self.ranges.iter().flat_map(Clone::clone)
@@ -405,9 +460,9 @@ impl CharacterSet {
     /// Get a reduced list of character ranges, assuming that a given
     /// set of characters can be safely ignored.
     #[must_use]
-    pub fn simplify_ignoring(&self, ruled_out_characters: &Self) -> Self {
+    pub fn simplify_ignoring(&self, ruled_out_characters: &Self) -> CharacterSet {
         let mut prev_range: Option<Range<u32>> = None;
-        Self {
+        CharacterSet {
             ranges: self
                 .ranges
                 .iter()
@@ -460,45 +515,48 @@ impl CharacterSet {
     }
 }
 
-impl Ord for CharacterSet {
-    fn cmp(&self, other: &Self) -> Ordering {
-        let count_cmp = self
-            .ranges
-            .iter()
-            .map(ExactSizeIterator::len)
-            .sum::<usize>()
-            .cmp(&other.ranges.iter().map(ExactSizeIterator::len).sum());
-        if count_cmp != Ordering::Equal {
-            return count_cmp;
-        }
+impl std::ops::Deref for CharacterSet {
+    type Target = CharacterSlice;
 
-        for (left_range, right_range) in self.ranges.iter().zip(other.ranges.iter()) {
-            let cmp = left_range.len().cmp(&right_range.len());
-            if cmp != Ordering::Equal {
-                return cmp;
-            }
-
-            for (left, right) in left_range.clone().zip(right_range.clone()) {
-                let cmp = left.cmp(&right);
-                if cmp != Ordering::Equal {
-                    return cmp;
-                }
-            }
-        }
-        Ordering::Equal
+    fn deref(&self) -> &CharacterSlice {
+        CharacterSlice::new(&self.ranges)
     }
 }
 
-impl PartialOrd for CharacterSet {
+impl std::borrow::Borrow<CharacterSlice> for CharacterSet {
+    fn borrow(&self) -> &CharacterSlice {
+        self
+    }
+}
+
+impl ToOwned for CharacterSlice {
+    type Owned = CharacterSet;
+
+    fn to_owned(&self) -> CharacterSet {
+        CharacterSet {
+            ranges: self.ranges.to_vec(),
+        }
+    }
+}
+
+impl Ord for CharacterSlice {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.char_count()
+            .cmp(&other.char_count())
+            .then_with(|| self.cmp_ranges(other))
+    }
+}
+
+impl PartialOrd for CharacterSlice {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
         Some(self.cmp(other))
     }
 }
 
-impl fmt::Debug for CharacterSet {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+impl std::fmt::Debug for CharacterSlice {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         write!(f, "CharacterSet [")?;
-        let mut set = self.clone();
+        let mut set = self.to_owned();
         if self.contains(char::MAX) {
             write!(f, "^ ")?;
             set = set.negate();
@@ -532,8 +590,8 @@ impl Nfa {
     }
 }
 
-impl fmt::Debug for Nfa {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+impl std::fmt::Debug for Nfa {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         writeln!(f, "Nfa {{ states: {{")?;
         for (i, state) in self.states.iter().enumerate() {
             writeln!(f, "  {i}: {state:?},")?;
