@@ -178,6 +178,7 @@ pub fn build_tables(
         &mut parse_table,
         &token_conflict_map,
         &lex_tables.tokens_lexed_with_separators,
+        lexical_grammar.variables.len(),
     );
     parse_table
         .action_lists
@@ -560,14 +561,27 @@ fn mark_fragile_tokens(
     parse_table: &mut ParseTable,
     token_conflict_map: &TokenConflictMap,
     tokens_lexed_with_separators: &TokenSet,
+    token_count: usize,
 ) {
-    let mut valid_terminal_indices = Vec::new();
+    // Bit `i` of token `j`'s row is set if token `i` overlaps token `j`.
+    let row_words = token_count.div_ceil(64);
+    let mut overlapping_tokens = vec![0u64; token_count * row_words];
+    for i in 0..token_count {
+        for j in 0..token_count {
+            if token_conflict_map.does_overlap(i, j) {
+                overlapping_tokens[j * row_words + i / 64] |= 1 << (i % 64);
+            }
+        }
+    }
+
+    let mut valid_terminals = vec![0u64; row_words];
     let symbol_lists = &parse_table.symbol_lists;
     for state in &mut parse_table.states {
-        valid_terminal_indices.clear();
+        valid_terminals.fill(0);
         for token in state.terminal_entries.keys(symbol_lists) {
             if let SymbolView::Terminal(index) = token.view() {
-                valid_terminal_indices.push(index);
+                let index = usize::from(index);
+                valid_terminals[index / 64] |= 1 << (index % 64);
             }
         }
         for (token, id) in state.terminal_entries.iter_mut(symbol_lists) {
@@ -578,11 +592,9 @@ fn mark_fragile_tokens(
                     id.set_reusable(false);
                     continue;
                 }
-                for &i in &valid_terminal_indices {
-                    if token_conflict_map.does_overlap(usize::from(i), usize::from(index)) {
-                        id.set_reusable(false);
-                        break;
-                    }
+                let row = &overlapping_tokens[usize::from(index) * row_words..][..row_words];
+                if row.iter().zip(&valid_terminals).any(|(o, v)| o & v != 0) {
+                    id.set_reusable(false);
                 }
             }
         }
