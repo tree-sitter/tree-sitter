@@ -49,6 +49,8 @@ pub fn build_lex_table(
     let empty_tokens = EmptyTokens::new(lexical_grammar);
 
     let mut parse_state_ids_by_token_set = Vec::<(TokenSet, Vec<ParseStateId>)>::new();
+    // A token set that was seen before goes to the group that took it before.
+    let mut group_ids_by_token_set = FxHashMap::<TokenSet, usize>::default();
     for (i, state) in parse_table.states.iter().enumerate() {
         let tokens = state
             .terminal_entries
@@ -71,24 +73,29 @@ pub fn build_lex_table(
             })
             .collect();
 
-        let mut did_merge = false;
-        for entry in &mut parse_state_ids_by_token_set {
-            if merge_token_set(
-                &mut entry.0,
-                &tokens,
-                &empty_tokens,
-                token_conflict_map,
-                coincident_token_index,
-            ) {
-                did_merge = true;
-                entry.1.push(i as u32);
-                break;
-            }
+        if let Some(&group_id) = group_ids_by_token_set.get(&tokens) {
+            parse_state_ids_by_token_set[group_id].1.push(i as u32);
+            continue;
         }
 
-        if !did_merge {
-            parse_state_ids_by_token_set.push((tokens, vec![i as u32]));
-        }
+        let group_id = if let Some(group_id) =
+            parse_state_ids_by_token_set.iter_mut().position(|entry| {
+                merge_token_set(
+                    &mut entry.0,
+                    &tokens,
+                    &empty_tokens,
+                    token_conflict_map,
+                    coincident_token_index,
+                )
+            }) {
+            parse_state_ids_by_token_set[group_id].1.push(i as u32);
+            group_id
+        } else {
+            let group_id = parse_state_ids_by_token_set.len();
+            parse_state_ids_by_token_set.push((tokens.clone(), vec![i as u32]));
+            group_id
+        };
+        group_ids_by_token_set.insert(tokens, group_id);
     }
 
     let mut builder = LexTableBuilder::new(lexical_grammar, &mut char_sets);
