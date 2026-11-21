@@ -1,4 +1,7 @@
-use std::hash::{BuildHasher as _, Hash};
+use std::{
+    hash::{BuildHasher as _, Hash},
+    num::NonZeroU32,
+};
 
 use hashbrown::{HashTable, hash_table};
 use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
@@ -81,6 +84,34 @@ pub struct ParseItemSetBuilder<'a> {
     end_of_input_additions: Vec<Vec<EndOfInputAddition<'a>>>,
     /// Scratch for [`Self::transitive_closure`].
     closure_scratch: ClosureEntries<'a>,
+    /// Scratch for [`Self::transitive_closure`].
+    expansions: Vec<Expansion>,
+    /// The position of each non-terminal in `expansions`, if it has one.
+    expansion_positions: Vec<Option<NonMaxU32>>,
+}
+
+/// A `u32` other than `u32::MAX`. It's stored as its complement, so that `Option<NonMaxU32>` is as
+/// small as a `u32`.
+#[derive(Clone, Copy)]
+struct NonMaxU32(NonZeroU32);
+
+impl NonMaxU32 {
+    /// `value`, unless it's `u32::MAX`.
+    fn new(value: u32) -> Option<Self> {
+        NonZeroU32::new(!value).map(Self)
+    }
+
+    const fn get(self) -> u32 {
+        !self.0.get()
+    }
+}
+
+/// A non-terminal that a closure's kernel items have next, with what can follow it there.
+#[derive(Clone, Copy)]
+struct Expansion {
+    non_terminal: NonTerminalIndex,
+    following_tokens: LookaheadSetId,
+    following_reserved_tokens: ReservedWordSetId,
 }
 
 /// Where a non-terminal can match nothing. Only the start rule can have an empty production
@@ -365,6 +396,8 @@ impl<'a> ParseItemSetBuilder<'a> {
             transitive_closure_additions: Vec::new(),
             end_of_input_additions: Vec::new(),
             closure_scratch: ClosureEntries::default(),
+            expansions: Vec::new(),
+            expansion_positions: vec![None; syntax_grammar.variables.len()],
         };
 
         // For each grammar symbol, populate the FIRST and LAST sets: the set of
@@ -708,6 +741,38 @@ impl<'a> ParseItemSetBuilder<'a> {
             }
         }
 
+        // Each non-terminal is expanded once, with the tokens that can follow it in any of the
+        // kernel's items: unions and maxes don't depend on the order they're taken in.
+        let mut expansions = std::mem::take(&mut self.expansions);
+        for &Expansion {
+            non_terminal,
+            following_tokens,
+            following_reserved_tokens,
+        } in &expansions
+        {
+            self.expansion_positions[usize::from(non_terminal)] = None;
+            for addition in &self.transitive_closure_additions[usize::from(non_terminal)] {
+                let e = self.closure_scratch.addition_entry(addition);
+                e.lookaheads = self
+                    .lookaheads
+                    .union(e.lookaheads, addition.info.lookaheads);
+
+                if addition.info.contains_word {
+                    e.following_reserved_word_set = e
+                        .following_reserved_word_set
+                        .max(addition.info.reserved_lookaheads);
+                }
+
+                if addition.info.propagates_lookaheads {
+                    e.lookaheads = self.lookaheads.union(e.lookaheads, following_tokens);
+                    e.following_reserved_word_set =
+                        e.following_reserved_word_set.max(following_reserved_tokens);
+                }
+            }
+        }
+        expansions.clear();
+        self.expansions = expansions;
+
         self.closure_scratch.take_item_set()
     }
 
@@ -753,29 +818,33 @@ impl<'a> ParseItemSetBuilder<'a> {
                     (entry.lookaheads, entry.following_reserved_word_set)
                 };
 
-            // Use the pre-computed *additions* to expand the non-terminal.
-            for addition in &self.transitive_closure_additions[usize::from(index)] {
-                let e = self.closure_scratch.addition_entry(addition);
-                e.lookaheads = self
+            // Reserved words only follow along with the word token.
+            let following_reserved_tokens = if let Some(word_token) = self.syntax_grammar.word_token
+                && self.lookaheads.get(following_tokens).contains(word_token)
+            {
+                following_reserved_tokens
+            } else {
+                ReservedWordSetId::default()
+            };
+
+            // The non-terminal is expanded once the whole kernel has been seen, by
+            // `transitive_closure`, with the tokens from every item that has it next.
+            let position = &mut self.expansion_positions[usize::from(index)];
+            if let Some(position) = *position {
+                let expansion = &mut self.expansions[position.get() as usize];
+                expansion.following_tokens = self
                     .lookaheads
-                    .union(e.lookaheads, addition.info.lookaheads);
-
-                if addition.info.contains_word {
-                    e.following_reserved_word_set = e
-                        .following_reserved_word_set
-                        .max(addition.info.reserved_lookaheads);
-                }
-
-                if addition.info.propagates_lookaheads {
-                    e.lookaheads = self.lookaheads.union(e.lookaheads, following_tokens);
-
-                    if let Some(word_token) = self.syntax_grammar.word_token
-                        && self.lookaheads.get(following_tokens).contains(word_token)
-                    {
-                        e.following_reserved_word_set =
-                            e.following_reserved_word_set.max(following_reserved_tokens);
-                    }
-                }
+                    .union(expansion.following_tokens, following_tokens);
+                expansion.following_reserved_tokens = expansion
+                    .following_reserved_tokens
+                    .max(following_reserved_tokens);
+            } else {
+                *position = NonMaxU32::new(self.expansions.len() as u32);
+                self.expansions.push(Expansion {
+                    non_terminal: index,
+                    following_tokens,
+                    following_reserved_tokens,
+                });
             }
 
             let end_of_input_additions = &self.end_of_input_additions[usize::from(index)];
