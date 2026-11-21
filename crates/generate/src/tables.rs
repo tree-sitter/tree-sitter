@@ -1,7 +1,7 @@
 use std::{collections::BTreeMap, hash::BuildHasher as _};
 
 use super::{
-    nfa::CharacterSet,
+    nfa::CharacterSetId,
     rules::{Alias, Symbol, TokenSet},
     strpool::StrId,
 };
@@ -603,11 +603,11 @@ pub struct AdvanceAction {
     pub in_main_token: bool,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LexState {
     pub accept_action: Option<Symbol>,
     pub eof_action: Option<AdvanceAction>,
-    pub advance_actions: Vec<(CharacterSet, AdvanceAction)>,
+    pub advance_actions: Vec<(CharacterSetId, AdvanceAction)>,
 }
 
 #[derive(Debug, PartialEq, Eq, Default)]

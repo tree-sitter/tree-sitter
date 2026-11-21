@@ -26,7 +26,7 @@ use self::{
 use crate::{
     Diagnostic, OptLevel,
     grammars::{InlinedProductionMap, LexicalGrammar, SyntaxGrammar},
-    nfa::{CharacterSet, NfaCursor},
+    nfa::{CharacterSet, CharacterSetPool, NfaCursor},
     node_types::VariableInfo,
     rules::{AliasMap, Symbol, SymbolView, TerminalIndex, TokenSet},
     strpool::StrPool,
@@ -38,6 +38,7 @@ pub struct Tables {
     pub main_lex_table: LexTable,
     pub keyword_lex_table: LexTable,
     pub large_character_sets: Vec<(Option<Symbol>, CharacterSet)>,
+    pub char_sets: CharacterSetPool,
 }
 
 /// Gives each of a grammar's symbols a position. Positions follow `Symbol` order:
@@ -202,6 +203,7 @@ pub fn build_tables(
         main_lex_table: lex_tables.main_lex_table,
         keyword_lex_table: lex_tables.keyword_lex_table,
         large_character_sets: lex_tables.large_character_sets,
+        char_sets: lex_tables.char_sets,
     })
 }
 
@@ -459,7 +461,7 @@ fn identify_keywords(
         .enumerate()
         .filter_map(|(i, variable)| {
             cursor.reset(vec![variable.start_state]);
-            if all_chars_are_alphabetical(&cursor)
+            if all_chars_are_alphabetical(&cursor, &lexical_grammar.nfa.char_sets)
                 && token_conflict_map.does_match_same_string(i, word_token_index)
                 && !token_conflict_map.does_match_different_string(i, word_token_index)
             {
@@ -685,12 +687,15 @@ fn report_state_info<'a>(
     }
 }
 
-fn all_chars_are_alphabetical(cursor: &NfaCursor) -> bool {
+fn all_chars_are_alphabetical(cursor: &NfaCursor, char_sets: &CharacterSetPool) -> bool {
     cursor.transition_chars().all(|(chars, is_sep)| {
         if is_sep {
             true
         } else {
-            chars.chars().all(|c| c.is_alphabetic() || c == '_')
+            char_sets
+                .get(chars)
+                .chars()
+                .all(|c| c.is_alphabetic() || c == '_')
         }
     })
 }

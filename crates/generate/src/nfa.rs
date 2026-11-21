@@ -1,9 +1,12 @@
 use std::{
     cmp::{Ordering, max},
-    hash::{Hash, Hasher},
+    hash::{BuildHasher as _, Hash, Hasher},
     iter::ExactSizeIterator,
     ops::{Range, RangeInclusive},
 };
+
+use hashbrown::{HashTable, hash_table};
+use rustc_hash::{FxBuildHasher, FxHashMap};
 
 /// A set of characters represented as a vector of ranges.
 #[derive(Clone, Default, PartialEq, Eq, Hash)]
@@ -16,6 +19,46 @@ pub struct CharacterSet {
 #[repr(transparent)]
 pub struct CharacterSlice {
     ranges: [Range<u32>],
+}
+
+/// The id of a set in a [`CharacterSetPool`]. Ids are canonical: two ids from the same pool are
+/// equal exactly when their sets are.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct CharacterSetId(u32);
+
+impl CharacterSetId {
+    /// The empty set, which every pool has.
+    pub const EMPTY: Self = Self(0);
+}
+
+/// One set's slice of [`CharacterSetPool::ranges`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CharacterSetSpan {
+    start: u32,
+    end: u32,
+    /// How many characters the set has.
+    char_count: u32,
+    /// The set's lowest character and one past its highest. Both are 0 for the empty set.
+    low: u32,
+    high: u32,
+    /// The set's hash.
+    hash: u64,
+}
+
+/// Character sets, each distinct one stored once under a [`CharacterSetId`]. Splitting and
+/// joining sets by id is memoized.
+#[derive(Clone)]
+pub struct CharacterSetPool {
+    /// The ranges of every distinct set, concatenated in intern order.
+    ranges: Vec<Range<u32>>,
+    /// Each set's slice of `ranges`, indexed by id.
+    spans: Vec<CharacterSetSpan>,
+    /// The ids of every distinct set.
+    ids: HashTable<CharacterSetId>,
+    /// [`Self::split`]'s results, keyed with the smaller id first.
+    split_memo: FxHashMap<(CharacterSetId, CharacterSetId), [CharacterSetId; 3]>,
+    /// [`Self::union`]'s results, keyed with the smaller id first.
+    union_memo: FxHashMap<(CharacterSetId, CharacterSetId), CharacterSetId>,
 }
 
 /// The id of a state in an [`Nfa`], its index in [`Nfa::states`].
@@ -56,7 +99,7 @@ impl Hash for NfaStateId {
 #[derive(Debug, PartialEq, Eq)]
 pub enum NfaState {
     Advance {
-        chars: CharacterSet,
+        chars: CharacterSetId,
         state_id: NfaStateId,
         is_sep: bool,
         precedence: i32,
@@ -73,6 +116,8 @@ pub enum NfaState {
 #[derive(PartialEq, Eq, Default)]
 pub struct Nfa {
     pub states: Vec<NfaState>,
+    /// The character sets of the [`NfaState::Advance`] states.
+    pub char_sets: CharacterSetPool,
 }
 
 #[derive(Debug)]
@@ -87,7 +132,7 @@ pub struct NfaCursor<'a> {
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct NfaTransition {
-    pub characters: CharacterSet,
+    pub characters: CharacterSetId,
     pub is_separator: bool,
     pub precedence: i32,
     pub states: Vec<NfaStateId>,
@@ -386,6 +431,87 @@ impl CharacterSlice {
         self.ranges.iter().map(ExactSizeIterator::len).sum()
     }
 
+    /// The characters only in `self`, the characters only in `other`, and the characters in both.
+    fn split(&self, other: &Self) -> [CharacterSet; 3] {
+        let mut left_only = Vec::new();
+        let mut right_only = Vec::new();
+        let mut both = Vec::new();
+        let mut left_ranges = self.ranges.iter();
+        let mut right_ranges = other.ranges.iter();
+        let mut left = left_ranges.next().cloned();
+        let mut right = right_ranges.next().cloned();
+        while let (Some(l), Some(r)) = (&mut left, &mut right) {
+            if l.end <= r.start {
+                left_only.push(l.clone());
+                left = left_ranges.next().cloned();
+            } else if r.end <= l.start {
+                right_only.push(r.clone());
+                right = right_ranges.next().cloned();
+            } else {
+                if l.start < r.start {
+                    left_only.push(l.start..r.start);
+                    l.start = r.start;
+                } else if r.start < l.start {
+                    right_only.push(r.start..l.start);
+                    r.start = l.start;
+                }
+                let end = l.end.min(r.end);
+                both.push(l.start..end);
+                l.start = end;
+                r.start = end;
+                if l.start == l.end {
+                    left = left_ranges.next().cloned();
+                }
+                if r.start == r.end {
+                    right = right_ranges.next().cloned();
+                }
+            }
+        }
+        left_only.extend(left);
+        left_only.extend(left_ranges.cloned());
+        right_only.extend(right);
+        right_only.extend(right_ranges.cloned());
+        [
+            CharacterSet { ranges: left_only },
+            CharacterSet { ranges: right_only },
+            CharacterSet { ranges: both },
+        ]
+    }
+
+    /// The characters in either set.
+    fn union(&self, other: &Self) -> CharacterSet {
+        // Large sets are often joined with small ones, so each of the smaller set's ranges finds
+        // its place in the larger set by a binary search, and the larger set's ranges in between
+        // are copied as they are.
+        let (mut large, small) = if self.ranges.len() >= other.ranges.len() {
+            (&self.ranges, &other.ranges)
+        } else {
+            (&other.ranges, &self.ranges)
+        };
+        let mut ranges = Vec::<Range<u32>>::with_capacity(large.len() + small.len());
+        for range in small {
+            // The larger set's ranges before this one, not touching it.
+            let before = large.partition_point(|r| r.end < range.start);
+            ranges.extend_from_slice(&large[..before]);
+            large = &large[before..];
+            // The ones that overlap or touch it are merged into it.
+            let touching = large.partition_point(|r| r.start <= range.end);
+            let mut range = range.clone();
+            if let Some(last) = large[..touching].last() {
+                range.start = range.start.min(large[0].start);
+                range.end = range.end.max(last.end);
+            }
+            large = &large[touching..];
+            // So is the previous range, if it reaches this one.
+            match ranges.last_mut() {
+                Some(last) if last.end >= range.start => last.end = last.end.max(range.end),
+                _ => ranges.push(range),
+            }
+        }
+        ranges.extend_from_slice(large);
+        CharacterSet { ranges }
+    }
+
     /// Orders two sets with the same number of characters, like [`Ord`].
     fn cmp_ranges(&self, other: &Self) -> Ordering {
         for (left_range, right_range) in self.ranges.iter().zip(other.ranges.iter()) {
@@ -572,10 +698,148 @@ impl std::fmt::Debug for CharacterSlice {
     }
 }
 
+impl Default for CharacterSetPool {
+    fn default() -> Self {
+        let mut pool = Self {
+            ranges: Vec::new(),
+            spans: Vec::new(),
+            ids: HashTable::new(),
+            split_memo: FxHashMap::default(),
+            union_memo: FxHashMap::default(),
+        };
+        let empty = pool.intern(&CharacterSet::empty());
+        debug_assert_eq!(empty, CharacterSetId::EMPTY);
+        pool
+    }
+}
+
+impl PartialEq for CharacterSetPool {
+    fn eq(&self, other: &Self) -> bool {
+        self.ranges == other.ranges && self.spans == other.spans
+    }
+}
+
+impl Eq for CharacterSetPool {}
+
+impl CharacterSetPool {
+    /// The set with id `id`.
+    #[must_use]
+    pub fn get(&self, id: CharacterSetId) -> &CharacterSlice {
+        Self::slice(&self.ranges, &self.spans, id)
+    }
+
+    fn slice<'a>(
+        ranges: &'a [Range<u32>],
+        spans: &[CharacterSetSpan],
+        id: CharacterSetId,
+    ) -> &'a CharacterSlice {
+        let span = spans[id.0 as usize];
+        CharacterSlice::new(&ranges[span.start as usize..span.end as usize])
+    }
+
+    /// The id of `set`, adding it if it's new.
+    pub fn intern(&mut self, set: &CharacterSlice) -> CharacterSetId {
+        let Self {
+            ranges, spans, ids, ..
+        } = self;
+        let hash = FxBuildHasher.hash_one(set);
+        match ids.entry(
+            hash,
+            |&id| Self::slice(ranges, spans, id) == set,
+            |&id| spans[id.0 as usize].hash,
+        ) {
+            hash_table::Entry::Occupied(entry) => *entry.get(),
+            hash_table::Entry::Vacant(entry) => {
+                let id = CharacterSetId(spans.len() as u32);
+                let start = ranges.len() as u32;
+                ranges.extend_from_slice(&set.ranges);
+                spans.push(CharacterSetSpan {
+                    start,
+                    end: ranges.len() as u32,
+                    char_count: set.char_count() as u32,
+                    low: set.ranges.first().map_or(0, |range| range.start),
+                    high: set.ranges.last().map_or(0, |range| range.end),
+                    hash,
+                });
+                entry.insert(id);
+                id
+            }
+        }
+    }
+
+    /// Splits two sets into the characters only in `left`, the characters only in `right`, and
+    /// the characters in both, like [`CharacterSet::remove_intersection`].
+    pub fn split(&mut self, left: CharacterSetId, right: CharacterSetId) -> [CharacterSetId; 3] {
+        if left == right {
+            return [CharacterSetId::EMPTY, CharacterSetId::EMPTY, left];
+        }
+        // Sets whose characters lie in separate intervals have none in common. This includes
+        // the empty set.
+        let (left_span, right_span) = (self.spans[left.0 as usize], self.spans[right.0 as usize]);
+        if left_span.high <= right_span.low || right_span.high <= left_span.low {
+            return [left, right, CharacterSetId::EMPTY];
+        }
+        let key = (left.min(right), left.max(right));
+        let [first_only, second_only, both] = if let Some(&result) = self.split_memo.get(&key) {
+            result
+        } else {
+            let (first, second) = (self.get(key.0), self.get(key.1));
+            let result = if first.does_intersect(second) {
+                let [first_only, second_only, both] = first.split(second);
+                [
+                    self.intern(&first_only),
+                    self.intern(&second_only),
+                    self.intern(&both),
+                ]
+            } else {
+                [key.0, key.1, CharacterSetId::EMPTY]
+            };
+            self.split_memo.insert(key, result);
+            result
+        };
+        if left < right {
+            [first_only, second_only, both]
+        } else {
+            [second_only, first_only, both]
+        }
+    }
+
+    /// The characters in either set.
+    pub fn union(&mut self, left: CharacterSetId, right: CharacterSetId) -> CharacterSetId {
+        if left == right || right == CharacterSetId::EMPTY {
+            return left;
+        }
+        if left == CharacterSetId::EMPTY {
+            return right;
+        }
+        let key = (left.min(right), left.max(right));
+        if let Some(&id) = self.union_memo.get(&key) {
+            return id;
+        }
+        let set = self.get(key.0).union(self.get(key.1));
+        let id = self.intern(&set);
+        self.union_memo.insert(key, id);
+        id
+    }
+
+    /// Orders two sets like [`CharacterSet`]'s [`Ord`].
+    #[must_use]
+    pub fn cmp(&self, left: CharacterSetId, right: CharacterSetId) -> Ordering {
+        if left == right {
+            return Ordering::Equal;
+        }
+        let left_count = self.spans[left.0 as usize].char_count;
+        let right_count = self.spans[right.0 as usize].char_count;
+        left_count
+            .cmp(&right_count)
+            .then_with(|| self.get(left).cmp_ranges(self.get(right)))
+    }
+}
+
 impl Nfa {
     #[must_use]
-    pub const fn new() -> Self {
-        Self { states: Vec::new() }
+    pub fn new() -> Self {
+        Self::default()
     }
 
     #[must_use]
@@ -658,30 +922,35 @@ impl<'a> NfaCursor<'a> {
         self.state_ids = states;
     }
 
-    pub fn transition_chars(&self) -> impl Iterator<Item = (&CharacterSet, bool)> {
+    pub fn transition_chars(&self) -> impl Iterator<Item = (CharacterSetId, bool)> {
         self.raw_transitions().map(|t| (t.0, t.1))
     }
 
     #[must_use]
-    pub fn transitions(&self) -> Vec<NfaTransition> {
-        Self::group_transitions(self.raw_transitions())
+    pub fn transitions(&self, char_sets: &mut CharacterSetPool) -> Vec<NfaTransition> {
+        Self::group_transitions(char_sets, self.raw_transitions())
     }
 
     /// Like [`transitions()`](Self::transitions) but also returns whether any raw NFA transition
     /// is a separator. This is computed in the same pass, avoiding a second
     /// iteration over `state_ids` for callers that need both.
     #[must_use]
-    pub fn transitions_and_any_sep(&self) -> (Vec<NfaTransition>, bool) {
+    pub fn transitions_and_any_sep(
+        &self,
+        char_sets: &mut CharacterSetPool,
+    ) -> (Vec<NfaTransition>, bool) {
         let mut any_sep = false;
-        let result =
-            Self::group_transitions(self.raw_transitions().map(|(chars, is_sep, prec, state)| {
+        let result = Self::group_transitions(
+            char_sets,
+            self.raw_transitions().map(|(chars, is_sep, prec, state)| {
                 any_sep |= is_sep;
                 (chars, is_sep, prec, state)
-            }));
+            }),
+        );
         (result, any_sep)
     }
 
-    fn raw_transitions(&self) -> impl Iterator<Item = (&CharacterSet, bool, i32, NfaStateId)> {
+    fn raw_transitions(&self) -> impl Iterator<Item = (CharacterSetId, bool, i32, NfaStateId)> {
         self.state_ids.iter().filter_map(move |id| {
             if let NfaState::Advance {
                 chars,
@@ -690,28 +959,26 @@ impl<'a> NfaCursor<'a> {
                 is_sep,
             } = &self.nfa.states[id.index()]
             {
-                Some((chars, *is_sep, *precedence, *state_id))
+                Some((*chars, *is_sep, *precedence, *state_id))
             } else {
                 None
             }
         })
     }
 
-    fn group_transitions<'b>(
-        iter: impl Iterator<Item = (&'b CharacterSet, bool, i32, NfaStateId)>,
+    fn group_transitions(
+        char_sets: &mut CharacterSetPool,
+        iter: impl Iterator<Item = (CharacterSetId, bool, i32, NfaStateId)>,
     ) -> Vec<NfaTransition> {
         let mut result = Vec::<NfaTransition>::new();
-        // Reuse a single CharacterSet buffer across iterations to avoid one
-        // malloc per raw transition. `assign` refills it in-place; `mem::take`
-        // donates the allocation to a result entry when chars has a remainder.
-        let mut chars = CharacterSet::empty();
-        for (input_chars, is_sep, prec, state) in iter {
-            chars.assign(input_chars);
+        for (mut chars, is_sep, prec, state) in iter {
             let mut i = 0;
-            while i < result.len() && !chars.is_empty() {
-                let intersection = result[i].characters.remove_intersection(&mut chars);
-                if !intersection.is_empty() {
-                    let chars_is_empty = result[i].characters.is_empty();
+            while i < result.len() && chars != CharacterSetId::EMPTY {
+                let [left, right, intersection] = char_sets.split(result[i].characters, chars);
+                if intersection != CharacterSetId::EMPTY {
+                    result[i].characters = left;
+                    chars = right;
+                    let chars_is_empty = left == CharacterSetId::EMPTY;
                     let mut intersection_states = if chars_is_empty {
                         std::mem::take(&mut result[i].states)
                     } else {
@@ -730,19 +997,19 @@ impl<'a> NfaCursor<'a> {
                         result[i] = intersection_transition;
                     } else {
                         // Push to the tail instead of inserting at i (which
-                        // would be O(n)).  After remove_intersection, the new
-                        // `chars` (C') and `intersection` (I = A∩C) are
-                        // disjoint, so when the loop later reaches I at the
-                        // tail, remove_intersection(I, C'') will be a no-op.
-                        // The final sort makes mid-loop ordering irrelevant.
+                        // would be O(n)). After the split, the new `chars` (C')
+                        // and `intersection` (I = A∩C) are disjoint, so when
+                        // the loop later reaches I at the tail, splitting (I, C'')
+                        // will find nothing in common. The final sort makes
+                        // mid-loop ordering irrelevant.
                         result.push(intersection_transition);
                     }
                 }
                 i += 1;
             }
-            if !chars.is_empty() {
+            if chars != CharacterSetId::EMPTY {
                 result.push(NfaTransition {
-                    characters: std::mem::take(&mut chars),
+                    characters: chars,
                     precedence: prec,
                     states: vec![state],
                     is_separator: is_sep,
@@ -757,8 +1024,8 @@ impl<'a> NfaCursor<'a> {
                     && result[j].is_separator == result[i].is_separator
                     && result[j].precedence == result[i].precedence
                 {
-                    let characters = std::mem::take(&mut result[j].characters);
-                    result[j].characters = characters.add(&result[i].characters);
+                    result[j].characters =
+                        char_sets.union(result[j].characters, result[i].characters);
                     result.swap_remove(i);
                     i -= 1;
                     break;
@@ -767,7 +1034,7 @@ impl<'a> NfaCursor<'a> {
             i += 1;
         }
 
-        result.sort_unstable_by(|a, b| a.characters.cmp(&b.characters));
+        result.sort_unstable_by(|a, b| char_sets.cmp(a.characters, b.characters));
         result
     }
 
@@ -870,6 +1137,14 @@ mod tests {
 
     #[test]
     fn test_group_transitions() {
+        #[derive(Debug, PartialEq)]
+        struct Expected {
+            characters: CharacterSet,
+            is_separator: bool,
+            precedence: i32,
+            states: Vec<NfaStateId>,
+        }
+
         let table = [
             // overlapping character classes
             (
@@ -878,19 +1153,19 @@ mod tests {
                     (CharacterSet::empty().add_range('d', 'i'), false, 1, 2),
                 ],
                 vec![
-                    NfaTransition {
+                    Expected {
                         characters: CharacterSet::empty().add_range('a', 'c'),
                         is_separator: false,
                         precedence: 0,
                         states: vec![NfaStateId(1)],
                     },
-                    NfaTransition {
+                    Expected {
                         characters: CharacterSet::empty().add_range('d', 'f'),
                         is_separator: false,
                         precedence: 1,
                         states: vec![NfaStateId(1), NfaStateId(2)],
                     },
-                    NfaTransition {
+                    Expected {
                         characters: CharacterSet::empty().add_range('g', 'i'),
                         is_separator: false,
                         precedence: 1,
@@ -907,25 +1182,25 @@ mod tests {
                     (CharacterSet::empty().add_char('f'), false, 0, 4),
                 ],
                 vec![
-                    NfaTransition {
+                    Expected {
                         characters: CharacterSet::empty().add_char('d'),
                         is_separator: false,
                         precedence: 0,
                         states: vec![NfaStateId(1), NfaStateId(2)],
                     },
-                    NfaTransition {
+                    Expected {
                         characters: CharacterSet::empty().add_char('f'),
                         is_separator: false,
                         precedence: 0,
                         states: vec![NfaStateId(1), NfaStateId(4)],
                     },
-                    NfaTransition {
+                    Expected {
                         characters: CharacterSet::empty().add_char('i'),
                         is_separator: false,
                         precedence: 0,
                         states: vec![NfaStateId(1), NfaStateId(3)],
                     },
-                    NfaTransition {
+                    Expected {
                         characters: CharacterSet::empty()
                             .add_range('a', 'c')
                             .add_char('e')
@@ -951,25 +1226,25 @@ mod tests {
                     (CharacterSet::empty().add_char('c'), false, 0, 4),
                 ],
                 vec![
-                    NfaTransition {
+                    Expected {
                         characters: CharacterSet::empty().add_char('0'),
                         precedence: 0,
                         states: vec![NfaStateId(1), NfaStateId(3)],
                         is_separator: false,
                     },
-                    NfaTransition {
+                    Expected {
                         characters: CharacterSet::empty().add_char('b'),
                         precedence: 0,
                         states: vec![NfaStateId(2)],
                         is_separator: false,
                     },
-                    NfaTransition {
+                    Expected {
                         characters: CharacterSet::empty().add_char('c'),
                         precedence: 0,
                         states: vec![NfaStateId(4)],
                         is_separator: false,
                     },
-                    NfaTransition {
+                    Expected {
                         characters: CharacterSet::empty()
                             .add_range('a', 'f')
                             .add_char('0')
@@ -991,37 +1266,37 @@ mod tests {
                     (CharacterSet::from_char('g'), false, 0, 5),
                 ],
                 vec![
-                    NfaTransition {
+                    Expected {
                         characters: CharacterSet::from_char('a'),
                         precedence: 0,
                         states: vec![NfaStateId(1), NfaStateId(3), NfaStateId(4)],
                         is_separator: false,
                     },
-                    NfaTransition {
+                    Expected {
                         characters: CharacterSet::from_char('g'),
                         precedence: 0,
                         states: vec![NfaStateId(2), NfaStateId(3), NfaStateId(5), NfaStateId(6)],
                         is_separator: false,
                     },
-                    NfaTransition {
+                    Expected {
                         characters: CharacterSet::from_range('b', 'c'),
                         precedence: 0,
                         states: vec![NfaStateId(3), NfaStateId(4)],
                         is_separator: false,
                     },
-                    NfaTransition {
+                    Expected {
                         characters: CharacterSet::from_range('h', 'i'),
                         precedence: 0,
                         states: vec![NfaStateId(2), NfaStateId(3)],
                         is_separator: false,
                     },
-                    NfaTransition {
+                    Expected {
                         characters: CharacterSet::from_range('d', 'f'),
                         precedence: 0,
                         states: vec![NfaStateId(2), NfaStateId(4)],
                         is_separator: false,
                     },
-                    NfaTransition {
+                    Expected {
                         characters: CharacterSet::from_range('a', 'i').negate(),
                         precedence: 0,
                         states: vec![NfaStateId(2), NfaStateId(3), NfaStateId(4)],
@@ -1039,13 +1314,13 @@ mod tests {
                     (CharacterSet::from_char('e'), false, 0, 2),
                 ],
                 vec![
-                    NfaTransition {
+                    Expected {
                         characters: CharacterSet::empty().add_char('b').add_char('e'),
                         precedence: 0,
                         states: vec![NfaStateId(2)],
                         is_separator: false,
                     },
-                    NfaTransition {
+                    Expected {
                         characters: CharacterSet::empty().add_char('a').add_range('c', 'd'),
                         precedence: 0,
                         states: vec![NfaStateId(1)],
@@ -1056,16 +1331,24 @@ mod tests {
         ];
 
         for (i, row) in table.iter().enumerate() {
-            assert_eq!(
-                NfaCursor::group_transitions(row.0.iter().map(|(chars, is_sep, prec, id)| (
-                    chars,
-                    *is_sep,
-                    *prec,
-                    NfaStateId(*id)
-                ))),
-                row.1,
-                "row {i}",
-            );
+            let mut char_sets = CharacterSetPool::default();
+            let raw = row
+                .0
+                .iter()
+                .map(|(chars, is_sep, prec, id)| {
+                    (char_sets.intern(chars), *is_sep, *prec, NfaStateId(*id))
+                })
+                .collect::<Vec<_>>();
+            let transitions = NfaCursor::group_transitions(&mut char_sets, raw.into_iter())
+                .into_iter()
+                .map(|t| Expected {
+                    characters: char_sets.get(t.characters).to_owned(),
+                    is_separator: t.is_separator,
+                    precedence: t.precedence,
+                    states: t.states,
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(transitions, row.1, "row {i}");
         }
     }
 

@@ -6,7 +6,7 @@ use rustc_hash::FxHashSet;
 use crate::{
     build_tables::item::TokenSetDisplay,
     grammars::{LexicalGrammar, SyntaxGrammar},
-    nfa::{CharacterSet, NfaCursor, NfaStateId, NfaTransition},
+    nfa::{CharacterSet, CharacterSetPool, NfaCursor, NfaStateId, NfaTransition},
     rules::{SymbolView, TokenSet},
     strpool::StrPool,
 };
@@ -54,7 +54,11 @@ impl TokenConflictMap {
     #[must_use]
     pub fn new(grammar: &LexicalGrammar, following_tokens: Vec<TokenSet>) -> Self {
         let mut cursor = NfaCursor::new(&grammar.nfa, Vec::new());
-        let starting_chars = get_starting_chars(&mut cursor, grammar);
+        // The NFA's pool can't be changed here, and the sets this analysis creates aren't needed
+        // once the map is built. So they go into a copy of the pool, in which the NFA's ids stay
+        // valid, and which is dropped at the end.
+        let char_sets = &mut grammar.nfa.char_sets.clone();
+        let starting_chars = get_starting_chars(&mut cursor, grammar, char_sets);
         let following_chars = get_following_chars(&starting_chars, &following_tokens);
 
         // Pre-compute O(1) lookup: NFA state ID->owning variable index.
@@ -72,6 +76,7 @@ impl TokenConflictMap {
                 let status = compute_conflict_status(
                     &mut cursor,
                     grammar,
+                    char_sets,
                     &following_chars,
                     &nfa_state_to_var,
                     i,
@@ -300,13 +305,17 @@ const fn matrix_index(variable_count: usize, i: usize, j: usize) -> usize {
     variable_count * i + j
 }
 
-fn get_starting_chars(cursor: &mut NfaCursor, grammar: &LexicalGrammar) -> Vec<CharacterSet> {
+fn get_starting_chars(
+    cursor: &mut NfaCursor,
+    grammar: &LexicalGrammar,
+    char_sets: &CharacterSetPool,
+) -> Vec<CharacterSet> {
     let mut result = Vec::with_capacity(grammar.variables.len());
     for variable in &grammar.variables {
         cursor.reset(vec![variable.start_state]);
         let mut all_chars = CharacterSet::empty();
         for (chars, _) in cursor.transition_chars() {
-            all_chars = all_chars.add(chars);
+            all_chars = all_chars.add(char_sets.get(chars));
         }
         result.push(all_chars);
     }
@@ -350,6 +359,7 @@ fn hash_state_set(states: &[NfaStateId]) -> u64 {
 fn compute_conflict_status(
     cursor: &mut NfaCursor,
     grammar: &LexicalGrammar,
+    char_sets: &mut CharacterSetPool,
     following_chars: &[CharacterSet],
     nfa_state_to_var: &[usize],
     i: usize,
@@ -435,7 +445,7 @@ fn compute_conflict_status(
         }
 
         // Examine each possible transition from this state to detect substring conflicts.
-        for transition in cursor.transitions() {
+        for transition in cursor.transitions(char_sets) {
             let mut can_advance = true;
 
             // If there is already a completed token in this state, then determine
@@ -473,14 +483,20 @@ fn compute_conflict_status(
                             result
                                 .0
                                 .insert(TokenConflictStatus::DOES_MATCH_CONTINUATION);
-                            if transition.characters.does_intersect(&following_chars[j]) {
+                            if char_sets
+                                .get(transition.characters)
+                                .does_intersect(&following_chars[j])
+                            {
                                 result.0.insert(TokenConflictStatus::DOES_MATCH_VALID_CONT);
                             }
                         } else {
                             result
                                 .1
                                 .insert(TokenConflictStatus::DOES_MATCH_CONTINUATION);
-                            if transition.characters.does_intersect(&following_chars[i]) {
+                            if char_sets
+                                .get(transition.characters)
+                                .does_intersect(&following_chars[i])
+                            {
                                 result.1.insert(TokenConflictStatus::DOES_MATCH_VALID_CONT);
                             }
                         }

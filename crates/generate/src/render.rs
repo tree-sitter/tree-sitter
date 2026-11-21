@@ -15,7 +15,7 @@ use super::{
     LANGUAGE_VERSION,
     build_tables::Tables,
     grammars::{LexicalGrammar, SyntaxGrammar, VariableType},
-    nfa::CharacterSet,
+    nfa::{CharacterSet, CharacterSetPool},
     node_types::ChildType,
     rules::{Alias, AliasMap, Symbol, SymbolType, SymbolView, TokenSet},
     strpool::{StrId, StrPool},
@@ -93,6 +93,7 @@ struct Generator {
     keyword_lex_table: LexTable,
     large_character_sets: Vec<(Option<Symbol>, CharacterSet)>,
     large_character_set_info: Vec<LargeCharacterSetInfo>,
+    char_sets: CharacterSetPool,
     large_state_count: usize,
     syntax_grammar: SyntaxGrammar,
     lexical_grammar: LexicalGrammar,
@@ -873,12 +874,14 @@ impl Generator {
         add_line!(self, "switch (state) {{");
 
         indent!(self);
+        let char_sets = std::mem::take(&mut self.char_sets);
         for (i, state) in lex_table.states.into_iter().enumerate() {
             add_line!(self, "case {i}:");
             indent!(self);
-            self.add_lex_state(i, state);
+            self.add_lex_state(i, state, &char_sets);
             dedent!(self);
         }
+        self.char_sets = char_sets;
 
         add_line!(self, "default:");
         indent!(self);
@@ -893,7 +896,7 @@ impl Generator {
         add_line!(self, "");
     }
 
-    fn add_lex_state(&mut self, _state_ix: usize, state: LexState) {
+    fn add_lex_state(&mut self, _state_ix: usize, state: LexState, char_sets: &CharacterSetPool) {
         if let Some(accept_action) = state.accept_action {
             add_line!(self, "ACCEPT_TOKEN({});", self.symbol_ids[&accept_action]);
         }
@@ -914,6 +917,7 @@ impl Generator {
         let mut leading_simple_transition_count = 0;
         let mut leading_simple_transition_range_count = 0;
         for (chars, action) in &state.advance_actions {
+            let chars = char_sets.get(*chars);
             if action.in_main_token
                 && chars.ranges().all(|r| {
                     let start = *r.start() as u32;
@@ -936,6 +940,7 @@ impl Generator {
             add_line!(self, "ADVANCE_MAP(");
             indent!(self);
             for (chars, action) in &state.advance_actions[0..leading_simple_transition_count] {
+                let chars = char_sets.get(*chars);
                 for range in chars.ranges() {
                     add_whitespace!(self);
                     self.add_character(*range.start());
@@ -955,6 +960,7 @@ impl Generator {
         }
 
         for (chars, action) in &state.advance_actions[leading_simple_transition_count..] {
+            let chars = char_sets.get(*chars);
             add_whitespace!(self);
 
             // The lex state's advance actions are represented with disjoint
@@ -2051,6 +2057,7 @@ pub fn render_c_code(
         keyword_lex_table: tables.keyword_lex_table,
         large_character_sets: tables.large_character_sets,
         large_character_set_info: Vec::new(),
+        char_sets: tables.char_sets,
         syntax_grammar,
         lexical_grammar,
         default_aliases,
