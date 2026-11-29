@@ -339,10 +339,15 @@ void ts_subtree_compress(
     MutableSubtree child = ts_subtree_to_mut_unsafe(ts_subtree_children(tree)[0]);
     MutableSubtree grandchild = ts_subtree_to_mut_unsafe(ts_subtree_children(child)[child.ptr->child_count - 1]);
     ts_subtree_summarize_children(grandchild, language);
-    // `grandchild` now starts at its new first child, so it takes that child's parse state,
-    // unless it has none.
+    // `grandchild` now starts at its new first child, so its parse state is the state before that
+    // child, unless it has none. A node's parse state is the state before it. A leaf's is the state
+    // it was lexed in, which can come from another parse when the leaf was reused, so then
+    // `grandchild` gets none, and is not reused.
     if (grandchild.ptr->parse_state != TS_TREE_STATE_NONE) {
-      grandchild.ptr->parse_state = ts_subtree_parse_state(ts_subtree_children(grandchild)[0]);
+      Subtree first_child = ts_subtree_children(grandchild)[0];
+      grandchild.ptr->parse_state = ts_subtree_child_count(first_child) > 0
+        ? ts_subtree_parse_state(first_child)
+        : TS_TREE_STATE_NONE;
     }
     ts_subtree_summarize_children(child, language);
     ts_subtree_summarize_children(tree, language);
