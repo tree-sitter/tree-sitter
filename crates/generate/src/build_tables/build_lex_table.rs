@@ -305,6 +305,7 @@ impl<'a> LexTableBuilder<'a> {
     }
 }
 
+#[inline]
 fn check_token_conflicts(
     i: usize,
     set_without_terminal: &TokenSet,

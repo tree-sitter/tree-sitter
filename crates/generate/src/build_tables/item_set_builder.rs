@@ -33,6 +33,25 @@ struct AdditionInfo {
     contains_word: bool,
 }
 
+/// Which of the lookaheads of the symbol being expanded can also follow an addition.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum Propagation {
+    #[default]
+    None,
+    /// Only the end of input, when everything between the addition and the end of the
+    /// expanded symbol can match nothing there.
+    End,
+    All,
+}
+
+/// An addition that the end of input follows whenever it follows the symbol being expanded.
+#[derive(Clone, Copy, Debug)]
+struct EndOfInputAddition<'a> {
+    item: ParseItem<'a>,
+    /// `item`'s rank, which locates its entry in a closure.
+    rank: FirstStepRank,
+}
+
 /// the mutable accumulator for a non-terminal's follow set. `lookaheads` is a
 /// working `TokenSet` that can be unioned incrementally during traversal, to be
 /// interned into [`AdditionInfo`] once complete.
@@ -40,7 +59,7 @@ struct AdditionInfo {
 struct FollowSetInfo {
     lookaheads: TokenSet,
     reserved_lookaheads: ReservedWordSetId,
-    propagates_lookaheads: bool,
+    propagation: Propagation,
 }
 
 pub struct ParseItemSetBuilder<'a> {
@@ -50,12 +69,83 @@ pub struct ParseItemSetBuilder<'a> {
     first_set_ids: FxHashMap<Symbol, LookaheadSetId>,
     reserved_first_sets: FxHashMap<Symbol, ReservedWordSetId>,
     last_sets: FxHashMap<Symbol, TokenSet>,
+    /// By non-terminal index, where it can match nothing.
+    eof_nullable: Vec<EofNullable>,
     inlines: &'a InlinedProductionMap,
     pub key_map: &'a ItemKeyMap,
     pub lookaheads: LookaheadSetPool,
     transitive_closure_additions: Vec<Vec<TransitiveClosureAddition<'a>>>,
+    /// By non-terminal index, the additions that only the end of input can follow, besides their
+    /// own lookaheads. They are kept apart so that the closures of grammars without `eof()` don't
+    /// check for them.
+    end_of_input_additions: Vec<Vec<EndOfInputAddition<'a>>>,
     /// Scratch for [`Self::transitive_closure`].
     closure_scratch: ClosureEntries<'a>,
+}
+
+/// Where a non-terminal can match nothing. Only the start rule can have an empty production
+/// without `eof()`, and it is never part of another production, so the others can match
+/// nothing only at the end of input.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+enum EofNullable {
+    #[default]
+    No,
+    /// Only as the last step of a production. This is an inlined rule that needs one of its
+    /// `eof()` productions to match nothing, and `process_inlines` drops those wherever another
+    /// step follows.
+    AtEnd,
+    Anywhere,
+}
+
+/// By non-terminal index, where each non-terminal can match nothing.
+fn eof_nullable_non_terminals(syntax_grammar: &SyntaxGrammar) -> Vec<EofNullable> {
+    let mut result = vec![EofNullable::No; syntax_grammar.variables.len()];
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for i in 0..result.len() {
+            let inlined = syntax_grammar
+                .variables_to_inline
+                .contains(&Symbol::non_terminal(i));
+            for prod_id in syntax_grammar.variable_prod_ids(i) {
+                let production = syntax_grammar.production(prod_id);
+                let nullable = if !steps_are_eof_nullable(&result, production.steps) {
+                    EofNullable::No
+                } else if !inlined
+                    || (!production.requires_eof_lookahead
+                        && production
+                            .steps
+                            .iter()
+                            .all(|step| step_eof_nullable(&result, *step) == EofNullable::Anywhere))
+                {
+                    EofNullable::Anywhere
+                } else {
+                    EofNullable::AtEnd
+                };
+                if nullable > result[i] {
+                    result[i] = nullable;
+                    changed = true;
+                }
+            }
+        }
+    }
+    result
+}
+
+fn step_eof_nullable(eof_nullable: &[EofNullable], step: ProductionStep) -> EofNullable {
+    step.non_terminal_index()
+        .map_or(EofNullable::No, |index| eof_nullable[usize::from(index)])
+}
+
+/// Whether `steps`, which end a production, can all match nothing at the end of input.
+fn steps_are_eof_nullable(eof_nullable: &[EofNullable], steps: &[ProductionStep]) -> bool {
+    let Some((last, before_last)) = steps.split_last() else {
+        return true;
+    };
+    step_eof_nullable(eof_nullable, *last) != EofNullable::No
+        && before_last
+            .iter()
+            .all(|step| step_eof_nullable(eof_nullable, *step) == EofNullable::Anywhere)
 }
 
 /// Pushes `value` unless `vector` already has it. `indices` holds the positions
@@ -268,10 +358,12 @@ impl<'a> ParseItemSetBuilder<'a> {
             first_set_ids: FxHashMap::default(),
             reserved_first_sets: FxHashMap::default(),
             last_sets: FxHashMap::default(),
+            eof_nullable: eof_nullable_non_terminals(syntax_grammar),
             inlines,
             key_map,
             lookaheads: LookaheadSetPool::new(),
             transitive_closure_additions: Vec::new(),
+            end_of_input_additions: Vec::new(),
             closure_scratch: ClosureEntries::default(),
         };
 
@@ -407,20 +499,26 @@ impl<'a> ParseItemSetBuilder<'a> {
         let empty_lookaheads = TokenSet::new();
         let mut eof_lookaheads = TokenSet::new();
         eof_lookaheads.insert(Symbol::End);
+        let eof_lookahead_id = result.lookaheads.intern_ref(&eof_lookaheads);
         let mut stack = Vec::new();
         let mut follow_set_info_by_non_terminal = FxHashMap::<usize, FollowSetInfo>::default();
         let mut additions = vec![Vec::new(); syntax_grammar.variables.len()];
         let mut addition_indices = HashTable::new();
+        let mut end_of_input_additions = vec![Vec::new(); syntax_grammar.variables.len()];
+        let mut end_of_input_indices = HashTable::new();
         for (i, additions_for_non_terminal) in additions.iter_mut().enumerate() {
             // First, build up a map whose keys are all of the non-terminals that can
             // appear at the beginning of non-terminal `i`, and whose values store
             // information about the tokens that can follow those non-terminals.
             stack.clear();
-            stack.push((i, &empty_lookaheads, ReservedWordSetId::default(), true));
+            stack.push((
+                i,
+                &empty_lookaheads,
+                ReservedWordSetId::default(),
+                Propagation::All,
+            ));
             follow_set_info_by_non_terminal.clear();
-            while let Some((sym_ix, lookaheads, reserved_word_set_id, propagates_lookaheads)) =
-                stack.pop()
-            {
+            while let Some((sym_ix, lookaheads, reserved_word_set_id, propagation)) = stack.pop() {
                 let mut did_add = false;
                 let info = follow_set_info_by_non_terminal.entry(sym_ix).or_default();
                 did_add |= info.lookaheads.insert_all(lookaheads);
@@ -428,8 +526,8 @@ impl<'a> ParseItemSetBuilder<'a> {
                     info.reserved_lookaheads = reserved_word_set_id;
                     did_add = true;
                 }
-                did_add |= propagates_lookaheads && !info.propagates_lookaheads;
-                info.propagates_lookaheads |= propagates_lookaheads;
+                did_add |= propagation > info.propagation;
+                info.propagation = info.propagation.max(propagation);
                 if !did_add {
                     continue;
                 }
@@ -441,26 +539,31 @@ impl<'a> ParseItemSetBuilder<'a> {
                         .and_then(Symbol::non_terminal_index)
                     {
                         let index = usize::from(index);
-                        if let Some(next_step) = production.steps.get(1) {
+                        let rest = &production.steps[1..];
+                        if let Some(next_step) = rest.first() {
                             stack.push((
                                 index,
                                 &result.first_sets[&next_step.symbol()],
                                 result.reserved_first_sets[&next_step.symbol()],
-                                false,
+                                Propagation::None,
                             ));
-                        } else if production.requires_eof_lookahead {
+                        }
+                        if rest.is_empty() && !production.requires_eof_lookahead {
+                            stack.push((index, lookaheads, reserved_word_set_id, propagation));
+                        } else if steps_are_eof_nullable(&result.eof_nullable, rest) {
+                            // The rest of the production can match nothing only at the end of
+                            // input, where an `eof()` production has to end anyway. So of the
+                            // lookaheads of `sym_ix`, only the end of input can follow `index`.
+                            let end = if lookaheads.contains(Symbol::End) {
+                                &eof_lookaheads
+                            } else {
+                                &empty_lookaheads
+                            };
                             stack.push((
                                 index,
-                                &eof_lookaheads,
+                                end,
                                 ReservedWordSetId::default(),
-                                false,
-                            ));
-                        } else {
-                            stack.push((
-                                index,
-                                lookaheads,
-                                reserved_word_set_id,
-                                propagates_lookaheads,
+                                propagation.min(Propagation::End),
                             ));
                         }
                     }
@@ -470,6 +573,7 @@ impl<'a> ParseItemSetBuilder<'a> {
             // Store all of those non-terminals' productions, along with their associated
             // lookahead info, as *additions* associated with non-terminal `i`.
             addition_indices.clear();
+            end_of_input_indices.clear();
             for (&variable_index, follow_set_info) in &follow_set_info_by_non_terminal {
                 let non_terminal = Symbol::non_terminal(variable_index);
                 if syntax_grammar.variables_to_inline.contains(&non_terminal) {
@@ -478,10 +582,21 @@ impl<'a> ParseItemSetBuilder<'a> {
                 let info = AdditionInfo {
                     lookaheads: result.lookaheads.intern_ref(&follow_set_info.lookaheads),
                     reserved_lookaheads: follow_set_info.reserved_lookaheads,
-                    propagates_lookaheads: follow_set_info.propagates_lookaheads,
+                    propagates_lookaheads: follow_set_info.propagation == Propagation::All,
                     contains_word: syntax_grammar
                         .word_token
                         .is_some_and(|w| follow_set_info.lookaheads.contains(w)),
+                };
+                // An `eof()` production can only be followed by the end of input.
+                let end_info = AdditionInfo {
+                    lookaheads: if follow_set_info.lookaheads.contains(Symbol::End) {
+                        eof_lookahead_id
+                    } else {
+                        LookaheadSetPool::EMPTY
+                    },
+                    reserved_lookaheads: ReservedWordSetId::default(),
+                    propagates_lookaheads: false,
+                    contains_word: false,
                 };
                 for prod_id in syntax_grammar.variable_prod_ids(variable_index) {
                     let item = ParseItem {
@@ -491,39 +606,30 @@ impl<'a> ParseItemSetBuilder<'a> {
                         step_index: 0,
                         has_preceding_inherited_fields: false,
                     };
-
-                    if let Some(ids) = inlines.inlined_prod_ids(item.prod_id, item.step_index) {
-                        for &id in ids {
-                            let mut item_info = info;
+                    #[expect(clippy::or_fun_call, reason = "`from_ref` is just a cast")]
+                    let ids = inlines
+                        .inlined_prod_ids(prod_id, 0)
+                        .unwrap_or(std::slice::from_ref(&prod_id));
+                    for &id in ids {
+                        let item = item.substitute_production(id, key_map.keys_for(id));
+                        let (item_info, propagation) =
                             if syntax_grammar.production(id).requires_eof_lookahead {
-                                item_info.lookaheads =
-                                    result.lookaheads.intern_ref(&eof_lookaheads);
-                                item_info.reserved_lookaheads = ReservedWordSetId::default();
-                                item_info.propagates_lookaheads = false;
-                                item_info.contains_word = false;
-                            }
-                            push_unique(
-                                additions_for_non_terminal,
-                                &mut addition_indices,
-                                (
-                                    item.substitute_production(id, key_map.keys_for(id)),
-                                    item_info,
-                                ),
-                            );
-                        }
-                    } else {
-                        let mut item_info = info;
-                        if syntax_grammar.production(prod_id).requires_eof_lookahead {
-                            item_info.lookaheads = result.lookaheads.intern_ref(&eof_lookaheads);
-                            item_info.reserved_lookaheads = ReservedWordSetId::default();
-                            item_info.propagates_lookaheads = false;
-                            item_info.contains_word = false;
-                        }
+                                (end_info, follow_set_info.propagation.min(Propagation::End))
+                            } else {
+                                (info, follow_set_info.propagation)
+                            };
                         push_unique(
                             additions_for_non_terminal,
                             &mut addition_indices,
                             (item, item_info),
                         );
+                        if propagation == Propagation::End {
+                            push_unique(
+                                &mut end_of_input_additions[i],
+                                &mut end_of_input_indices,
+                                item,
+                            );
+                        }
                     }
                 }
             }
@@ -551,6 +657,18 @@ impl<'a> ParseItemSetBuilder<'a> {
                     .collect()
             })
             .collect();
+        result.end_of_input_additions = end_of_input_additions
+            .into_iter()
+            .map(|items| {
+                items
+                    .into_iter()
+                    .map(|item| EndOfInputAddition {
+                        item,
+                        rank: ranks.rank(&item),
+                    })
+                    .collect()
+            })
+            .collect();
         result.closure_scratch = ClosureEntries::new(ranks);
 
         result
@@ -564,12 +682,25 @@ impl<'a> ParseItemSetBuilder<'a> {
                 .inlined_prod_ids(entry.item.prod_id, entry.item.step_index)
             {
                 for &id in ids {
+                    // An `eof()` production can only be followed by the end of input.
+                    let (lookaheads, following_reserved_word_set) =
+                        if self.syntax_grammar.production(id).requires_eof_lookahead {
+                            let end = if self.lookaheads.get(entry.lookaheads).contains(Symbol::End)
+                            {
+                                self.lookaheads.singleton(Symbol::End)
+                            } else {
+                                LookaheadSetPool::EMPTY
+                            };
+                            (end, ReservedWordSetId::default())
+                        } else {
+                            (entry.lookaheads, entry.following_reserved_word_set)
+                        };
                     self.add_item(&ParseItemSetEntry {
                         item: entry
                             .item
                             .substitute_production(id, self.key_map.keys_for(id)),
-                        lookaheads: entry.lookaheads,
-                        following_reserved_word_set: entry.following_reserved_word_set,
+                        lookaheads,
+                        following_reserved_word_set,
                     });
                 }
             } else {
@@ -602,15 +733,25 @@ impl<'a> ParseItemSetBuilder<'a> {
             .step(self.syntax_grammar)
             .and_then(ProductionStep::non_terminal_index)
         {
-            let next_step = entry.item.successor().step(self.syntax_grammar);
+            let rest = &entry.item.production(self.syntax_grammar).steps
+                [entry.item.step_index as usize + 1..];
 
             // Determine which tokens can follow this non-terminal.
-            let (following_tokens, following_reserved_tokens) = if let Some(next_step) = next_step {
-                let key = next_step.symbol();
-                (self.first_set_ids[&key], self.reserved_first_sets[&key])
-            } else {
-                (entry.lookaheads, entry.following_reserved_word_set)
-            };
+            let (following_tokens, following_reserved_tokens) =
+                if let Some(next_step) = rest.first() {
+                    let key = next_step.symbol();
+                    let mut following_tokens = self.first_set_ids[&key];
+                    // The rest can match nothing at the end of input, so the end of input can
+                    // follow this non-terminal if it can follow the item.
+                    if steps_are_eof_nullable(&self.eof_nullable, rest)
+                        && self.lookaheads.get(entry.lookaheads).contains(Symbol::End)
+                    {
+                        following_tokens = self.lookaheads.insert(following_tokens, Symbol::End);
+                    }
+                    (following_tokens, self.reserved_first_sets[&key])
+                } else {
+                    (entry.lookaheads, entry.following_reserved_word_set)
+                };
 
             // Use the pre-computed *additions* to expand the non-terminal.
             for addition in &self.transitive_closure_additions[usize::from(index)] {
@@ -634,6 +775,18 @@ impl<'a> ParseItemSetBuilder<'a> {
                         e.following_reserved_word_set =
                             e.following_reserved_word_set.max(following_reserved_tokens);
                     }
+                }
+            }
+
+            let end_of_input_additions = &self.end_of_input_additions[usize::from(index)];
+            if !end_of_input_additions.is_empty()
+                && self.lookaheads.get(following_tokens).contains(Symbol::End)
+            {
+                for addition in end_of_input_additions {
+                    let e = self
+                        .closure_scratch
+                        .first_step_entry(addition.rank, addition.item);
+                    e.lookaheads = self.lookaheads.insert(e.lookaheads, Symbol::End);
                 }
             }
         }
