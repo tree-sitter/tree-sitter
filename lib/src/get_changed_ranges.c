@@ -142,7 +142,7 @@ typedef struct {
   const TSLanguage *language;
   uint32_t visible_depth;
   bool in_padding;
-  Subtree prev_external_token;
+  Subtree prev_external_subtree;
 } Iterator;
 
 static Iterator iterator_new(
@@ -162,7 +162,7 @@ static Iterator iterator_new(
     .language = language,
     .visible_depth = 1,
     .in_padding = false,
-    .prev_external_token = NULL_SUBTREE,
+    .prev_external_subtree = NULL_SUBTREE,
   };
 }
 
@@ -291,9 +291,8 @@ static bool iterator_descend(Iterator *self, uint32_t goal_position) {
 
       position = child_right;
       if (!ts_subtree_extra(*child)) structural_child_index++;
-      Subtree last_external_token = ts_subtree_last_external_token(*child);
-      if (last_external_token.ptr) {
-        self->prev_external_token = last_external_token;
+      if (ts_subtree_has_external_tokens(*child)) {
+        self->prev_external_subtree = *child;
       }
     }
   } while (did_descend);
@@ -319,9 +318,8 @@ static void iterator_advance(Iterator *self) {
 
     const Subtree *parent = array_back(&self->cursor.stack)->subtree;
     uint32_t child_index = entry.child_index + 1;
-    Subtree last_external_token = ts_subtree_last_external_token(*entry.subtree);
-    if (last_external_token.ptr) {
-      self->prev_external_token = last_external_token;
+    if (ts_subtree_has_external_tokens(*entry.subtree)) {
+      self->prev_external_subtree = *entry.subtree;
     }
     if (ts_subtree_child_count(*parent) > child_index) {
       Length position = length_add(entry.position, ts_subtree_total_size(*entry.subtree));
@@ -350,6 +348,13 @@ static void iterator_advance(Iterator *self) {
   }
 }
 
+static Subtree iterator_prev_external_token(Iterator *self) {
+  if (self->prev_external_subtree.ptr && self->prev_external_subtree.ptr->child_count > 0) {
+    self->prev_external_subtree = ts_subtree_last_external_token(self->prev_external_subtree);
+  }
+  return self->prev_external_subtree;
+}
+
 typedef enum {
   IteratorDiffers,
   IteratorMayDiffer,
@@ -357,8 +362,8 @@ typedef enum {
 } IteratorComparison;
 
 static IteratorComparison iterator_compare(
-  const Iterator *old_iter,
-  const Iterator *new_iter
+  Iterator *old_iter,
+  Iterator *new_iter
 ) {
   Subtree old_tree = NULL_SUBTREE;
   Subtree new_tree = NULL_SUBTREE;
@@ -399,7 +404,11 @@ static IteratorComparison iterator_compare(
     ts_subtree_has_changes(old_tree) ||
     (
       old_has_external_tokens &&
-      !ts_subtree_external_scanner_state_eq(old_iter->prev_external_token, new_iter->prev_external_token)
+      old_iter->prev_external_subtree.ptr != new_iter->prev_external_subtree.ptr &&
+      !ts_subtree_external_scanner_state_eq(
+        iterator_prev_external_token(old_iter),
+        iterator_prev_external_token(new_iter)
+      )
     )
   ) {
     return IteratorMayDiffer;
