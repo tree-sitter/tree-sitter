@@ -4,6 +4,7 @@
 #include <string.h>
 #include <stdio.h>
 #include "./alloc.h"
+#include "./attributes.h"
 #include "./array.h"
 #include "./atomic.h"
 #include "./subtree.h"
@@ -618,33 +619,84 @@ void ts_subtree_release(SubtreePool *pool, Subtree self) {
   }
 }
 
+// Whether `tree` is a node of a repetition: a hidden auxiliary rule, whose nodes
+// `ts_subtree_compress` regroups.
+static inline bool ts_subtree__is_repetition(Subtree tree) {
+  return ts_subtree_child_count(tree) > 0 && !ts_subtree_visible(tree) && !ts_subtree_named(tree);
+}
+
+// Appends the items of the repetition `tree` to `items`: its children, with each child of the same
+// symbol replaced by its own items. These do not depend on how `ts_subtree_compress` grouped the
+// repetition, so a reused, rebalanced node compares like a newly built one.
+static TS_COLD void ts_subtree__append_repetition_items(
+  Subtree tree,
+  SubtreeArray *items,
+  SubtreeArray *stack
+) {
+  TSSymbol symbol = ts_subtree_symbol(tree);
+  array_clear(stack);
+  array_push(stack, tree);
+  while (stack->size > 0) {
+    Subtree node = array_pop(stack);
+    if (ts_subtree_symbol(node) == symbol && ts_subtree_child_count(node) > 0) {
+      for (uint32_t i = ts_subtree_child_count(node); i > 0; i--) {
+        array_push(stack, ts_subtree_children(node)[i - 1]);
+      }
+    } else {
+      array_push(items, node);
+    }
+  }
+}
+
 int32_t ts_subtree_compare(Subtree left, Subtree right, SubtreePool *pool) {
+  SubtreeArray left_items = array_new(), right_items = array_new(), stack = array_new();
   array_push(&pool->tree_stack, ts_subtree_to_mut_unsafe(left));
   array_push(&pool->tree_stack, ts_subtree_to_mut_unsafe(right));
 
-  while (pool->tree_stack.size > 0) {
+  int32_t result = 0;
+  while (result == 0 && pool->tree_stack.size > 0) {
     right = ts_subtree_from_mut(array_pop(&pool->tree_stack));
     left = ts_subtree_from_mut(array_pop(&pool->tree_stack));
+    if (left.ptr == right.ptr) continue;
 
-    int32_t result = 0;
     if (ts_subtree_symbol(left) < ts_subtree_symbol(right)) result = -1;
     else if (ts_subtree_symbol(right) < ts_subtree_symbol(left)) result = 1;
+    else if (ts_subtree__is_repetition(left) && ts_subtree__is_repetition(right)) {
+      // A repetition that starts with the other one has more items.
+      if (ts_subtree_children(left)[0].ptr == right.ptr) {
+        result = 1;
+      } else if (ts_subtree_children(right)[0].ptr == left.ptr) {
+        result = -1;
+      } else {
+        array_clear(&left_items);
+        array_clear(&right_items);
+        ts_subtree__append_repetition_items(left, &left_items, &stack);
+        ts_subtree__append_repetition_items(right, &right_items, &stack);
+        if (left_items.size < right_items.size) result = -1;
+        else if (right_items.size < left_items.size) result = 1;
+        for (uint32_t i = left_items.size; i > 0 && result == 0; i--) {
+          array_push(&pool->tree_stack, ts_subtree_to_mut_unsafe(*array_get(&left_items, i - 1)));
+          array_push(&pool->tree_stack, ts_subtree_to_mut_unsafe(*array_get(&right_items, i - 1)));
+        }
+      }
+    }
     else if (ts_subtree_child_count(left) < ts_subtree_child_count(right)) result = -1;
     else if (ts_subtree_child_count(right) < ts_subtree_child_count(left)) result = 1;
-    if (result != 0) {
-      array_clear(&pool->tree_stack);
-      return result;
-    }
-
-    for (uint32_t i = ts_subtree_child_count(left); i > 0; i--) {
-      Subtree left_child = ts_subtree_children(left)[i - 1];
-      Subtree right_child = ts_subtree_children(right)[i - 1];
-      array_push(&pool->tree_stack, ts_subtree_to_mut_unsafe(left_child));
-      array_push(&pool->tree_stack, ts_subtree_to_mut_unsafe(right_child));
+    else {
+      for (uint32_t i = ts_subtree_child_count(left); i > 0; i--) {
+        Subtree left_child = ts_subtree_children(left)[i - 1];
+        Subtree right_child = ts_subtree_children(right)[i - 1];
+        array_push(&pool->tree_stack, ts_subtree_to_mut_unsafe(left_child));
+        array_push(&pool->tree_stack, ts_subtree_to_mut_unsafe(right_child));
+      }
     }
   }
 
-  return 0;
+  array_clear(&pool->tree_stack);
+  array_delete(&left_items);
+  array_delete(&right_items);
+  array_delete(&stack);
+  return result;
 }
 
 static inline void ts_subtree_set_has_changes(MutableSubtree *self) {

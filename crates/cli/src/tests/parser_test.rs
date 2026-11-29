@@ -1019,6 +1019,38 @@ fn test_parsing_after_moving_a_token_into_a_repetition_and_back() {
 }
 
 #[test]
+fn test_parsing_after_editing_text_before_an_ambiguous_repetition() {
+    let mut parser = Parser::new();
+    parser
+        .set_language(&get_test_fixture_language("ambiguous_repetition_end"))
+        .unwrap();
+
+    // The comment can end the second command, or be the last item of its fragment.
+    let mut code = b"run a\nrun m n o \\\n  r # x\n\nrun z\n".to_vec();
+    let mut tree = parser.parse(&code, None).unwrap();
+    let expected = concat!(
+        "(source_file (command (fragment (word))) ",
+        "(command (fragment (word) (word) (word) (line_continuation) (word)) (comment)) ",
+        "(command (fragment (word))))"
+    );
+    assert_eq!(tree.root_node().to_sexp(), expected);
+
+    // The reparse reuses the second fragment's repetition, which the first parse regrouped.
+    perform_edit(
+        &mut tree,
+        &mut code,
+        &Edit {
+            position: 5,
+            deleted_length: 0,
+            inserted_text: b"w".to_vec(),
+        },
+    )
+    .unwrap();
+    tree = parser.parse(&code, Some(&tree)).unwrap();
+    assert_eq!(tree.root_node().to_sexp(), expected);
+}
+
+#[test]
 fn test_parsing_after_editing_text_after_a_zero_width_token() {
     let mut parser = Parser::new();
     parser
