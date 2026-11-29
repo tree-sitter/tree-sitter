@@ -940,6 +940,36 @@ fn test_parsing_after_editing_text_before_an_empty_node() {
 }
 
 #[test]
+fn test_parsing_after_editing_text_after_an_empty_node() {
+    let mut parser = Parser::new();
+    parser
+        .set_language(&get_test_fixture_language("eof_empty_node"))
+        .unwrap();
+
+    // The `command` ends with an empty `_eol`. Typing after the spaces leaves it unchanged, so the
+    // reparse reuses it, then has to break it down again for the argument.
+    let mut code = b"CMD   ".to_vec();
+    let mut tree = parser.parse(&code, None).unwrap();
+    assert_eq!(tree.root_node().to_sexp(), "(source_file (command))");
+
+    perform_edit(
+        &mut tree,
+        &mut code,
+        &Edit {
+            position: 6,
+            deleted_length: 0,
+            inserted_text: b"a".to_vec(),
+        },
+    )
+    .unwrap();
+    tree = parser.parse(&code, Some(&tree)).unwrap();
+    assert_eq!(
+        tree.root_node().to_sexp(),
+        "(source_file (command (argument)))"
+    );
+}
+
+#[test]
 fn test_parsing_after_editing_text_after_a_zero_width_token() {
     let mut parser = Parser::new();
     parser
