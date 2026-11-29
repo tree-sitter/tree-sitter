@@ -970,6 +970,55 @@ fn test_parsing_after_editing_text_after_an_empty_node() {
 }
 
 #[test]
+fn test_parsing_after_moving_a_token_into_a_repetition_and_back() {
+    let mut parser = Parser::new();
+    parser
+        .set_language(&get_test_fixture_language("reused_token_in_repetition"))
+        .unwrap();
+
+    let mut code = b"run --opt $a b c".to_vec();
+    let mut tree = parser.parse(&code, None).unwrap();
+    assert_eq!(
+        tree.root_node().to_sexp(),
+        "(source_file (value (word)) (fragment (word) (word)))"
+    );
+
+    // `x` becomes the value, so the `$` that started it is now in `fragment`, where the reparse
+    // reuses it.
+    perform_edit(
+        &mut tree,
+        &mut code,
+        &Edit {
+            position: 9,
+            deleted_length: 0,
+            inserted_text: b" x y".to_vec(),
+        },
+    )
+    .unwrap();
+    tree = parser.parse(&code, Some(&tree)).unwrap();
+    assert_eq!(
+        tree.root_node().to_sexp(),
+        "(source_file (value (word)) (fragment (word) (word) (word) (word)))"
+    );
+
+    perform_edit(
+        &mut tree,
+        &mut code,
+        &Edit {
+            position: 9,
+            deleted_length: 4,
+            inserted_text: Vec::new(),
+        },
+    )
+    .unwrap();
+    tree = parser.parse(&code, Some(&tree)).unwrap();
+    assert_eq!(
+        tree.root_node().to_sexp(),
+        "(source_file (value (word)) (fragment (word) (word)))"
+    );
+}
+
+#[test]
 fn test_parsing_after_editing_text_after_a_zero_width_token() {
     let mut parser = Parser::new();
     parser
