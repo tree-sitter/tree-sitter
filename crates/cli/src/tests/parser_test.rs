@@ -908,6 +908,38 @@ fn test_parsing_after_editing_text_before_a_missing_token() {
 }
 
 #[test]
+fn test_parsing_after_editing_text_before_an_empty_node() {
+    let mut parser = Parser::new();
+    parser
+        .set_language(&get_test_fixture_language("eof_empty_node"))
+        .unwrap();
+
+    // At the end of input `_eol` matches nothing, so the tree has an empty `_eol` after `a`.
+    let mut code = b"CMD a".to_vec();
+    let mut tree = parser.parse(&code, None).unwrap();
+    assert_eq!(
+        tree.root_node().to_sexp(),
+        "(source_file (command (argument)))"
+    );
+
+    perform_edit(
+        &mut tree,
+        &mut code,
+        &Edit {
+            position: 4,
+            deleted_length: 1,
+            inserted_text: b"b".to_vec(),
+        },
+    )
+    .unwrap();
+    tree = parser.parse(&code, Some(&tree)).unwrap();
+    assert_eq!(
+        tree.root_node().to_sexp(),
+        "(source_file (command (argument)))"
+    );
+}
+
+#[test]
 fn test_parsing_after_editing_text_after_a_zero_width_token() {
     let mut parser = Parser::new();
     parser
