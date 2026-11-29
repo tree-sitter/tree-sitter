@@ -146,7 +146,8 @@ impl TokenSets {
 /// - it conflicts lexically with one of the state's [terminals](SymbolView::Terminal). A
 ///   [keyword](Minimizer::keywords) doesn't conflict with the [word
 ///   token](SyntaxGrammar::word_token), nor the word token with a keyword. [`Symbol::End`] is
-///   checked with the conflicts of terminal 0.
+///   checked with the conflicts of terminal 0, but only in a grammar with [a null
+///   character](LexicalGrammar::has_null_character).
 ///
 /// None of these apply to a token the state already has, and the last doesn't apply to a token
 /// the state [reserves](ParseState::reserved_words).
@@ -194,7 +195,9 @@ impl TakeableTokens {
             // TODO: During the 0.29 release cycle, once no token can match the end of input (see
             // `ADVANCE_MAP` in `render.rs`), `End` conflicts with nothing: remove this check and
             // its mention in `TakeableTokens`'s doc comment.
-            if minimizer.token_conflict_map.does_conflict(0, existing) {
+            if minimizer.lexical_grammar.has_null_character
+                && minimizer.token_conflict_map.does_conflict(0, existing)
+            {
                 TokenSets::set_bit(row, indexer.index(Symbol::End));
             }
         }

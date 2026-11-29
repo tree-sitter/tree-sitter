@@ -18,5 +18,5 @@ c
   (heredoc_body
     (heredoc_content)
     (heredoc_end))
-  (ERROR)
-  (identifier))
+  (ERROR
+    (identifier)))
