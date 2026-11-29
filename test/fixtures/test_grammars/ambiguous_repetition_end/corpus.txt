@@ -1,0 +1,22 @@
+================================================================================
+comment after a continued line
+================================================================================
+run m n o \
+  r # x
+
+run z
+
+---
+
+(source_file
+  (command
+    (fragment
+      (word)
+      (word)
+      (word)
+      (line_continuation)
+      (word))
+    (comment))
+  (command
+    (fragment
+      (word))))
