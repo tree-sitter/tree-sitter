@@ -831,6 +831,16 @@ static Subtree ts_parser__reuse_node(
     }
 
     TSSymbol leaf_symbol = ts_subtree_leaf_symbol(result);
+
+    // A node that matches nothing has no first token, only itself, and so does a node that starts
+    // with one. Only a rule with `eof()` matches nothing, at the end of input, where the parser
+    // derives it again, so skip it.
+    if (leaf_symbol >= self->language->token_count && leaf_symbol < self->language->symbol_count) {
+      LOG("cant_reuse_empty_node tree:%s", TREE_NAME(result));
+      reusable_node_advance(&self->reusable_node);
+      continue;
+    }
+
     ts_language_table_entry(self->language, *state, leaf_symbol, table_entry);
     if (!ts_parser__can_reuse_first_leaf(self, *state, result, table_entry)) {
       LOG(
