@@ -528,7 +528,15 @@ fn generate_c_bindings(ctx: &InitContext, opts: &GenerateOpts, bindings_dir: &Pa
             ctx.repo_path.join("CMakeLists.txt"),
             ctx.allow_update,
             |path| generate_file(path, CMAKELISTS_TXT_TEMPLATE, ctx.language_name, opts),
-            update_c_cmakelists,
+            |path| {
+                regenerate_if_missing(
+                    path,
+                    "Could not find TREE_SITTER_CLI",
+                    CMAKELISTS_TXT_TEMPLATE,
+                    ctx.language_name,
+                    opts,
+                )
+            },
         )?;
 
         Ok(())
@@ -821,16 +829,6 @@ fn update_c_makefile(path: &Path, opts: &GenerateOpts) -> Result<()> {
             "\n\n# repository",
             &format!("\nDESCRIPTION := {description}\n\n# repository"),
         );
-        write_file(path, contents)?;
-    }
-    Ok(())
-}
-
-fn update_c_cmakelists(path: &Path) -> Result<()> {
-    let mut contents = fs::read_to_string(path)?;
-    if !contents.contains(r#" "Tree-sitter CLI" REQUIRED"#) {
-        info!("Updating requirements in CMakeLists.txt");
-        contents = contents.replace(r#" "Tree-sitter CLI")"#, r#" "Tree-sitter CLI" REQUIRED)"#);
         write_file(path, contents)?;
     }
     Ok(())
