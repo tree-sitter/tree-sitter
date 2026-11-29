@@ -70,6 +70,10 @@ pub struct LexicalGrammar {
     pub nfa: Nfa,
     pub variables: Vec<LexicalVariable>,
     pub eof_start_state: NfaStateId,
+    /// Whether a token or separator has an explicit null character, which until 0.29 can also
+    /// match the end of input (see [`Diagnostic::NullCharacter`](crate::Diagnostic)).
+    // TODO: Remove during the 0.29 release cycle, along with its use in `TakeableTokens::new`.
+    pub has_null_character: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]

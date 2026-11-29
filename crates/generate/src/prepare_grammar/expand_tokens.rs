@@ -96,6 +96,7 @@ pub fn expand_tokens(
         precedence_stack: vec![0],
     };
     let mut separators_null_rule = None;
+    let mut has_null_character = false;
     let separator_root = build_separator(pool, separator_roots);
 
     let mut variables = Vec::with_capacity(lexical_variables.len());
@@ -128,6 +129,7 @@ pub fn expand_tokens(
         // end of input, along with the `diagnostics` parameter.
         let null_rule = builder.null_rule.take();
         if let Some(rule) = null_rule {
+            has_null_character = true;
             let location = if variable.kind == VariableType::Anonymous {
                 None
             } else {
@@ -172,6 +174,7 @@ pub fn expand_tokens(
     // TODO: Remove during the 0.29 release cycle, when the null character stops matching the end
     // of input.
     if let Some(rule) = separators_null_rule {
+        has_null_character = true;
         diagnostics.push(null_character(
             pool,
             rule,
@@ -183,6 +186,7 @@ pub fn expand_tokens(
         nfa: builder.nfa,
         variables,
         eof_start_state,
+        has_null_character,
     })
 }
 
