@@ -201,6 +201,14 @@ static TS_COLD void ts_parser__log_tree(TSParser *self, Subtree tree) {
   fputs("\n", self->dot_graph_file);
 }
 
+// Whether `tree` is a node that matches nothing. Only a rule with `eof()` matches nothing, at the
+// end of input, where the parser derives it again.
+static inline bool ts_parser__is_empty_node(const TSParser *self, Subtree tree) {
+  if (ts_subtree_child_count(tree) > 0) return false;
+  TSSymbol symbol = ts_subtree_symbol(tree);
+  return symbol >= self->language->token_count && symbol < self->language->symbol_count;
+}
+
 static bool ts_parser__breakdown_top_of_stack(
   TSParser *self,
   StackVersion version
@@ -221,6 +229,9 @@ static bool ts_parser__breakdown_top_of_stack(
 
       for (uint32_t j = 0, n = ts_subtree_child_count(parent); j < n; j++) {
         Subtree child = ts_subtree_children(parent)[j];
+        // An empty node is at the end of input, and so is everything after it. Pushed, it would end
+        // the breakdown before the child that the next token may continue.
+        if (ts_parser__is_empty_node(self, child)) break;
         pending = ts_subtree_child_count(child) > 0;
 
         if (ts_subtree_is_error(child)) {
