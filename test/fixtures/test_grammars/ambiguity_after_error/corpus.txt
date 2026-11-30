@@ -1,0 +1,17 @@
+================================================================================
+string with an expansion, then an unquoted string
+================================================================================
+RUN "$y"
+RUN a3
+
+---
+
+(source_file
+  (command
+    (string
+      (double_quoted_string
+        (expansion
+          (variable)))))
+  (command
+    (string
+      (unquoted_string))))

@@ -881,6 +881,50 @@ fn test_parsing_after_editing_text_after_an_empty_node() {
 }
 
 #[test]
+fn test_parsing_after_undoing_an_error_before_an_ambiguous_node() {
+    let mut parser = Parser::new();
+    parser
+        .set_language(&get_test_fixture_language("ambiguity_after_error"))
+        .unwrap();
+
+    let mut code = b"RUN \"$y\"\nRUN a3\n".to_vec();
+    let mut tree = parser.parse(&code, None).unwrap();
+    let expected = concat!(
+        "(source_file ",
+        "(command (string (double_quoted_string (expansion (variable))))) ",
+        "(command (string (unquoted_string))))"
+    );
+    assert_eq!(tree.root_node().to_sexp(), expected);
+
+    // Without its variable, the `$` is an error, and the reparse keeps the tree that splits `a3`.
+    // That tree's last command was reduced after the other tree finished, so undoing the edit must
+    // not reuse it.
+    perform_edit(
+        &mut tree,
+        &mut code,
+        &Edit {
+            position: 6,
+            deleted_length: 0,
+            inserted_text: b"\nRUN".to_vec(),
+        },
+    )
+    .unwrap();
+    tree = parser.parse(&code, Some(&tree)).unwrap();
+    perform_edit(
+        &mut tree,
+        &mut code,
+        &Edit {
+            position: 6,
+            deleted_length: 4,
+            inserted_text: Vec::new(),
+        },
+    )
+    .unwrap();
+    tree = parser.parse(&code, Some(&tree)).unwrap();
+    assert_eq!(tree.root_node().to_sexp(), expected);
+}
+
+#[test]
 fn test_parsing_after_editing_text_after_a_zero_width_token() {
     let mut parser = Parser::new();
     parser
