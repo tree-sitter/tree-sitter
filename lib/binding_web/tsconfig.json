@@ -4,7 +4,8 @@
     "module": "es2022",
     "lib": [
       "es2022",
-      "dom"
+      "dom",
+      "esnext.disposable"
     ],
     "declaration": true,
     "declarationMap": true,
