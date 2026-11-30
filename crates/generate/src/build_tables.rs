@@ -173,7 +173,11 @@ pub fn build_tables(
         str_pool,
     );
     populate_external_lex_states(&mut parse_table, syntax_grammar);
-    mark_fragile_tokens(&mut parse_table, &token_conflict_map);
+    mark_fragile_tokens(
+        &mut parse_table,
+        &token_conflict_map,
+        &lex_tables.tokens_lexed_with_separators,
+    );
     parse_table
         .action_lists
         .canonicalize(&mut parse_table.states);
@@ -521,7 +525,11 @@ fn identify_keywords(
         .collect()
 }
 
-fn mark_fragile_tokens(parse_table: &mut ParseTable, token_conflict_map: &TokenConflictMap) {
+fn mark_fragile_tokens(
+    parse_table: &mut ParseTable,
+    token_conflict_map: &TokenConflictMap,
+    tokens_lexed_with_separators: &TokenSet,
+) {
     let mut valid_terminal_indices = Vec::new();
     for state in &mut parse_table.states {
         valid_terminal_indices.clear();
@@ -532,6 +540,12 @@ fn mark_fragile_tokens(parse_table: &mut ParseTable, token_conflict_map: &TokenC
         }
         for (token, id) in state.terminal_entries.iter_mut() {
             if let SymbolView::Terminal(index) = token.view() {
+                // Some lex state keeps separators before such a token as its content, and others
+                // skip them. So the token may not start where lexing it here would.
+                if tokens_lexed_with_separators.contains_terminal(usize::from(index)) {
+                    id.set_reusable(false);
+                    continue;
+                }
                 for &i in &valid_terminal_indices {
                     if token_conflict_map.does_overlap(usize::from(i), usize::from(index)) {
                         id.set_reusable(false);
