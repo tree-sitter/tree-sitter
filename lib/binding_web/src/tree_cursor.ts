@@ -42,6 +42,10 @@ export class TreeCursor {
     this.handles.fill(0);
   }
 
+  [Symbol.dispose](): void {
+    this.delete();
+  }
+
   /** Get the tree cursor's current {@link Node}. */
   get currentNode(): Node {
     marshalTreeCursor(this);

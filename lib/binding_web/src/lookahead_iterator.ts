@@ -59,6 +59,9 @@ export class LookaheadIterator implements Iterable<string> {
     this[0] = 0;
   }
 
+  [Symbol.dispose](): void {
+    this.delete();
+  }
 
   /**
    * Reset the lookahead iterator.

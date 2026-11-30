@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeAll, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeAll, beforeEach, afterEach, vi } from 'vitest';
 import helper, { type LanguageName } from './helper';
 import type { ParseState, Tree } from '../src';
 import { Parser, Language } from '../src';
@@ -21,6 +21,18 @@ describe('Parser', () => {
 
   afterEach(() => {
     parser.delete();
+  });
+
+  it('deletes a parsed tree when its using scope exits', () => {
+    parser.setLanguage(JavaScript);
+    const tree = parser.parse('a + b');
+    const deleteTree = vi.spyOn(tree!, 'delete');
+    {
+      using scopedTree = tree;
+      expect(scopedTree?.rootNode.text).toBe('a + b');
+      expect(deleteTree).not.toHaveBeenCalled();
+    }
+    expect(deleteTree).toHaveBeenCalledTimes(1);
   });
 
   describe('.setLanguage', () => {

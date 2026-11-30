@@ -66,6 +66,10 @@ export class Tree {
     this[0] = 0;
   }
 
+  [Symbol.dispose](): void {
+    this.delete();
+  }
+
   /** Get the root node of the syntax tree. */
   get rootNode(): Node {
     C._ts_tree_root_node_wasm(this[0]);
