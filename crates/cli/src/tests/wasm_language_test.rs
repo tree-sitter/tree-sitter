@@ -231,7 +231,8 @@ fn test_wasm_scanner_logging() {
         parser.set_logger(Some(Box::new(move |log_type, message| {
             if log_type == LogType::Lex
                 && (message == "failed to format log message"
-                    || message.starts_with("Found a percent string"))
+                    || message.starts_with("Found a percent string")
+                    || message.starts_with("Lengths:"))
             {
                 sender.send(message.to_owned()).unwrap();
             }
@@ -250,6 +251,7 @@ fn test_wasm_scanner_logging() {
                 "failed to format log message",
                 "failed to format log message",
                 "Found a percent string delimited by '(' and ')'",
+                "Lengths: -1 2 -3 -17179869184 5, widths: [7   ] [ab]",
             ]
         );
     });

@@ -90,6 +90,13 @@ bool tree_sitter_external_tokens_external_scanner_scan(
           scanner->open_delimiter,
           scanner->close_delimiter
         );
+        // Also log arguments of various sizes, including an 8-byte one that
+        // needs padding when passed on wasm32.
+        lexer->log(
+          lexer,
+          "Lengths: %hhd %hu %ld %lld %zu, widths: [%*d] [%.*s]",
+          255, 65538, -3L, -(4LL << 32), (size_t)5, -4, 7, 2, "abc"
+        );
         lexer->result_symbol = percent_string;
         return true;
       }

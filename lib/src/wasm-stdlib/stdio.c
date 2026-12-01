@@ -14,9 +14,10 @@ static const char *parse_number(const char *p, int *result) {
   return p;
 }
 
-// Supports the `-` and `0` flags, field widths, precision for strings, and the
-// `s`, `c`, `d`, `i`, `u`, `x`, `X`, `p`, `zu`, and `%` conversions. Other
-// conversions are written as-is, without consuming an argument.
+// Supports the `-` and `0` flags, field widths, precision for strings, `*` for
+// either, the `hh`, `h`, `l`, `ll`, `j`, `z`, and `t` length modifiers, and the
+// `s`, `c`, `d`, `i`, `u`, `x`, `X`, `p`, and `%` conversions. Other
+// conversions are written as-is.
 int vsnprintf(char *restrict buffer, size_t buffsz, const char *restrict format, va_list args) {
   if (!buffer || buffsz == 0 || !format) return -1;
 
@@ -37,18 +38,43 @@ int vsnprintf(char *restrict buffer, size_t buffsz, const char *restrict format,
         else if (*p == '0') pad = '0';
         else if (*p != '+' && *p != ' ' && *p != '#') break;
       }
+      if (*p == '*') {
+        p++;
+        width = va_arg(args, int);
+        // A negative width argument means left-justification.
+        if (width < 0) {
+          left_justify = true;
+          width = width < -INT32_MAX ? INT32_MAX : -width;
+        }
+      } else {
+        p = parse_number(p, &width);
+      }
       if (left_justify) pad = ' ';
 
-      p = parse_number(p, &width);
-
       int precision = -1;
-      if (*p == '.') p = parse_number(p + 1, &precision);
+      if (*p == '.') {
+        if (*++p == '*') {
+          p++;
+          // A negative precision argument means no precision.
+          precision = va_arg(args, int);
+          if (precision < 0) precision = -1;
+        } else {
+          p = parse_number(p, &precision);
+        }
+      }
+
+      // Length modifiers, where `H` stands for `hh` and `L` for `ll`. Since
+      // `intmax_t` is `long long` on wasm32, `j` is read like `ll`.
+      char length = 0;
+      for (; *p == 'h' || *p == 'l' || *p == 'j' || *p == 'z' || *p == 't'; p++) {
+        length = length == *p ? (char)(*p - 'a' + 'A') : *p;
+      }
 
       // Stop at an incomplete conversion, rather than reading past the end.
       if (!*p) break;
 
       // Numeric conversions set a nonzero base.
-      size_t value = 0;
+      unsigned long long value = 0;
       unsigned base = 0;
       bool negative = false;
       switch (*p) {
@@ -65,38 +91,36 @@ int vsnprintf(char *restrict buffer, size_t buffsz, const char *restrict format,
           break;
         case 'd':
         case 'i': {
-          int n = va_arg(args, int);
+          long long n = length == 'L' || length == 'j' ? va_arg(args, long long)
+            : length == 'l' ? va_arg(args, long)
+            : length == 'z' || length == 't' ? va_arg(args, __PTRDIFF_TYPE__)
+            : va_arg(args, int);
+          if (length == 'H') n = (signed char)n;
+          if (length == 'h') n = (short)n;
           negative = n < 0;
-          value = negative ? 0 - (size_t)n : (size_t)n;
+          value = negative ? 0 - (unsigned long long)n : (unsigned long long)n;
           base = 10;
           break;
         }
         case 'u':
-          value = va_arg(args, unsigned int);
-          base = 10;
-          break;
         case 'x':
         case 'X':
-          value = va_arg(args, unsigned int);
-          base = 16;
+          value = length == 'L' || length == 'j' ? va_arg(args, unsigned long long)
+            : length == 'l' ? va_arg(args, unsigned long)
+            : length == 'z' || length == 't' ? va_arg(args, size_t)
+            : va_arg(args, unsigned int);
+          if (length == 'H') value = (unsigned char)value;
+          if (length == 'h') value = (unsigned short)value;
+          base = *p == 'u' ? 10 : 16;
           break;
         case 'p':
           value = (uintptr_t)va_arg(args, void *);
           base = 16;
           break;
-        case 'z':
-          if (p[1] == 'u') {
-            p++;
-            value = va_arg(args, size_t);
-            base = 10;
-            break;
-          }
-          // fall through
         default:
-          temp[0] = '%';
-          temp[1] = *p;
-          str = temp;
-          len = 2;
+          // Write other conversions as-is, from the `%` onward.
+          len = (int)(p - str) + 1;
+          width = 0;
           break;
       }
 
