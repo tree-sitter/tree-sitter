@@ -37,11 +37,12 @@ pub use parse_grammar::ParseGrammarError;
 use parse_grammar::parse_grammar;
 use prepare_grammar::prepare_grammar;
 pub use prepare_grammar::{
-    ConflictingPrecedenceOrderingError, EmptyStringExtraError, ExpandRegexError,
-    ExpandRepeatsError, ExpandRuleError, ExpandTokensError, ExpandTokensProcessingError,
-    ExtractTokensError, FlattenGrammarError, InternSymbolsError, NonAsciiByteClassError,
-    NonTerminalWordTokenError, PatternSpan, PrepareGrammarError, ProcessInlinesError, RegexError,
-    RegexErrorKind, SingleSymbolCycleError, UndeclaredPrecedenceError, ValidatePrecedenceError,
+    ConflictingPrecedenceOrderingError, EmptyStringExtraError, EofEndingExtraError,
+    ExpandRegexError, ExpandRepeatsError, ExpandRuleError, ExpandTokensError,
+    ExpandTokensProcessingError, ExtractTokensError, FlattenGrammarError, InternSymbolsError,
+    NonAsciiByteClassError, NonTerminalWordTokenError, PatternSpan, PrepareGrammarError,
+    ProcessInlinesError, RegexError, RegexErrorKind, SingleSymbolCycleError,
+    UndeclaredPrecedenceError, ValidateExtrasError, ValidatePrecedenceError,
 };
 use render::render_c_code;
 pub use render::{ABI_VERSION_MAX, ABI_VERSION_MIN, RenderError};
