@@ -2196,15 +2196,16 @@ fn test_parsing_with_scanner_logging() {
         .set_language(&get_test_fixture_language("external_tokens"))
         .unwrap();
 
-    let mut found = false;
-    // SAFETY: the logger borrows `found` and is only invoked during the `parse`
-    // call below, while `found` is in scope.
+    let mut messages = Vec::new();
+    // SAFETY: the logger borrows `messages` and is only invoked during the
+    // `parse` call below, while `messages` is in scope.
     unsafe {
         parser.set_logger_unchecked(Some(Box::new(|log_type, message| {
             if log_type == LogType::Lex
-                && message == "Found a percent string delimited by '(' and ')'"
+                && (message.starts_with("Found a percent string")
+                    || message.starts_with("Lengths:"))
             {
-                found = true;
+                messages.push(message.to_owned());
             }
         })));
     }
@@ -2212,7 +2213,13 @@ fn test_parsing_with_scanner_logging() {
     let source_code = "x + %(sup (external) scanner?)";
 
     parser.parse(source_code, None).unwrap();
-    assert!(found);
+    assert_eq!(
+        messages,
+        [
+            "Found a percent string delimited by '(' and ')'",
+            "Lengths: -1 2 -3 -17179869184 5, widths: [7   ] [ab]",
+        ]
+    );
 }
 
 #[test]
