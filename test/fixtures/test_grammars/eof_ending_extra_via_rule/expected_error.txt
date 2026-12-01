@@ -1,0 +1,1 @@
+The extra rule `comment` can end with the rule `_eol`, which can end with `eof()`.

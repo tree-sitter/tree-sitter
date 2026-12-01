@@ -63,7 +63,7 @@ pub enum PrepareGrammarError {
     FlattenGrammar(#[from] FlattenGrammarError),
     ExpandTokens(#[from] ExpandTokensError),
     ProcessInlines(#[from] ProcessInlinesError),
-    ValidateExtras(#[from] EmptyStringExtraError),
+    ValidateExtras(#[from] ValidateExtrasError),
 }
 
 pub type ValidatePrecedenceResult<T> = Result<T, ValidatePrecedenceError>;
@@ -94,6 +94,15 @@ impl std::fmt::Display for SingleSymbolCycleError {
     }
 }
 
+pub type ValidateExtrasResult<T> = Result<T, ValidateExtrasError>;
+
+#[derive(Debug, Error, Serialize, Deserialize, PartialEq, Eq)]
+#[error(transparent)]
+pub enum ValidateExtrasError {
+    EmptyString(#[from] EmptyStringExtraError),
+    EofEnding(#[from] EofEndingExtraError),
+}
+
 #[derive(Debug, Error, Serialize, Deserialize, PartialEq, Eq)]
 #[error(
     "The extra rule `{0}` matches the empty string.
@@ -102,6 +111,29 @@ Tree-sitter does not support extras that match the empty string.
 "
 )]
 pub struct EmptyStringExtraError(pub Box<str>);
+
+/// A non-terminal extra that can end with `eof()`.
+#[derive(Debug, Error, Serialize, Deserialize, PartialEq, Eq)]
+pub struct EofEndingExtraError {
+    /// The extra rule.
+    pub extra: Box<str>,
+    /// The rule that ends with `eof()`: the extra itself, or a rule that can end it.
+    pub rule: Box<str>,
+}
+
+impl std::fmt::Display for EofEndingExtraError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.rule == self.extra {
+            write!(f, "The extra rule `{}` can end with `eof()`.", self.extra)
+        } else {
+            write!(
+                f,
+                "The extra rule `{}` can end with the rule `{}`, which can end with `eof()`.",
+                self.extra, self.rule
+            )
+        }
+    }
+}
 
 #[derive(Debug, Error, Serialize, Deserialize, PartialEq, Eq)]
 #[error("Undeclared precedence '{}' in rule '{}'", self.precedence, self.rule)]
@@ -241,15 +273,18 @@ fn get_cycle(
     None
 }
 
-/// Reject extras that can match the empty string through internal tokens and rules.
-/// Parsing an extra doesn't change the parse state, so the parser could keep parsing
-/// an empty one at the same position.
+/// Reject extras that the parser cannot handle. Parsing an extra does not change the parse state,
+/// so an extra cannot:
+/// - match the empty string through internal tokens and rules, or the parser could keep parsing one
+///   at the same position.
+/// - end with `eof()`, if it is a non-terminal. Nothing after an extra checks where it ended, so
+///   the parser ends one without looking at the next token.
 fn validate_extras(
     grammar: &InputGrammar,
     extra_symbols: &[Symbol],
     lexical_grammar: &LexicalGrammar,
     productions: &ProductionStore,
-) -> Result<(), EmptyStringExtraError> {
+) -> ValidateExtrasResult<()> {
     let mut empty = EmptyMatches::new(lexical_grammar, productions);
     for symbol in extra_symbols {
         let (matches_empty, name) = match symbol.view() {
@@ -269,7 +304,49 @@ fn validate_extras(
             SymbolView::End | SymbolView::EndOfNonTerminalExtra => unreachable!(),
         };
         if matches_empty {
-            return Err(EmptyStringExtraError(grammar.pool.resolve(name).into()));
+            Err(EmptyStringExtraError(grammar.pool.resolve(name).into()))?;
+        }
+    }
+
+    // The rules that can end a non-terminal extra, by index. A rule without `eof()` is fine
+    // wherever it ends an extra, so the walks from different extras share these.
+    let mut reached = BitVec::new();
+    reached.resize(productions.var_prods.len(), false);
+    let mut stack = Vec::new();
+    for extra in extra_symbols
+        .iter()
+        .filter_map(|symbol| symbol.non_terminal_index())
+    {
+        let extra = usize::from(extra);
+        if reached[extra] {
+            continue;
+        }
+        reached.set(extra, true);
+        stack.push(extra);
+        while let Some(index) = stack.pop() {
+            let (start, end) = productions.var_prods[index];
+            for id in start..end {
+                let production = productions.production(id);
+                if production.requires_eof_lookahead {
+                    Err(EofEndingExtraError {
+                        extra: grammar.pool.resolve(grammar.variables[extra].name).into(),
+                        rule: grammar.pool.resolve(grammar.variables[index].name).into(),
+                    })?;
+                }
+                // A rule in the last step ends the extra wherever this production does. A rule in
+                // an earlier step ends it only where the steps after it match nothing, which takes
+                // an `eof()` that this walk reaches through the last step.
+                let last_rule = production
+                    .steps
+                    .last()
+                    .and_then(|step| step.non_terminal_index());
+                if let Some(next) = last_rule.map(usize::from)
+                    && !reached[next]
+                {
+                    reached.set(next, true);
+                    stack.push(next);
+                }
+            }
         }
     }
     Ok(())
@@ -777,8 +854,9 @@ mod tests {
         ] {
             assert_eq!(
                 prepare_grammar(grammar, &mut Vec::new()).err(),
-                matches_empty
-                    .then(|| PrepareGrammarError::from(EmptyStringExtraError("comment".into())))
+                matches_empty.then(|| PrepareGrammarError::ValidateExtras(
+                    ValidateExtrasError::EmptyString(EmptyStringExtraError("comment".into()))
+                ))
             );
         }
     }
@@ -833,9 +911,9 @@ mod tests {
         // The same memo must still identify the second extra as nullable.
         assert_eq!(
             prepare_grammar(grammar, &mut Vec::new()).err(),
-            Some(PrepareGrammarError::ValidateExtras(EmptyStringExtraError(
-                "second".into()
-            )))
+            Some(PrepareGrammarError::ValidateExtras(
+                ValidateExtrasError::EmptyString(EmptyStringExtraError("second".into()))
+            ))
         );
     }
 
