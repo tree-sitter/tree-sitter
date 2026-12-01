@@ -760,7 +760,15 @@ pub fn run_wasm_stdlib() -> Result<()> {
     let wasm_opt_exe = ensure_binaryen_exists()?;
 
     let opt_output = Command::new(&wasm_opt_exe)
-        .args(["stdlib.wasm", "-Os", "-o", "stdlib.wasm"])
+        .args([
+            "stdlib.wasm",
+            "-Os",
+            // These custom sections aren't used at runtime.
+            "--strip-producers",
+            "--strip-target-features",
+            "-o",
+            "stdlib.wasm",
+        ])
         .output()?;
 
     bail_on_err(
