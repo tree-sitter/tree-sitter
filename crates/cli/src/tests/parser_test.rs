@@ -2201,7 +2201,9 @@ fn test_parsing_with_scanner_logging() {
     // call below, while `found` is in scope.
     unsafe {
         parser.set_logger_unchecked(Some(Box::new(|log_type, message| {
-            if log_type == LogType::Lex && message == "Found a percent string" {
+            if log_type == LogType::Lex
+                && message == "Found a percent string delimited by '(' and ')'"
+            {
                 found = true;
             }
         })));

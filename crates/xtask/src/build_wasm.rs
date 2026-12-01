@@ -744,6 +744,7 @@ pub fn run_wasm_stdlib() -> Result<()> {
             "-Wl,--export=__wasm_call_ctors",
             "-Wl,--export=__stack_pointer",
             "-Wl,--export=reset_heap",
+            "-Wl,--export=vsnprintf",
         ])
         .args(&export_flags)
         .arg("-Icrates/language/wasm/include")

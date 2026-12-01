@@ -86,6 +86,7 @@ typedef struct {
 
 typedef struct {
   wasmtime_func_t reset_heap;
+  wasmtime_func_t vsnprintf;
   wasmtime_func_t proc_exit;
   wasmtime_func_t abort;
   wasmtime_func_t assert_fail;
@@ -178,11 +179,26 @@ typedef struct {
   int32_t get_column;
   int32_t is_at_included_range_start;
   int32_t eof;
+  int32_t log;
 } LexerInWasmMemory;
+
+_Static_assert(
+  (sizeof(LexerInWasmMemory) - offsetof(LexerInWasmMemory, advance)) / sizeof(int32_t) ==
+  (sizeof(TSLexer) - offsetof(TSLexer, advance)) / sizeof(void (*)(void)),
+  "LexerInWasmMemory must have a field for each function in TSLexer"
+);
 
 // Linear memory layout:
 // [ <-- stack | stdlib statics | lexer | language statics --> | serialization_buffer | heap --> ]
 #define MAX_MEMORY_SIZE (128 * 1024 * 1024 / MEMORY_PAGE_SIZE)
+
+static uint32_t ts_wasm_store__heap_address(TSWasmStore *self) {
+  return self->current_memory_offset + TREE_SITTER_SERIALIZATION_BUFFER_SIZE;
+}
+
+static uint32_t ts_wasm_store__serialization_buffer_address(TSWasmStore *self) {
+  return self->current_memory_offset;
+}
 
 /************************
  * WasmDylinkMemoryInfo
@@ -392,6 +408,51 @@ static wasm_trap_t *callback__lexer_eof(
   TSLexer *lexer = store->current_lexer;
   bool result = lexer->eof(lexer);
   args_and_results[0].i32 = result;
+  return NULL;
+}
+
+static wasm_trap_t *callback__lexer_log(
+  void *env,
+  wasmtime_caller_t* caller,
+  wasmtime_val_raw_t *args_and_results,
+  size_t args_and_results_len
+) {
+  ts_assert(args_and_results_len == 3);
+  TSWasmStore *store = env;
+  Lexer *lexer = (Lexer *)store->current_lexer;
+  if (!lexer->logger.log) return NULL;
+
+  // The format arguments are in Wasm memory, so the message is formatted by the
+  // stdlib's `vsnprintf`. Like the native lexer's `debug_buffer`, the
+  // serialization buffer doubles as a log buffer, as it's unused while scanning.
+  wasmtime_context_t *context = wasmtime_caller_context(caller);
+  uint32_t buffer_address = ts_wasm_store__serialization_buffer_address(store);
+  wasmtime_val_raw_t vsnprintf_args_and_results[4] = {
+    {.i32 = buffer_address},
+    {.i32 = TREE_SITTER_SERIALIZATION_BUFFER_SIZE},
+    args_and_results[1], // the format string
+    args_and_results[2], // the variadic arguments, i.e. a `va_list`
+  };
+  wasm_trap_t *trap = NULL;
+  wasmtime_error_t *error = wasmtime_func_call_unchecked(
+    context,
+    &store->builtin_fn_indices.vsnprintf,
+    vsnprintf_args_and_results,
+    array_len(vsnprintf_args_and_results),
+    &trap
+  );
+  ts_assert(!error);
+  if (trap) return trap;
+
+  int32_t length = vsnprintf_args_and_results[0].i32;
+  if (length < 0) return NULL;
+  if (length >= TREE_SITTER_SERIALIZATION_BUFFER_SIZE) {
+    length = TREE_SITTER_SERIALIZATION_BUFFER_SIZE - 1;
+  }
+  const uint8_t *memory = wasmtime_memory_data(context, &store->memory);
+  memcpy(lexer->debug_buffer, &memory[buffer_address], length);
+  lexer->debug_buffer[length] = '\0';
+  lexer->logger.log(lexer->logger.payload, TSLogTypeLex, lexer->debug_buffer);
   return NULL;
 }
 
@@ -742,6 +803,11 @@ TSWasmStore *ts_wasm_store_new(TSWasmEngine *engine, TSWasmError *wasm_error) {
       callback__lexer_eof,
       wasm_functype_new_1_1(wasm_valtype_new_i32(), wasm_valtype_new_i32())
     },
+    {
+      &lexer.log,
+      callback__lexer_log,
+      wasm_functype_new_3_0(wasm_valtype_new_i32(), wasm_valtype_new_i32(), wasm_valtype_new_i32())
+    },
   };
 
   // Define builtin functions that can be imported by scanners.
@@ -988,6 +1054,11 @@ TSWasmStore *ts_wasm_store_new(TSWasmEngine *engine, TSWasmError *wasm_error) {
         continue;
       }
 
+      if (name_eq(name, "vsnprintf")) {
+        self->builtin_fn_indices.vsnprintf = export.of.func;
+        continue;
+      }
+
       for (uint32_t j = 0; j < stdlib_symbols_len; j++) {
         if (name_eq(name, STDLIB_SYMBOLS[j])) {
           self->stdlib_fn_indices[j] = export.of.func;
@@ -1002,6 +1073,15 @@ TSWasmStore *ts_wasm_store_new(TSWasmEngine *engine, TSWasmError *wasm_error) {
     format(
       &wasm_error->message,
       "missing malloc reset function in Wasm stdlib"
+    );
+    goto error;
+  }
+
+  if (self->builtin_fn_indices.vsnprintf.store_id == 0) {
+    wasm_error->kind = TSWasmErrorKindInstantiate;
+    format(
+      &wasm_error->message,
+      "missing vsnprintf function in Wasm stdlib"
     );
     goto error;
   }
@@ -1097,14 +1177,6 @@ size_t ts_wasm_store_language_count(const TSWasmStore *self) {
     }
   }
   return result;
-}
-
-static uint32_t ts_wasm_store__heap_address(TSWasmStore *self) {
-  return self->current_memory_offset + TREE_SITTER_SERIALIZATION_BUFFER_SIZE;
-}
-
-static uint32_t ts_wasm_store__serialization_buffer_address(TSWasmStore *self) {
-  return self->current_memory_offset;
 }
 
 static wasmtime_func_t ts_wasm_store__get_function(
