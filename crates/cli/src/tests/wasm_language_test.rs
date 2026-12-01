@@ -229,14 +229,28 @@ fn test_wasm_scanner_logging() {
 
         let (sender, receiver) = mpsc::channel();
         parser.set_logger(Some(Box::new(move |log_type, message| {
-            if log_type == LogType::Lex && message.starts_with("Found a percent string") {
+            if log_type == LogType::Lex
+                && (message == "failed to format log message"
+                    || message.starts_with("Found a percent string"))
+            {
                 sender.send(message.to_owned()).unwrap();
             }
         })));
-        parser.parse(source, None).unwrap();
+
+        // Messages that can't be formatted are logged as placeholders, without
+        // failing the parse.
+        let logged_tree = parser.parse(source, None).unwrap();
         assert_eq!(
-            receiver.try_recv().unwrap(),
-            "Found a percent string delimited by '(' and ')'"
+            logged_tree.root_node().to_sexp(),
+            tree.root_node().to_sexp()
+        );
+        assert_eq!(
+            receiver.try_iter().collect::<Vec<_>>(),
+            [
+                "failed to format log message",
+                "failed to format log message",
+                "Found a percent string delimited by '(' and ')'",
+            ]
         );
     });
 }

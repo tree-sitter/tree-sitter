@@ -433,6 +433,11 @@ static wasm_trap_t *callback__lexer_log(
     args_and_results[1], // the format string
     args_and_results[2], // the variadic arguments, i.e. a `va_list`
   };
+  // Logging shouldn't fail the parse, so if the message can't be formatted,
+  // log a placeholder instead. If formatting traps, its stack frame is never
+  // popped, so the stack pointer must be restored.
+  wasmtime_val_t stack_pointer;
+  wasmtime_global_get(context, &store->stack_pointer_global, &stack_pointer);
   wasm_trap_t *trap = NULL;
   wasmtime_error_t *error = wasmtime_func_call_unchecked(
     context,
@@ -442,10 +447,20 @@ static wasm_trap_t *callback__lexer_log(
     &trap
   );
   ts_assert(!error);
-  if (trap) return trap;
 
-  int32_t length = vsnprintf_args_and_results[0].i32;
-  if (length < 0) return NULL;
+  int32_t length;
+  if (trap) {
+    wasm_trap_delete(trap);
+    error = wasmtime_global_set(context, &store->stack_pointer_global, &stack_pointer);
+    ts_assert(!error);
+    length = -1;
+  } else {
+    length = vsnprintf_args_and_results[0].i32;
+  }
+  if (length < 0) {
+    lexer->logger.log(lexer->logger.payload, TSLogTypeLex, "failed to format log message");
+    return NULL;
+  }
   if (length >= TREE_SITTER_SERIALIZATION_BUFFER_SIZE) {
     length = TREE_SITTER_SERIALIZATION_BUFFER_SIZE - 1;
   }

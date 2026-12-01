@@ -77,6 +77,13 @@ bool tree_sitter_external_tokens_external_scanner_scan(
 
     for (;;) {
       if (scanner->depth == 0) {
+#ifdef __wasi__
+        // When built for a Wasm store, also log two messages that can't be
+        // formatted, a NULL format string and a `%s` argument outside of
+        // memory, to test that they don't fail the parse.
+        lexer->log(lexer, NULL);
+        lexer->log(lexer, "%s", (const char *)UINTPTR_MAX);
+#endif
         lexer->log(
           lexer,
           "Found a percent string delimited by '%c' and '%c'",
