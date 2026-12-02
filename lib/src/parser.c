@@ -1212,6 +1212,10 @@ static bool ts_parser__process_candidate_recovery_actions(
             .production_id = action.reduce.production_id,
           });
         break;
+      case TSParseActionTypeAccept:
+        // Only the end of input has this action, and accepting consumes it.
+        has_shift_action = true;
+        break;
       default:
         break;
     }
@@ -1222,7 +1226,8 @@ static bool ts_parser__process_candidate_recovery_actions(
 static bool ts_parser__do_all_potential_reductions(
   TSParser *self,
   StackVersion starting_version,
-  TSSymbol lookahead_symbol
+  TSSymbol lookahead_symbol,
+  bool any_lookahead
 ) {
   uint32_t initial_version_count = ts_stack_version_count(self->stack);
 
@@ -1245,7 +1250,7 @@ static bool ts_parser__do_all_potential_reductions(
     bool has_shift_action = false;
     array_clear(&self->reduce_actions);
 
-    if (lookahead_symbol != 0) {
+    if (!any_lookahead) {
       TableEntry entry;
       ts_language_table_entry(self->language, state, lookahead_symbol, &entry);
       has_shift_action = ts_parser__process_candidate_recovery_actions(self, entry.actions, entry.action_count);
@@ -1291,7 +1296,7 @@ static bool ts_parser__do_all_potential_reductions(
     } else if (reduction_version != STACK_VERSION_NONE && i < MAX_VERSION_COUNT) {
       ts_stack_renumber_version(self->stack, reduction_version, version);
       continue;
-    } else if (lookahead_symbol != 0) {
+    } else if (!any_lookahead) {
       ts_stack_remove_version(self->stack, version);
       // Removing this version shifts the next reduction version into its slot.
       // Check that version before advancing.
@@ -1547,6 +1552,89 @@ static void ts_parser__recover(
   self->has_error = has_error;
 }
 
+// Finds a missing token after which the lookahead can be consumed, or, with `any_lookahead`, after
+// which some token can be shifted, and pushes it onto a copy of `version`. Returns false if there is
+// no such token.
+static bool ts_parser__push_missing_token(
+  TSParser *self,
+  StackVersion version,
+  Subtree lookahead,
+  Length position,
+  bool any_lookahead
+) {
+  TSStateId state = ts_stack_state(self->stack, version);
+  // Try the tokens that shift to another state, in symbol order. A small state lists them
+  // grouped by action, so insert each one in order.
+  MissingTokenCandidateArray *candidates = &self->missing_token_candidates;
+  array_clear(candidates);
+  LookaheadIterator iterator = ts_language_lookaheads(self->language, state);
+  while (ts_lookahead_iterator__next(&iterator)) {
+    if (
+      iterator.symbol == 0 || iterator.symbol >= self->language->token_count ||
+      iterator.action_count == 0
+    ) continue;
+    TSParseAction action = iterator.actions[iterator.action_count - 1];
+    if (
+      action.type != TSParseActionTypeShift || action.shift.extra ||
+      action.shift.state == 0 || action.shift.state == state
+    ) continue;
+    MissingTokenCandidate candidate = {iterator.symbol, action.shift.state};
+    uint32_t j = candidates->size;
+    array_push(candidates, candidate);
+    while (j > 0 && array_get(candidates, j - 1)->symbol > candidate.symbol) {
+      *array_get(candidates, j) = *array_get(candidates, j - 1);
+      j--;
+    }
+    *array_get(candidates, j) = candidate;
+  }
+
+  for (uint32_t i = 0; i < candidates->size; i++) {
+    MissingTokenCandidate candidate = *array_get(candidates, i);
+    TSSymbol missing_symbol = candidate.symbol;
+    TSStateId state_after_missing_symbol = candidate.state;
+
+    if (ts_language_has_reduce_action(
+      self->language,
+      state_after_missing_symbol,
+      ts_subtree_leaf_symbol(lookahead)
+    )) {
+      // In case the parser is currently outside of any included range, the lexer will
+      // snap to the beginning of the next included range. The missing token's padding
+      // must be assigned to position it within the next included range.
+      ts_lexer_reset(&self->lexer, position);
+      ts_lexer_mark_end(&self->lexer);
+      Length padding = length_sub(self->lexer.token_end_position, position);
+      uint32_t lookahead_bytes = ts_subtree_total_bytes(lookahead) + ts_subtree_lookahead_bytes(lookahead);
+
+      StackVersion version_with_missing_tree = ts_stack_copy_version(self->stack, version);
+      Subtree missing_tree = ts_subtree_new_missing_leaf(
+        &self->tree_pool, missing_symbol, state,
+        padding, lookahead_bytes,
+        self->language
+      );
+      ts_stack_push(
+        self->stack, version_with_missing_tree,
+        missing_tree, false,
+        state_after_missing_symbol
+      );
+
+      if (ts_parser__do_all_potential_reductions(
+        self, version_with_missing_tree,
+        ts_subtree_leaf_symbol(lookahead),
+        any_lookahead
+      )) {
+        LOG(
+          "recover_with_missing symbol:%s, state:%u",
+          SYM_NAME(missing_symbol),
+          ts_stack_state(self->stack, version_with_missing_tree)
+        );
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 static void ts_parser__handle_error(
   TSParser *self,
   StackVersion version,
@@ -1557,85 +1645,30 @@ static void ts_parser__handle_error(
   // Perform any reductions that can happen in this state, regardless of the lookahead. After
   // skipping one or more invalid tokens, the parser might find a token that would have allowed
   // a reduction to take place.
-  ts_parser__do_all_potential_reductions(self, version, 0);
+  ts_parser__do_all_potential_reductions(self, version, 0, true);
   uint32_t version_count = ts_stack_version_count(self->stack);
   Length position = ts_stack_position(self->stack, version);
+  // At the end of input, first look on every version for a missing token after which the input
+  // can be accepted.
+  bool at_end = ts_subtree_is_eof(lookahead);
+  bool completes_input = false;
+  if (at_end) {
+    for (StackVersion v = version; !completes_input && v < version_count;) {
+      completes_input = ts_parser__push_missing_token(self, v, lookahead, position, false);
+      v = (v == version) ? previous_version_count : v + 1;
+    }
+  }
 
   // Push a discontinuity onto the stack. Merge all of the stack versions that
   // were created in the previous step.
-  bool did_insert_missing_token = false;
+  bool did_insert_missing_token = completes_input;
   for (StackVersion v = version; v < version_count;) {
     if (!did_insert_missing_token) {
-      TSStateId state = ts_stack_state(self->stack, v);
-      // Try the tokens that shift to another state, in symbol order. A small state lists them
-      // grouped by action, so insert each one in order.
-      MissingTokenCandidateArray *candidates = &self->missing_token_candidates;
-      array_clear(candidates);
-      LookaheadIterator iterator = ts_language_lookaheads(self->language, state);
-      while (ts_lookahead_iterator__next(&iterator)) {
-        if (
-          iterator.symbol == 0 || iterator.symbol >= self->language->token_count ||
-          iterator.action_count == 0
-        ) continue;
-        TSParseAction action = iterator.actions[iterator.action_count - 1];
-        if (
-          action.type != TSParseActionTypeShift || action.shift.extra ||
-          action.shift.state == 0 || action.shift.state == state
-        ) continue;
-        MissingTokenCandidate candidate = {iterator.symbol, action.shift.state};
-        uint32_t j = candidates->size;
-        array_push(candidates, candidate);
-        while (j > 0 && array_get(candidates, j - 1)->symbol > candidate.symbol) {
-          *array_get(candidates, j) = *array_get(candidates, j - 1);
-          j--;
-        }
-        *array_get(candidates, j) = candidate;
-      }
-
-      for (uint32_t i = 0; i < candidates->size; i++) {
-        MissingTokenCandidate candidate = *array_get(candidates, i);
-        TSSymbol missing_symbol = candidate.symbol;
-        TSStateId state_after_missing_symbol = candidate.state;
-
-        if (ts_language_has_reduce_action(
-          self->language,
-          state_after_missing_symbol,
-          ts_subtree_leaf_symbol(lookahead)
-        )) {
-          // In case the parser is currently outside of any included range, the lexer will
-          // snap to the beginning of the next included range. The missing token's padding
-          // must be assigned to position it within the next included range.
-          ts_lexer_reset(&self->lexer, position);
-          ts_lexer_mark_end(&self->lexer);
-          Length padding = length_sub(self->lexer.token_end_position, position);
-          uint32_t lookahead_bytes = ts_subtree_total_bytes(lookahead) + ts_subtree_lookahead_bytes(lookahead);
-
-          StackVersion version_with_missing_tree = ts_stack_copy_version(self->stack, v);
-          Subtree missing_tree = ts_subtree_new_missing_leaf(
-            &self->tree_pool, missing_symbol, state,
-            padding, lookahead_bytes,
-            self->language
-          );
-          ts_stack_push(
-            self->stack, version_with_missing_tree,
-            missing_tree, false,
-            state_after_missing_symbol
-          );
-
-          if (ts_parser__do_all_potential_reductions(
-            self, version_with_missing_tree,
-            ts_subtree_leaf_symbol(lookahead)
-          )) {
-            LOG(
-              "recover_with_missing symbol:%s, state:%u",
-              SYM_NAME(missing_symbol),
-              ts_stack_state(self->stack, version_with_missing_tree)
-            );
-            did_insert_missing_token = true;
-            break;
-          }
-        }
-      }
+      // At the end of input, a missing token only needs some token to be able to follow it, so
+      // that nested constructs are closed one missing token at a time.
+      did_insert_missing_token = ts_parser__push_missing_token(
+        self, v, lookahead, position, at_end
+      );
     }
 
     ts_stack_push(self->stack, v, NULL_SUBTREE, false, ERROR_STATE);
@@ -1645,6 +1678,13 @@ static void ts_parser__handle_error(
   for (uint32_t i = previous_version_count; i < version_count; i++) {
     bool did_merge = ts_stack_merge(self->stack, version, previous_version_count);
     ts_assert(did_merge);
+  }
+
+  // A missing token completes the input, so drop the error version instead of recovering from it.
+  if (completes_input) {
+    ts_stack_halt(self->stack, version);
+    ts_subtree_release(&self->tree_pool, lookahead);
+    return;
   }
 
   ts_stack_record_summary(self->stack, version, MAX_SUMMARY_DEPTH);
