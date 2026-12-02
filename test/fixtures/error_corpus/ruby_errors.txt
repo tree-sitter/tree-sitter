@@ -20,3 +20,25 @@ c
     (heredoc_end))
   (ERROR
     (identifier)))
+
+===============================
+Binary operator at end of input
+===============================
+
+a <
+
+---
+
+(program
+  (binary (identifier) (MISSING identifier)))
+
+==============================
+Unclosed array at end of input
+==============================
+
+[
+
+---
+
+(program
+  (array (MISSING "]")))
