@@ -44,7 +44,9 @@ rules. The order of the arguments does not matter. This is analogous to the `|` 
 It is analogous to the `{x}` (curly brace) syntax in EBNF notation.
 
 - **Repetitions : `repeat1(rule)`** — This function creates a rule that matches *one-or-more* occurrences of a given rule.
-The previous `repeat` rule is implemented in `repeat1` but is included because it is very commonly used.
+The previous `repeat` rule is implemented in `repeat1` but is included because it is very commonly used. The repeated
+rule cannot match the empty string, even through a token that can, like `/a*/`, or the parser could match it over and
+over at the same position.
 
 - **Options : `optional(rule)`** — This function creates a rule that matches *zero or one* occurrence of a given rule.
 It is analogous to the `[x]` (square bracket) syntax in EBNF notation.
