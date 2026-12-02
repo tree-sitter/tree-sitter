@@ -5,6 +5,7 @@ use super::{
     rules::{Symbol, TokenSet},
 };
 use crate::{
+    nfa::NfaState,
     node_types::ChildType,
     rules::{
         Alias, AliasMap, Associativity, ExternalTokenIndex, NonTerminalIndex, Precedence, RuleId,
@@ -411,6 +412,29 @@ impl LexicalGrammar {
             .last()
             .map_or(0, |v| v.start_state.index() + 1);
         (first_eof_state..=self.eof_start_state.index()).contains(&state_id.index())
+    }
+
+    /// Whether a token can match the empty string, which is equivalent to its NFA reaching an
+    /// accept state without consuming a character. `reached` is scratch space.
+    pub fn token_matches_empty(&self, index: usize, reached: &mut Vec<NfaStateId>) -> bool {
+        reached.clear();
+        reached.push(self.variables[index].start_state);
+        let mut i = 0;
+        while let Some(&id) = reached.get(i) {
+            match &self.nfa.states[id.index()] {
+                NfaState::Accept { .. } => return true,
+                NfaState::Split(left, right) => {
+                    for next in [left, right] {
+                        if !reached.contains(next) {
+                            reached.push(*next);
+                        }
+                    }
+                }
+                NfaState::Advance { .. } | NfaState::EndOfInput => {}
+            }
+            i += 1;
+        }
+        false
     }
 }
 

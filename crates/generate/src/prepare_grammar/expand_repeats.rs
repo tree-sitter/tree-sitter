@@ -3,7 +3,8 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::{
-    grammars::{InputGrammar, Variable, VariableType},
+    bitvec::BitVec,
+    grammars::{InputGrammar, LexicalGrammar, Variable, VariableType},
     prepare_grammar::extract_tokens::ExtractedGrammarMeta,
     rules::{Rule, RuleId, RulePool, Symbol, SymbolView},
     strpool::{StrId, StrPool},
@@ -25,8 +26,12 @@ enum Task {
 }
 
 #[derive(Debug, Error, Serialize, Deserialize, PartialEq, Eq)]
-#[error("Rule `{0}` contains a repetition that can match the empty string at end of input")]
-pub struct ExpandRepeatsError(pub Box<str>);
+pub enum ExpandRepeatsError {
+    #[error("Rule `{0}` contains a repetition that can match the empty string")]
+    EmptyString(Box<str>),
+    #[error("Rule `{0}` contains a repetition that can match the empty string at end of input")]
+    EmptyStringAtEof(Box<str>),
+}
 
 impl Expander {
     /// Post-order repeat expansion over one root. Children expand first, and `Reserved`
@@ -60,12 +65,7 @@ impl Expander {
                     _ => {} // For primitive rules, don't change anything.
                 },
                 Task::Expand { id, content } => {
-                    let width = self.zero_width.eval(pool, content);
-                    if width.eof_nullable {
-                        return Err(ExpandRepeatsError(
-                            pool.resolve(var_name).to_string().into(),
-                        ));
-                    }
+                    let width = self.zero_width.eval_repeat(pool, content, var_name)?;
                     // For repetitions, introduce an auxiliary rule that contains the
                     // repeated content, but can also contain a recursive binary tree structure.
                     let hash = pool.subtree_hash(content);
@@ -96,18 +96,30 @@ impl Expander {
     }
 }
 
+/// How a rule can match zero characters without crossing an `eof()`, from weakest to strongest.
+#[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Debug)]
+enum Nullable {
+    /// It cannot.
+    #[default]
+    No,
+    /// Only if an external scanner returns a zero width token.
+    IfExternal,
+    /// Through blanks, empty strings, and tokens that can match the empty string.
+    Yes,
+}
+
 /// Whether a rule can match zero characters, with and without crossing an `eof()`.
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
 struct Width {
-    nullable: bool,
+    nullable: Nullable,
     eof_nullable: bool,
 }
 
 impl Width {
-    /// Fold `other` in, reporting whether that set anything new to `true`.
+    /// Fold `other` in, reporting whether that changed anything.
     fn merge(&mut self, other: Self) -> bool {
         let before = *self;
-        self.nullable |= other.nullable;
+        self.nullable = self.nullable.max(other.nullable);
         self.eof_nullable |= other.eof_nullable;
         *self != before
     }
@@ -126,6 +138,8 @@ enum Visit {
 #[derive(Default)]
 struct ZeroWidth {
     by_variable: Vec<Width>,
+    /// The tokens that can match the empty string, by terminal index.
+    empty_tokens: BitVec,
     stack: Vec<Visit>,
     values: Vec<Width>,
 }
@@ -139,9 +153,18 @@ impl ZeroWidth {
     /// changes nothing. Starting there prevents a cycle from marking itself. A rule
     /// that reaches itself reads back  "matches nothing", so flags are only set by
     /// a path that truly matches zero width.
-    fn new(pool: &RulePool, variables: &[Variable]) -> Self {
+    fn new(pool: &RulePool, variables: &[Variable], lexical_grammar: &LexicalGrammar) -> Self {
+        let mut empty_tokens = BitVec::new();
+        empty_tokens.resize(lexical_grammar.variables.len(), false);
+        let mut reached = Vec::new();
+        for i in 0..lexical_grammar.variables.len() {
+            if lexical_grammar.token_matches_empty(i, &mut reached) {
+                empty_tokens.set(i, true);
+            }
+        }
         let mut this = Self {
             by_variable: vec![Width::default(); variables.len()],
+            empty_tokens,
             stack: Vec::new(),
             values: Vec::new(),
         };
@@ -161,6 +184,33 @@ impl ZeroWidth {
     /// Record the width of a newly created auxiliary rule.
     fn push_variable(&mut self, width: Width) {
         self.by_variable.push(width);
+    }
+
+    /// The width of a repetition's content. Errors if the parser could match the repetition over
+    /// and over at the same position, which is when the content can match zero characters:
+    /// - by crossing an `eof()`
+    /// - without relying on an external token
+    fn eval_repeat(
+        &mut self,
+        pool: &RulePool,
+        content: RuleId,
+        var_name: StrId,
+    ) -> Result<Width, ExpandRepeatsError> {
+        let width = self.eval(pool, content);
+        match width {
+            Width {
+                eof_nullable: true, ..
+            } => Err(ExpandRepeatsError::EmptyStringAtEof(
+                pool.resolve(var_name).into(),
+            )),
+            Width {
+                nullable: Nullable::Yes,
+                ..
+            } => Err(ExpandRepeatsError::EmptyString(
+                pool.resolve(var_name).into(),
+            )),
+            _ => Ok(width),
+        }
     }
 
     /// Post-order walk of the subtree at `root`, combining children into their parent.
@@ -184,28 +234,31 @@ impl ZeroWidth {
                         self.stack.push(Visit::Enter(rule));
                     }
                     Rule::Blank => self.values.push(Width {
-                        nullable: true,
+                        nullable: Nullable::Yes,
                         eof_nullable: false,
                     }),
                     Rule::String(s) => self.values.push(Width {
-                        nullable: s == StrPool::EMPTY_STR_ID,
+                        nullable: if s == StrPool::EMPTY_STR_ID {
+                            Nullable::Yes
+                        } else {
+                            Nullable::No
+                        },
                         eof_nullable: false,
                     }),
                     Rule::Eof => self.values.push(Width {
-                        nullable: false,
+                        nullable: Nullable::No,
                         eof_nullable: true,
                     }),
                     Rule::Sym(symbol) => {
                         let width = match symbol.view() {
                             SymbolView::End => Width {
-                                nullable: false,
+                                nullable: Nullable::No,
                                 eof_nullable: true,
                             },
-                            SymbolView::NonTerminal(index) => self
-                                .by_variable
-                                .get(usize::from(index))
-                                .copied()
-                                .unwrap_or_default(),
+                            // INVARIANT: nonterminals are the grammar's variables, which `new`
+                            // gives `by_variable` an entry for, or repetition rules, which
+                            // `push_variable` adds before any rule refers to them.
+                            SymbolView::NonTerminal(index) => self.by_variable.get(usize::from(index)).copied().unwrap(),
                             // External scanners decide at runtime how far to advance
                             // and may return a zero width token, so this must count
                             // as nullable.
@@ -214,12 +267,19 @@ impl ZeroWidth {
                             // no way to determine that here. Assuming so would reject
                             // every grammar that `repeat`s an external.
                             SymbolView::External(_) => Width {
-                                nullable: true,
+                                nullable: Nullable::IfExternal,
                                 eof_nullable: false,
                             },
-                            // `expand_tokens` rejects tokens that match the empty string
-                            SymbolView::Terminal(_) => Width::default(),
-                            // Lookahead marker that `build_parse_table` inserts for nonterminal
+                            SymbolView::Terminal(index) => {
+                                // INVARIANT: terminals are tokens of the lexical grammar, and
+                                // `new` gives `empty_tokens` an entry for each of them.
+                                let empty = self.empty_tokens.get(usize::from(index)).unwrap();
+                                Width {
+                                    nullable: if empty { Nullable::Yes } else { Nullable::No },
+                                    eof_nullable: false,
+                                }
+                            }
+                            // INVARIANT: Lookahead marker that `build_parse_table` inserts for nonterminal
                             // extras _after_ this pass runs.
                             SymbolView::EndOfNonTerminalExtra => unreachable!(),
                         };
@@ -237,20 +297,19 @@ impl ZeroWidth {
                         let base = self.values.len() - range.len as usize;
                         let mut width = Width::default();
                         for child in self.values.drain(base..) {
-                            width.nullable |= child.nullable;
-                            width.eof_nullable |= child.eof_nullable;
+                            width.merge(child);
                         }
                         self.values.push(width);
                     }
                     Rule::Seq(range) => {
                         let base = self.values.len() - range.len as usize;
-                        let mut nullable = true; // matches empty iff every element does
+                        let mut nullable = Nullable::Yes; // matches empty as its weakest element does
                         let mut any_eof = false; // matches eof if any element does
                         let mut all_zero_width = true; // every element matches empty or via `eof()`
                         for child in self.values.drain(base..) {
-                            nullable &= child.nullable;
+                            nullable = nullable.min(child.nullable);
                             any_eof |= child.eof_nullable;
-                            all_zero_width &= child.nullable || child.eof_nullable;
+                            all_zero_width &= child.nullable != Nullable::No || child.eof_nullable;
                         }
                         self.values.push(Width {
                             nullable,
@@ -306,10 +365,11 @@ fn wrap_in_binary_tree(pool: &mut RulePool, symbol: Symbol, inner: RuleId) -> Ru
 pub(super) fn expand_repeats(
     grammar: &mut InputGrammar,
     meta: &mut ExtractedGrammarMeta,
+    lexical_grammar: &LexicalGrammar,
 ) -> Result<(), ExpandRepeatsError> {
     let mut expander = Expander {
         preceding: grammar.variables.len(),
-        zero_width: ZeroWidth::new(&grammar.pool, &grammar.variables),
+        zero_width: ZeroWidth::new(&grammar.pool, &grammar.variables, lexical_grammar),
         ..Default::default()
     };
     for i in 0..grammar.variables.len() {
@@ -321,15 +381,9 @@ pub(super) fn expand_repeats(
         if meta.kinds[i] == VariableType::Hidden
             && let Rule::Repeat(content) = grammar.pool.node(root)
         {
-            if expander
+            expander
                 .zero_width
-                .eval(&grammar.pool, content)
-                .eof_nullable
-            {
-                return Err(ExpandRepeatsError(
-                    grammar.pool.resolve(name).to_string().into(),
-                ));
-            }
+                .eval_repeat(&grammar.pool, content, name)?;
             expander.expand_root(&mut grammar.pool, content, name, &mut aux_repeat_count)?;
             grammar.variables[i].root =
                 wrap_in_binary_tree(&mut grammar.pool, Symbol::non_terminal(i), content);
@@ -350,6 +404,7 @@ pub(super) fn expand_repeats(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::prepare_grammar::{LexicalToken, expand_tokens};
 
     #[test]
     fn test_basic_repeat_expansion() {
@@ -656,8 +711,8 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            expand_repeats(&mut grammar, &mut meta).unwrap_err(),
-            ExpandRepeatsError("rule0".to_string().into())
+            expand_repeats(&mut grammar, &mut meta, &LexicalGrammar::default()).unwrap_err(),
+            ExpandRepeatsError::EmptyStringAtEof("rule0".into())
         );
     }
 
@@ -669,10 +724,11 @@ mod tests {
     }
 
     fn expand(
-        pool: RulePool,
+        mut pool: RulePool,
         variables: Vec<Variable>,
         kinds: Vec<VariableType>,
     ) -> (InputGrammar, ExtractedGrammarMeta) {
+        let lexical_grammar = lexical_grammar(&mut pool);
         let mut grammar = InputGrammar {
             pool,
             variables,
@@ -682,7 +738,23 @@ mod tests {
             kinds,
             ..Default::default()
         };
-        expand_repeats(&mut grammar, &mut meta).unwrap();
+        expand_repeats(&mut grammar, &mut meta, &lexical_grammar).unwrap();
         (grammar, meta)
+    }
+
+    /// A lexical grammar with a token for each terminal these tests use, 0 through 13. None of the
+    /// tokens can match the empty string.
+    fn lexical_grammar(pool: &mut RulePool) -> LexicalGrammar {
+        let tokens = (0..14)
+            .map(|i| {
+                let name = pool.intern(&format!("t{i}"));
+                LexicalToken {
+                    name,
+                    kind: VariableType::Anonymous,
+                    root: pool.string(name),
+                }
+            })
+            .collect::<Vec<_>>();
+        expand_tokens(pool, &tokens, &[], &mut Vec::new()).unwrap()
     }
 }

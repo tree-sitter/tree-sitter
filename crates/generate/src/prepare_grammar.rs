@@ -45,7 +45,7 @@ use super::{
 use crate::{
     bitvec::BitVec,
     grammars::{InputGrammar, PrecedenceEntry, ProductionStore, VariableType},
-    nfa::{NfaState, NfaStateId},
+    nfa::NfaStateId,
     rules::{Symbol, SymbolView},
     strpool::StrPool,
 };
@@ -182,7 +182,7 @@ pub fn prepare_grammar(
     let interned_meta = intern_symbols(&mut g, diagnostics)?;
     let pending_tokens = extract_tokens(&mut g, &interned_meta)?;
     let (mut ext_meta, lexical_grammar) = pending_tokens.expand_and_commit(diagnostics)?;
-    expand_repeats(&mut g, &mut ext_meta)?;
+    expand_repeats(&mut g, &mut ext_meta, &lexical_grammar)?;
 
     let mut state = FlattenState::default();
     let mut out = ProductionStore::default();
@@ -394,27 +394,10 @@ impl<'a> EmptyMatches<'a> {
         }
     }
 
-    /// Whether the token's NFA can reach an accept state without consuming a character
+    /// Whether the token can match the empty string.
     fn token(&mut self, index: usize) -> bool {
-        self.reached.clear();
-        self.reached
-            .push(self.lexical_grammar.variables[index].start_state);
-        let mut i = 0;
-        while let Some(&id) = self.reached.get(i) {
-            match &self.lexical_grammar.nfa.states[id.index()] {
-                NfaState::Accept { .. } => return true,
-                NfaState::Split(left, right) => {
-                    for next in [left, right] {
-                        if !self.reached.contains(next) {
-                            self.reached.push(*next);
-                        }
-                    }
-                }
-                NfaState::Advance { .. } | NfaState::EndOfInput => {}
-            }
-            i += 1;
-        }
-        false
+        self.lexical_grammar
+            .token_matches_empty(index, &mut self.reached)
     }
 
     /// Whether every step of one of the rule's productions can match the empty string.
@@ -933,6 +916,112 @@ mod tests {
 
         // Both tokens can match empty, but neither is shifted as an extra symbol.
         assert!(prepare_grammar(grammar, &mut Vec::new()).is_ok());
+    }
+
+    #[test]
+    fn test_repeats_that_match_the_empty_string() {
+        // `rules`, with `ext` as an external token
+        fn grammar(
+            rules: impl FnOnce(&mut RulePool) -> Vec<(&'static str, RuleId)>,
+        ) -> InputGrammar {
+            let mut grammar = build_grammar(|p| {
+                rules(p)
+                    .into_iter()
+                    .map(|(name, root)| Variable {
+                        name: p.intern(name),
+                        root,
+                    })
+                    .collect()
+            });
+            let ext = named(&mut grammar.pool, "ext");
+            grammar.external_roots.push(ext);
+            grammar
+        }
+
+        for (grammar, rejected_rule) in [
+            // A token that can match the empty string
+            (
+                grammar(|p| {
+                    let token = pattern(p, "a?");
+                    let repeat = p.repeat(token);
+                    let end = leaf(p, "end");
+                    vec![("source", p.seq(&[repeat, end]))]
+                }),
+                Some("source"),
+            ),
+            // Blanks alone
+            (
+                grammar(|p| {
+                    let b = leaf(p, "b");
+                    let blank = p.blank();
+                    let optional_b = p.choice(&[b, blank]);
+                    let repeat = p.repeat(optional_b);
+                    let end = leaf(p, "end");
+                    vec![("source", p.seq(&[repeat, end]))]
+                }),
+                Some("source"),
+            ),
+            // A rule whose other steps can match nothing
+            (
+                grammar(|p| {
+                    let source = {
+                        let h = named(p, "h");
+                        let repeat = p.repeat(h);
+                        let end = leaf(p, "end");
+                        p.seq(&[repeat, end])
+                    };
+                    let h = {
+                        let b = leaf(p, "b");
+                        let blank = p.blank();
+                        let optional_b = p.choice(&[b, blank]);
+                        let token = pattern(p, "a*");
+                        p.seq(&[optional_b, token])
+                    };
+                    vec![("source", source), ("h", h)]
+                }),
+                Some("source"),
+            ),
+            // A hidden rule that is a repetition, which becomes its own repetition rule
+            (
+                grammar(|p| {
+                    let source = {
+                        let h = named(p, "_h");
+                        let end = leaf(p, "end");
+                        p.seq(&[h, end])
+                    };
+                    let token = pattern(p, "a?");
+                    vec![("source", source), ("_h", p.repeat(token))]
+                }),
+                Some("_h"),
+            ),
+            // A later step consumes input
+            (
+                grammar(|p| {
+                    let token = pattern(p, "a*");
+                    let b = leaf(p, "b");
+                    let content = p.seq(&[token, b]);
+                    vec![("source", p.repeat(content))]
+                }),
+                None,
+            ),
+            // Whether the external token consumes input is up to its scanner
+            (
+                grammar(|p| {
+                    let ext = named(p, "ext");
+                    let token = pattern(p, "a*");
+                    let content = p.seq(&[ext, token]);
+                    vec![("source", p.repeat(content))]
+                }),
+                None,
+            ),
+        ] {
+            assert_eq!(
+                prepare_grammar(grammar, &mut Vec::new()).err(),
+                rejected_rule.map(|rule| PrepareGrammarError::ExpandRepeats(
+                    ExpandRepeatsError::EmptyString(rule.into())
+                ))
+            );
+        }
     }
 
     #[test]

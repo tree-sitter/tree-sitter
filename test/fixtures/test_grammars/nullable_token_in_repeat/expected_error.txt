@@ -1,0 +1,1 @@
+Rule `source_file` contains a repetition that can match the empty string
