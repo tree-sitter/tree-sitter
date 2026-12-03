@@ -1543,22 +1543,24 @@ fn parse_test_content(name: String, content: &str, file_path: Option<PathBuf>) -
     let mut children = Vec::new();
     let lines = content.split_inclusive('\n').collect::<Vec<_>>();
 
-    // Determine the suffix from the first `===` line in the file.
-    let first_suffix = lines
-        .iter()
-        .find_map(|line| match parse_delimiter_line(line, '=')? {
-            (_, suffix) if !suffix.is_empty() => Some(suffix.to_string()),
-            _ => None,
-        });
+    // The first header in the file sets the suffix that every header and divider must carry.
+    let first_header = lines.iter().enumerate().find_map(|(line_num, line)| {
+        let (_, suffix) = parse_delimiter_line(line, '=')?;
+        let suffix = (!suffix.is_empty()).then_some(suffix);
+        let (pending, body_start_line) = parse_header(&lines, suffix, line_num)?;
+        Some((suffix, pending, body_start_line))
+    });
+    let Some((first_suffix, mut prev_test, mut line_num)) = first_header else {
+        return TestEntry::Group {
+            name,
+            children,
+            file_path,
+        };
+    };
 
     // Scan for header blocks and build test entries from the bodies between them.
-    let mut line_num = 0;
-    let mut prev_test: Option<PendingTest> = None;
-
     while line_num < lines.len() {
-        let Some((pending, body_start_line)) =
-            parse_header(&lines, first_suffix.as_deref(), line_num)
-        else {
+        let Some((pending, body_start_line)) = parse_header(&lines, first_suffix, line_num) else {
             line_num += 1;
             continue;
         };
@@ -1567,29 +1569,25 @@ fn parse_test_content(name: String, content: &str, file_path: Option<PathBuf>) -
         line_num = body_start_line;
 
         // Process the PREVIOUS test's body now that we know where it ends.
-        if let Some(prev) = prev_test
-            && let Some(entry) = build_test_entry(
-                &lines[prev.body_start_line..opening_line],
-                first_suffix.as_deref(),
-                prev,
-                file_path.as_deref(),
-            )
-        {
+        if let Some(entry) = build_test_entry(
+            &lines[prev_test.body_start_line..opening_line],
+            first_suffix,
+            prev_test,
+            file_path.as_deref(),
+        ) {
             children.push(entry);
         }
 
-        prev_test = Some(pending);
+        prev_test = pending;
     }
 
     // Process the last test's body (terminated by end of content).
-    if let Some(prev) = prev_test
-        && let Some(entry) = build_test_entry(
-            &lines[prev.body_start_line..],
-            first_suffix.as_deref(),
-            prev,
-            file_path.as_deref(),
-        )
-    {
+    if let Some(entry) = build_test_entry(
+        &lines[prev_test.body_start_line..],
+        first_suffix,
+        prev_test,
+        file_path.as_deref(),
+    ) {
         children.push(entry);
     }
 
@@ -2211,6 +2209,64 @@ Subsequent test containing equals
                         attributes: TestAttributes::default(),
                         file_name: None,
                     }
+                ],
+                file_path: None,
+            }
+        );
+    }
+
+    #[test]
+    fn test_parse_test_content_with_suffixed_equals_in_source_code() {
+        // A suffixed `===` line inside a test body must not set the file's suffix
+        let entry = parse_test_content(
+            "the-filename".to_string(),
+            r"
+==========
+First
+==========
+a
+=== b
+---
+(a)
+
+==========
+Second
+==========
+c
+---
+(c)
+        "
+            .trim(),
+            None,
+        );
+
+        assert_eq!(
+            entry,
+            TestEntry::Group {
+                name: "the-filename".to_string(),
+                children: vec![
+                    TestEntry::Example {
+                        name: "First".to_string(),
+                        input: b"a\n=== b".to_vec(),
+                        output: "(a)".to_string(),
+                        header_delim_len: 10,
+                        divider_delim_len: 3,
+                        has_fields: false,
+                        attributes_str: String::new(),
+                        attributes: TestAttributes::default(),
+                        file_name: None,
+                    },
+                    TestEntry::Example {
+                        name: "Second".to_string(),
+                        input: b"c".to_vec(),
+                        output: "(c)".to_string(),
+                        header_delim_len: 10,
+                        divider_delim_len: 3,
+                        has_fields: false,
+                        attributes_str: String::new(),
+                        attributes: TestAttributes::default(),
+                        file_name: None,
+                    },
                 ],
                 file_path: None,
             }
