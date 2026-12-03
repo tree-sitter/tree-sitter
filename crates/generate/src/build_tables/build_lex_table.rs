@@ -42,6 +42,14 @@ pub fn build_lex_table(
         LexTable::default()
     };
 
+    let mut empty_tokens = TokenSet::new();
+    let mut reached = Vec::new();
+    for i in 0..lexical_grammar.variables.len() {
+        if lexical_grammar.token_matches_empty(i, &mut reached) {
+            empty_tokens.insert(Symbol::terminal(i));
+        }
+    }
+
     let mut parse_state_ids_by_token_set = Vec::<(TokenSet, Vec<ParseStateId>)>::new();
     for (i, state) in parse_table.states.iter().enumerate() {
         let tokens = state
@@ -69,6 +77,7 @@ pub fn build_lex_table(
             if merge_token_set(
                 &mut entry.0,
                 &tokens,
+                &empty_tokens,
                 token_conflict_map,
                 coincident_token_index,
             ) {
@@ -495,12 +504,38 @@ fn check_token_conflicts(
     false
 }
 
+/// Whether merging `other` into `set` would change what the lexer returns for `set`'s parse states,
+/// because of a token that can match the empty string:
+/// - `set` would gain such a token. The lexer accepts it before reading a character, which can keep
+///   it from skipping separators or lexing `set`'s other tokens.
+/// - `set` has such a token and would gain `End`, which the lexer returns instead of it at the end
+///   of input.
+fn empty_tokens_prevent_merge(set: &TokenSet, other: &TokenSet, empty_tokens: &TokenSet) -> bool {
+    let set_words = set.terminal_bits_words();
+    let other_words = other.terminal_bits_words();
+    let word = |words: &[u64], i: usize| words.get(i).copied().unwrap_or(0);
+    let mut gains_empty = false;
+    let mut has_empty = false;
+    for (i, &empty) in empty_tokens.terminal_bits_words().iter().enumerate() {
+        gains_empty |= word(other_words, i) & empty & !word(set_words, i) != 0;
+        has_empty |= word(set_words, i) & empty != 0;
+    }
+    gains_empty || (has_empty && other.contains(Symbol::End) && !set.contains(Symbol::End))
+}
+
 fn merge_token_set(
     tokens: &mut TokenSet,
     other: &TokenSet,
+    empty_tokens: &TokenSet,
     token_conflict_map: &TokenConflictMap,
     coincident_token_index: &CoincidentTokenIndex,
 ) -> bool {
+    if empty_tokens_prevent_merge(tokens, other, empty_tokens)
+        || empty_tokens_prevent_merge(other, tokens, empty_tokens)
+    {
+        return false;
+    }
+
     if tokens
         .terminals()
         .map(usize::from)
