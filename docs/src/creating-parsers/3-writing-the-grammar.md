@@ -554,6 +554,14 @@ a `RegExp`.
 5. **Rule Order** — If none of the above criteria can be used to select one token over another, Tree-sitter will prefer
 the token that appears earlier in the grammar.
 
+When a token that can match the empty string is valid at a position where Tree-sitter could skip extras that are strings
+or regexes (like the default `/\s/`):
+
+- Tree-sitter does _not_ skip them. For example, in `seq('//', /.*/)`, the `/.*/` after a `//` at the end of a line
+  matches nothing, rather than the next line.
+- If that token cannot match the next character, Tree-sitter prefers its empty match over other valid tokens with the
+  same lexical precedence, including extras that are rules.
+
 If there is an external scanner it may have [an additional impact][external scanner] over regular tokens
 defined in the grammar.
 
