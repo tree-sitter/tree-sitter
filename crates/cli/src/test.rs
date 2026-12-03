@@ -1431,9 +1431,17 @@ fn parse_header(
         let trimmed = lines[line_num].trim();
         // Reject a blank line in the name region so a literal `===` inside a
         // test body can't be mistaken for an opening delimiter. Blank lines
-        // between markers are allowed as visual separators.
+        // are allowed as visual separators before a line that starts with `:`
+        // and between markers.
         if trimmed.is_empty() && !seen_marker {
-            return None;
+            let next_line = lines[line_num..]
+                .iter()
+                .skip(1)
+                .map(|line| line.trim())
+                .find(|line| !line.is_empty());
+            if !next_line.is_some_and(|line| line.starts_with(':')) {
+                return None;
+            }
         }
         match trimmed.split('(').next().unwrap() {
             ":skip" => (seen_marker, seen_skip) = (true, true),
@@ -1850,6 +1858,67 @@ c
                         has_fields: false,
                         attributes_str: String::new(),
                         attributes: TestAttributes::default(),
+                        file_name: None,
+                    },
+                ],
+                file_path: None,
+            }
+        );
+    }
+
+    #[test]
+    fn test_parse_test_content_with_blank_line_before_attributes() {
+        let entry = parse_test_content(
+            "the-filename".to_string(),
+            r"
+==========
+First
+==========
+a
+---
+(a)
+
+==========
+Second
+
+:skip
+==========
+b
+---
+(b)
+        "
+            .trim(),
+            None,
+        );
+
+        assert_eq!(
+            entry,
+            TestEntry::Group {
+                name: "the-filename".to_string(),
+                children: vec![
+                    TestEntry::Example {
+                        name: "First".to_string(),
+                        input: b"a".to_vec(),
+                        output: "(a)".to_string(),
+                        header_delim_len: 10,
+                        divider_delim_len: 3,
+                        has_fields: false,
+                        attributes_str: String::new(),
+                        attributes: TestAttributes::default(),
+                        file_name: None,
+                    },
+                    TestEntry::Example {
+                        name: "Second".to_string(),
+                        input: b"b".to_vec(),
+                        output: "(b)".to_string(),
+                        header_delim_len: 10,
+                        divider_delim_len: 3,
+                        has_fields: false,
+                        attributes_str: ":skip".to_string(),
+                        attributes: TestAttributes {
+                            expectation: TestExpectation::Skip,
+                            ..Default::default()
+                        },
                         file_name: None,
                     },
                 ],
