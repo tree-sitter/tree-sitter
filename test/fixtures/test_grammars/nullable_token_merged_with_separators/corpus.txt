@@ -1,0 +1,19 @@
+=========================
+Immediate token after `@`
+=========================
+
+@y
+
+---
+
+(source_file (both (u)))
+
+==========================
+Empty token between quotes
+==========================
+
+""
+
+---
+
+(source_file (quoted (t)))

@@ -43,11 +43,22 @@ pub fn build_lex_table(
     };
 
     let mut empty_tokens = TokenSet::new();
+    let mut tokens_after_separators = TokenSet::new();
     let mut reached = Vec::new();
-    for i in 0..lexical_grammar.variables.len() {
+    for (i, variable) in lexical_grammar.variables.iter().enumerate() {
         if lexical_grammar.token_matches_empty(i, &mut reached) {
             empty_tokens.insert(Symbol::terminal(i));
         }
+        if can_skip_separators(lexical_grammar, variable.start_state, &mut reached) {
+            tokens_after_separators.insert(Symbol::terminal(i));
+        }
+    }
+    if can_skip_separators(
+        lexical_grammar,
+        lexical_grammar.eof_start_state,
+        &mut reached,
+    ) {
+        tokens_after_separators.insert(Symbol::End);
     }
 
     let mut parse_state_ids_by_token_set = Vec::<(TokenSet, Vec<ParseStateId>)>::new();
@@ -78,6 +89,7 @@ pub fn build_lex_table(
                 &mut entry.0,
                 &tokens,
                 &empty_tokens,
+                &tokens_after_separators,
                 token_conflict_map,
                 coincident_token_index,
             ) {
@@ -510,7 +522,14 @@ fn check_token_conflicts(
 ///   it from skipping separators or lexing `set`'s other tokens.
 /// - `set` has such a token and would gain `End`, which the lexer returns instead of it at the end
 ///   of input.
-fn empty_tokens_prevent_merge(set: &TokenSet, other: &TokenSet, empty_tokens: &TokenSet) -> bool {
+/// - `set` has such a token and would gain separators. With separators, the lexer prefers that
+///   token over `set`'s other tokens of the same precedence.
+fn empty_tokens_prevent_merge(
+    set: &TokenSet,
+    other: &TokenSet,
+    empty_tokens: &TokenSet,
+    tokens_after_separators: &TokenSet,
+) -> bool {
     let set_words = set.terminal_bits_words();
     let other_words = other.terminal_bits_words();
     let word = |words: &[u64], i: usize| words.get(i).copied().unwrap_or(0);
@@ -520,18 +539,65 @@ fn empty_tokens_prevent_merge(set: &TokenSet, other: &TokenSet, empty_tokens: &T
         gains_empty |= word(other_words, i) & empty & !word(set_words, i) != 0;
         has_empty |= word(set_words, i) & empty != 0;
     }
-    gains_empty || (has_empty && other.contains(Symbol::End) && !set.contains(Symbol::End))
+    if gains_empty {
+        return true;
+    }
+    if !has_empty {
+        return false;
+    }
+    let gains_end = other.contains(Symbol::End) && !set.contains(Symbol::End);
+    let gains_separators = has_separators(other, tokens_after_separators)
+        && !has_separators(set, tokens_after_separators);
+    gains_end || gains_separators
+}
+
+/// Whether the lexer can skip separators before a token in `set`.
+fn has_separators(set: &TokenSet, tokens_after_separators: &TokenSet) -> bool {
+    (set.contains(Symbol::End) && tokens_after_separators.contains(Symbol::End))
+        || set
+            .terminal_bits_words()
+            .iter()
+            .zip(tokens_after_separators.terminal_bits_words())
+            .any(|(set_word, after_word)| set_word & after_word != 0)
+}
+
+/// Whether the lexer can skip a separator from `start`, which is equivalent to the NFA reaching a
+/// separator's advance state without consuming a character. `reached` is scratch space.
+fn can_skip_separators(
+    grammar: &LexicalGrammar,
+    start: NfaStateId,
+    reached: &mut Vec<NfaStateId>,
+) -> bool {
+    reached.clear();
+    reached.push(start);
+    let mut i = 0;
+    while let Some(&id) = reached.get(i) {
+        match &grammar.nfa.states[id.index()] {
+            NfaState::Advance { is_sep: true, .. } => return true,
+            NfaState::Split(left, right) => {
+                for next in [left, right] {
+                    if !reached.contains(next) {
+                        reached.push(*next);
+                    }
+                }
+            }
+            NfaState::Advance { .. } | NfaState::Accept { .. } | NfaState::EndOfInput => {}
+        }
+        i += 1;
+    }
+    false
 }
 
 fn merge_token_set(
     tokens: &mut TokenSet,
     other: &TokenSet,
     empty_tokens: &TokenSet,
+    tokens_after_separators: &TokenSet,
     token_conflict_map: &TokenConflictMap,
     coincident_token_index: &CoincidentTokenIndex,
 ) -> bool {
-    if empty_tokens_prevent_merge(tokens, other, empty_tokens)
-        || empty_tokens_prevent_merge(other, tokens, empty_tokens)
+    if empty_tokens_prevent_merge(tokens, other, empty_tokens, tokens_after_separators)
+        || empty_tokens_prevent_merge(other, tokens, empty_tokens, tokens_after_separators)
     {
         return false;
     }
