@@ -42,24 +42,7 @@ pub fn build_lex_table(
         LexTable::default()
     };
 
-    let mut empty_tokens = TokenSet::new();
-    let mut tokens_after_separators = TokenSet::new();
-    let mut reached = Vec::new();
-    for (i, variable) in lexical_grammar.variables.iter().enumerate() {
-        if lexical_grammar.token_matches_empty(i, &mut reached) {
-            empty_tokens.insert(Symbol::terminal(i));
-        }
-        if can_skip_separators(lexical_grammar, variable.start_state, &mut reached) {
-            tokens_after_separators.insert(Symbol::terminal(i));
-        }
-    }
-    if can_skip_separators(
-        lexical_grammar,
-        lexical_grammar.eof_start_state,
-        &mut reached,
-    ) {
-        tokens_after_separators.insert(Symbol::End);
-    }
+    let empty_tokens = EmptyTokens::new(lexical_grammar);
 
     let mut parse_state_ids_by_token_set = Vec::<(TokenSet, Vec<ParseStateId>)>::new();
     for (i, state) in parse_table.states.iter().enumerate() {
@@ -89,7 +72,6 @@ pub fn build_lex_table(
                 &mut entry.0,
                 &tokens,
                 &empty_tokens,
-                &tokens_after_separators,
                 token_conflict_map,
                 coincident_token_index,
             ) {
@@ -516,89 +498,85 @@ fn check_token_conflicts(
     false
 }
 
-/// Whether merging `other` into `set` would change what the lexer returns for `set`'s parse states,
-/// because of a token that can match the empty string:
-/// - `set` would gain such a token. The lexer accepts it before reading a character, which can keep
-///   it from skipping separators or lexing `set`'s other tokens.
-/// - `set` has such a token and would gain `End`, which the lexer returns instead of it at the end
-///   of input.
-/// - `set` has such a token and would gain separators. With separators, the lexer prefers that
-///   token over `set`'s other tokens of the same precedence.
-fn empty_tokens_prevent_merge(
-    set: &TokenSet,
-    other: &TokenSet,
-    empty_tokens: &TokenSet,
-    tokens_after_separators: &TokenSet,
-) -> bool {
-    let set_words = set.terminal_bits_words();
-    let other_words = other.terminal_bits_words();
-    let word = |words: &[u64], i: usize| words.get(i).copied().unwrap_or(0);
-    let mut gains_empty = false;
-    let mut has_empty = false;
-    for (i, &empty) in empty_tokens.terminal_bits_words().iter().enumerate() {
-        gains_empty |= word(other_words, i) & empty & !word(set_words, i) != 0;
-        has_empty |= word(set_words, i) & empty != 0;
-    }
-    if gains_empty {
-        return true;
-    }
-    if !has_empty {
-        return false;
-    }
-    let gains_end = other.contains(Symbol::End) && !set.contains(Symbol::End);
-    let gains_separators = has_separators(other, tokens_after_separators)
-        && !has_separators(set, tokens_after_separators);
-    gains_end || gains_separators
+/// The tokens that can match the empty string, and what decides whether they let two token sets
+/// share a lex state.
+struct EmptyTokens {
+    /// The tokens that can match the empty string.
+    tokens: TokenSet,
+    /// The tokens, and `End`, that the lexer can skip separators before.
+    after_separators: TokenSet,
 }
 
-/// Whether the lexer can skip separators before a token in `set`.
-fn has_separators(set: &TokenSet, tokens_after_separators: &TokenSet) -> bool {
-    (set.contains(Symbol::End) && tokens_after_separators.contains(Symbol::End))
-        || set
-            .terminal_bits_words()
-            .iter()
-            .zip(tokens_after_separators.terminal_bits_words())
-            .any(|(set_word, after_word)| set_word & after_word != 0)
-}
-
-/// Whether the lexer can skip a separator from `start`, which is equivalent to the NFA reaching a
-/// separator's advance state without consuming a character. `reached` is scratch space.
-fn can_skip_separators(
-    grammar: &LexicalGrammar,
-    start: NfaStateId,
-    reached: &mut Vec<NfaStateId>,
-) -> bool {
-    reached.clear();
-    reached.push(start);
-    let mut i = 0;
-    while let Some(&id) = reached.get(i) {
-        match &grammar.nfa.states[id.index()] {
-            NfaState::Advance { is_sep: true, .. } => return true,
-            NfaState::Split(left, right) => {
-                for next in [left, right] {
-                    if !reached.contains(next) {
-                        reached.push(*next);
-                    }
-                }
+impl EmptyTokens {
+    fn new(grammar: &LexicalGrammar) -> Self {
+        let mut tokens = TokenSet::new();
+        let mut after_separators = TokenSet::new();
+        let mut reached = Vec::new();
+        for (i, variable) in grammar.variables.iter().enumerate() {
+            if grammar.token_matches_empty(i, &mut reached) {
+                tokens.insert(Symbol::terminal(i));
             }
-            NfaState::Advance { .. } | NfaState::Accept { .. } | NfaState::EndOfInput => {}
+            if grammar.can_skip_separators(variable.start_state, &mut reached) {
+                after_separators.insert(Symbol::terminal(i));
+            }
         }
-        i += 1;
+        if grammar.can_skip_separators(grammar.eof_start_state, &mut reached) {
+            after_separators.insert(Symbol::End);
+        }
+        Self {
+            tokens,
+            after_separators,
+        }
     }
-    false
+
+    /// Whether `a` and `b` sharing a lex state would change what the lexer returns for one of them,
+    /// because of a token that can match the empty string:
+    /// - One has such a token that the other lacks. The lexer accepts it before reading a
+    ///   character, which can keep it from skipping separators or lexing the other set's tokens.
+    /// - Both have such tokens, and only one has `End`, which the lexer returns instead of them at
+    ///   the end of input.
+    /// - Both have such tokens, and only one has separators. With separators, the lexer prefers
+    ///   such a token over the other tokens of the same precedence.
+    fn prevent_merge(&self, a: &TokenSet, b: &TokenSet) -> bool {
+        let a_words = a.terminal_bits_words();
+        let b_words = b.terminal_bits_words();
+        let word = |words: &[u64], i: usize| words.get(i).copied().unwrap_or(0);
+        let mut differ = false;
+        let mut has_empty = false;
+        for (i, &empty) in self.tokens.terminal_bits_words().iter().enumerate() {
+            let a_empty = word(a_words, i) & empty;
+            differ |= a_empty != word(b_words, i) & empty;
+            has_empty |= a_empty != 0;
+        }
+        if differ {
+            return true;
+        }
+        if !has_empty {
+            return false;
+        }
+        a.contains(Symbol::End) != b.contains(Symbol::End)
+            || self.has_separators(a) != self.has_separators(b)
+    }
+
+    /// Whether the lexer can skip separators before a token in `set`.
+    fn has_separators(&self, set: &TokenSet) -> bool {
+        (set.contains(Symbol::End) && self.after_separators.contains(Symbol::End))
+            || set
+                .terminal_bits_words()
+                .iter()
+                .zip(self.after_separators.terminal_bits_words())
+                .any(|(set_word, after_word)| set_word & after_word != 0)
+    }
 }
 
 fn merge_token_set(
     tokens: &mut TokenSet,
     other: &TokenSet,
-    empty_tokens: &TokenSet,
-    tokens_after_separators: &TokenSet,
+    empty_tokens: &EmptyTokens,
     token_conflict_map: &TokenConflictMap,
     coincident_token_index: &CoincidentTokenIndex,
 ) -> bool {
-    if empty_tokens_prevent_merge(tokens, other, empty_tokens, tokens_after_separators)
-        || empty_tokens_prevent_merge(other, tokens, empty_tokens, tokens_after_separators)
-    {
+    if empty_tokens.prevent_merge(tokens, other) {
         return false;
     }
 
