@@ -11,7 +11,9 @@ use std::{
 use tree_sitter::{
     Decode, IncludedRangesError, InputEdit, LogType, ParseOptions, ParseState, Parser, Point, Range,
 };
-use tree_sitter_generate::load_grammar_file;
+use tree_sitter_generate::{
+    ExtractTokensError, GenerateError, PrepareGrammarError, load_grammar_file,
+};
 use tree_sitter_proc_macro::retry;
 
 use super::helpers::{
@@ -2723,19 +2725,25 @@ fn test_decode_utf24le() {
 
 #[test]
 fn test_grammars_that_should_not_compile() {
-    assert!(
-        generate_parser(
-            r#"
+    match generate_parser(
+        r#"
         {
             "name": "issue_1111",
             "rules": {
                 "source_file": { "type": "STRING", "value": "" }
-            },
+            }
         }
-        "#
-        )
-        .is_err()
-    );
+        "#,
+    ) {
+        Err(GenerateError::Prepare(error)) => assert_eq!(
+            error,
+            PrepareGrammarError::ExtractTokens(ExtractTokensError::EmptyString(
+                "source_file".into()
+            ))
+        ),
+        Err(error) => panic!("unexpected error: {error}"),
+        Ok(_) => panic!("generated a parser"),
+    }
 }
 
 const fn simple_range(start: usize, end: usize) -> Range {
