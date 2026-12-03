@@ -523,6 +523,14 @@ static bool ts_parser__can_reuse_first_leaf(
   // the same thing happens when incrementally reparsing.
   if (current_lex_mode.lex_state == (uint16_t)(-1)) return false;
 
+  // The lexer ignores empty internal tokens in the error state, so do not reuse one there either.
+  if (
+    state == ERROR_STATE &&
+    ts_subtree_total_bytes(tree) == 0 &&
+    leaf_symbol != ts_builtin_sym_end &&
+    !ts_subtree_has_external_tokens(tree)
+  ) return false;
+
   // If the token was created in a state with the same set of lookaheads, it is reusable.
   if (
     // If the token is a keyword, an action for it means that lexing it in this state
@@ -656,6 +664,19 @@ static Subtree ts_parser__lex(
     ts_lexer_start(&self->lexer);
     found_token = ts_parser__call_main_lex_fn(self, lex_mode);
     ts_lexer_finish(&self->lexer, &lookahead_end_byte);
+
+    // Avoid infinite loops caused by internal tokens that can match the empty string. When
+    // recovering from an error, the parser skips tokens that it cannot use, and skipping an empty
+    // token does not move it forward. Ignore one, so that a character is skipped instead.
+    if (
+      found_token &&
+      parse_state == ERROR_STATE &&
+      self->lexer.token_end_position.bytes <= current_position.bytes &&
+      self->lexer.data.result_symbol != ts_builtin_sym_end
+    ) {
+      LOG("ignore_empty_internal_token symbol:%s", SYM_NAME(self->lexer.data.result_symbol));
+      found_token = false;
+    }
     if (found_token) break;
 
     if (!error_mode) {
