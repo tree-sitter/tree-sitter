@@ -1,0 +1,33 @@
+=====
+Empty
+=====
+
+---
+
+(source_file (word))
+
+===============
+Only whitespace
+===============
+
+
+---
+
+(source_file (word))
+
+====
+Word
+====
+aaa
+---
+
+(source_file (word))
+
+=======================
+Word before whitespace
+=======================
+aaa
+
+---
+
+(source_file (word))
