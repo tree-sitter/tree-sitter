@@ -417,12 +417,36 @@ impl LexicalGrammar {
     /// Whether a token can match the empty string, which is equivalent to its NFA reaching an
     /// accept state without consuming a character. `reached` is scratch space.
     pub fn token_matches_empty(&self, index: usize, reached: &mut Vec<NfaStateId>) -> bool {
+        self.reaches_without_consuming(self.variables[index].start_state, reached, |state| {
+            matches!(state, NfaState::Accept { .. })
+        })
+    }
+
+    /// Whether the lexer can skip a separator from `start`, which is equivalent to the NFA reaching
+    /// a separator's advance state without consuming a character. `reached` is scratch space.
+    pub fn can_skip_separators(&self, start: NfaStateId, reached: &mut Vec<NfaStateId>) -> bool {
+        self.reaches_without_consuming(start, reached, |state| {
+            matches!(state, NfaState::Advance { is_sep: true, .. })
+        })
+    }
+
+    /// Whether the NFA reaches a state that satisfies `found` from `start` without consuming a
+    /// character. `reached` is scratch space.
+    fn reaches_without_consuming(
+        &self,
+        start: NfaStateId,
+        reached: &mut Vec<NfaStateId>,
+        found: impl Fn(&NfaState) -> bool,
+    ) -> bool {
         reached.clear();
-        reached.push(self.variables[index].start_state);
+        reached.push(start);
         let mut i = 0;
         while let Some(&id) = reached.get(i) {
-            match &self.nfa.states[id.index()] {
-                NfaState::Accept { .. } => return true,
+            let state = &self.nfa.states[id.index()];
+            if found(state) {
+                return true;
+            }
+            match state {
                 NfaState::Split(left, right) => {
                     for next in [left, right] {
                         if !reached.contains(next) {
@@ -430,7 +454,7 @@ impl LexicalGrammar {
                         }
                     }
                 }
-                NfaState::Advance { .. } | NfaState::EndOfInput => {}
+                NfaState::Advance { .. } | NfaState::Accept { .. } | NfaState::EndOfInput => {}
             }
             i += 1;
         }
