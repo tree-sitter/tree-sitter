@@ -971,10 +971,10 @@ fn run_tests(
                             "NO ERROR",
                             attributes.cst,
                         ));
-                    }
 
-                    if attributes.fail_fast {
-                        return Ok(false);
+                        if attributes.fail_fast {
+                            return Ok(false);
+                        }
                     }
                 } else {
                     let actual = render_test_output(
@@ -2827,6 +2827,123 @@ Test with cst marker
                 "successful_parses": 2,
                 "total_parses": 3,
                 "total_bytes": 9,
+                "total_duration": {
+                  "secs": 0,
+                  "nanos": 0,
+                }
+              },
+              "highlight_results": [],
+              "tag_results": [],
+              "query_results": []
+            })
+            .to_string()
+        );
+    }
+
+    #[test]
+    fn run_tests_fail_fast_with_error_attribute() {
+        let (mut parser, language) = c_parser_and_language();
+        let opts = c_test_options(&language);
+
+        let error_fail_fast = TestAttributes {
+            fail_fast: true,
+            expectation: TestExpectation::Error,
+            ..Default::default()
+        };
+        let test_entry = TestEntry::Group {
+            name: "corpus".to_string(),
+            file_path: None,
+            children: vec![
+                // This test passes, so it does not stop the run
+                TestEntry::Example {
+                    name: "C Test 1".to_string(),
+                    input: b"1\n".to_vec(),
+                    output: String::new(),
+                    header_delim_len: 25,
+                    divider_delim_len: 3,
+                    has_fields: false,
+                    attributes_str: String::new(),
+                    attributes: error_fail_fast.clone(),
+                    file_name: None,
+                },
+                // This test fails, and is marked with fail-fast
+                TestEntry::Example {
+                    name: "C Test 2".to_string(),
+                    input: b"1;\n".to_vec(),
+                    output: String::new(),
+                    header_delim_len: 25,
+                    divider_delim_len: 3,
+                    has_fields: false,
+                    attributes_str: String::new(),
+                    attributes: error_fail_fast,
+                    file_name: None,
+                },
+                // This test never runs because of the previous failure
+                TestEntry::Example {
+                    name: "C Test 3".to_string(),
+                    input: b"1;\n".to_vec(),
+                    output: "(translation_unit (expression_statement (number_literal)))"
+                        .to_string(),
+                    header_delim_len: 25,
+                    divider_delim_len: 3,
+                    has_fields: false,
+                    attributes_str: String::new(),
+                    attributes: TestAttributes::default(),
+                    file_name: None,
+                },
+            ],
+        };
+
+        let mut test_summary = TestSummary::new(TestStats::All, false, false, false);
+        let mut corrected_entries = Vec::new();
+        run_tests(
+            &mut parser,
+            test_entry,
+            &opts,
+            &mut test_summary,
+            &mut corrected_entries,
+            true,
+        )
+        .expect("Failed to run tests");
+
+        // parse rates will always be different, so we need to clear out these
+        // fields to reliably assert equality below
+        for result in &mut test_summary.parse_results.root_group {
+            clear_parse_rate(result);
+        }
+        test_summary.parse_stats.total_duration = Duration::from_secs(0);
+
+        let json_results = serde_json::to_string(&test_summary).unwrap();
+
+        assert_eq!(
+            json_results,
+            json!({
+              "parse_results": [
+                {
+                  "name": "C Test 1",
+                  "outcome": "Passed",
+                  "parse_rate": null,
+                  "test_num": 1
+                },
+                {
+                  "name": "C Test 2",
+                  "outcome": "Failed",
+                  "parse_rate": null,
+                  "test_num": 2
+                }
+              ],
+              "parse_failures": [
+                {
+                  "name": "C Test 2",
+                  "actual": "(translation_unit (expression_statement (number_literal)))",
+                  "expected": "NO ERROR",
+                  "is_cst": false,
+                }
+              ],
+              "parse_stats": {
+                "successful_parses": 1,
+                "total_parses": 2,
+                "total_bytes": 5,
                 "total_duration": {
                   "secs": 0,
                   "nanos": 0,
