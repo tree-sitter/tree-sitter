@@ -68,6 +68,14 @@ jobs:
       - name: Check regex error kinds
         run: cargo xtask check-regex-error-kinds
 
+      - name: Check test summary schema
+        if: ${{ !cancelled() }}
+        run: |
+          cargo xtask generate-test-schema
+          git diff --exit-code docs/src/assets/schemas/test-summary.schema.json
+        env:
+          RUSTFLAGS: ${{ env.RUSTFLAGS }} --cfg json_schema
+
       - name: Check Wasm stdlib
         if: ${{ !cancelled() }}
         uses: actions/github-script@v9
