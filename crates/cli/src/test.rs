@@ -177,41 +177,35 @@ pub struct TestOptions<'a> {
 #[derive(Debug, Default, Serialize, JsonSchema)]
 pub struct TestSummary {
     // Parse test results and associated data
-    #[schemars(schema_with = "schema_as_array")]
+    #[schemars(with = "Vec<TestResult>")]
     #[serde(serialize_with = "serialize_as_array")]
     pub parse_results: TestResultHierarchy,
     pub parse_failures: Vec<TestFailure>,
     pub parse_stats: Stats,
-    #[schemars(skip)]
     #[serde(skip)]
     pub has_parse_errors: bool,
-    #[schemars(skip)]
     #[serde(skip)]
     pub parse_stat_display: TestStats,
 
     // Other test results
-    #[schemars(schema_with = "schema_as_array")]
+    #[schemars(with = "Vec<TestResult>")]
     #[serde(serialize_with = "serialize_as_array")]
     pub highlight_results: TestResultHierarchy,
-    #[schemars(schema_with = "schema_as_array")]
+    #[schemars(with = "Vec<TestResult>")]
     #[serde(serialize_with = "serialize_as_array")]
     pub tag_results: TestResultHierarchy,
-    #[schemars(schema_with = "schema_as_array")]
+    #[schemars(with = "Vec<TestResult>")]
     #[serde(serialize_with = "serialize_as_array")]
     pub query_results: TestResultHierarchy,
 
     // Data used during construction
-    #[schemars(skip)]
     #[serde(skip)]
     pub test_num: usize,
     // Options passed in from the CLI which control how the summary is displayed
-    #[schemars(skip)]
     #[serde(skip)]
     pub use_markers: bool,
-    #[schemars(skip)]
     #[serde(skip)]
     pub overview_only: bool,
-    #[schemars(skip)]
     #[serde(skip)]
     pub update: bool,
 }
@@ -229,7 +223,7 @@ impl TestSummary {
     }
 }
 
-#[derive(Debug, Default, JsonSchema)]
+#[derive(Debug, Default)]
 pub struct TestResultHierarchy {
     root_group: Vec<TestResult>,
     traversal_idxs: Vec<usize>,
@@ -241,10 +235,6 @@ where
     S: serde::Serializer,
 {
     results.root_group.serialize(serializer)
-}
-
-fn schema_as_array(schema_gen: &mut SchemaGenerator) -> Schema {
-    schema_gen.subschema_for::<Vec<TestResult>>()
 }
 
 /// Stores arbitrarily nested parent test groups and child cases. Supports creation
@@ -330,13 +320,11 @@ impl<'a> Iterator for TestResultIterWithDepth<'a> {
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct TestResult {
     pub name: String,
-    #[schemars(flatten)]
     #[serde(flatten)]
     pub info: TestInfo,
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
-#[schemars(untagged)]
 #[serde(untagged)]
 pub enum TestInfo {
     Group {
