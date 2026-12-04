@@ -807,6 +807,7 @@ impl TestFailure {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
 struct TestCorrection {
     name: String,
     input: String,
@@ -863,6 +864,23 @@ fn run_tests(
             attributes,
             ..
         } => {
+            // `--update` rewrites the whole file, so every test keeps an entry, with its expected
+            // output unless the test is updated below.
+            if opts.update {
+                let output = if attributes.cst {
+                    output.clone()
+                } else {
+                    format_sexp(&output, 0)
+                };
+                corrected_entries.push(TestCorrection::new(
+                    &name,
+                    String::from_utf8(input.clone()).unwrap(),
+                    output,
+                    &attributes_str,
+                    header_delim_len,
+                    divider_delim_len,
+                ));
+            }
             if attributes.skip() {
                 test_summary.parse_results.add_case(TestResult {
                     name,
@@ -924,40 +942,7 @@ fn run_tests(
                             },
                         });
                         test_summary.parse_stats.successful_parses += 1;
-                        if opts.update {
-                            let input = String::from_utf8(input.clone()).unwrap();
-                            let output = if attributes.cst {
-                                output.clone()
-                            } else {
-                                format_sexp(&output, 0)
-                            };
-                            corrected_entries.push(TestCorrection::new(
-                                &name,
-                                input,
-                                output,
-                                &attributes_str,
-                                header_delim_len,
-                                divider_delim_len,
-                            ));
-                        }
                     } else {
-                        if opts.update {
-                            let input = String::from_utf8(input.clone()).unwrap();
-                            // Keep the original `expected` output if the actual output has no error
-                            let output = if attributes.cst {
-                                output.clone()
-                            } else {
-                                format_sexp(&output, 0)
-                            };
-                            corrected_entries.push(TestCorrection::new(
-                                &name,
-                                input,
-                                output,
-                                &attributes_str,
-                                header_delim_len,
-                                divider_delim_len,
-                            ));
-                        }
                         test_summary.parse_results.add_case(TestResult {
                             name: name.clone(),
                             info: TestInfo::ParseTest {
@@ -996,55 +981,21 @@ fn run_tests(
                             },
                         });
                         test_summary.parse_stats.successful_parses += 1;
-                        if opts.update {
-                            let input = String::from_utf8(input.clone()).unwrap();
-                            let output = if attributes.cst {
-                                actual
-                            } else {
-                                format_sexp(&output, 0)
-                            };
-                            corrected_entries.push(TestCorrection::new(
-                                &name,
-                                input,
-                                output,
-                                &attributes_str,
-                                header_delim_len,
-                                divider_delim_len,
-                            ));
-                        }
                     } else {
                         if opts.update {
-                            let input = String::from_utf8(input.clone()).unwrap();
-                            let (expected_output, actual_output) = if attributes.cst {
-                                (output.clone(), actual.clone())
-                            } else {
-                                (format_sexp(&output, 0), format_sexp(&actual, 0))
-                            };
-
                             // Only bail early before updating if `actual` does not match `output`.
                             // Sometimes users want to test cases that are intended to have
                             // errors, hence why this check isn't shown above.
                             if tree.root_node().has_error() {
-                                test_summary.has_parse_errors = true;
-
                                 // keep the original `expected` output if the tree has an error.
-                                corrected_entries.push(TestCorrection::new(
-                                    &name,
-                                    input,
-                                    expected_output,
-                                    &attributes_str,
-                                    header_delim_len,
-                                    divider_delim_len,
-                                ));
+                                test_summary.has_parse_errors = true;
                             } else {
-                                corrected_entries.push(TestCorrection::new(
-                                    &name,
-                                    input,
-                                    actual_output,
-                                    &attributes_str,
-                                    header_delim_len,
-                                    divider_delim_len,
-                                ));
+                                // INVARIANT: this test's entry was pushed before the language loop.
+                                corrected_entries.last_mut().unwrap().output = if attributes.cst {
+                                    actual.clone()
+                                } else {
+                                    format_sexp(&actual, 0)
+                                };
                                 test_summary.parse_results.add_case(TestResult {
                                     name: name.clone(),
                                     info: TestInfo::ParseTest {
@@ -3122,6 +3073,75 @@ Test with cst marker
               "query_results": []
             })
             .to_string()
+        );
+    }
+
+    #[test]
+    fn run_tests_update_keeps_every_test_once() {
+        let (mut parser, language) = c_parser_and_language();
+        let mut opts = c_test_options(&language);
+        opts.update = true;
+
+        let example = |name: &str, attributes: TestAttributes| TestEntry::Example {
+            name: name.to_string(),
+            input: b"1;\n".to_vec(),
+            output: "(translation_unit (expression_statement (number_literal)))".to_string(),
+            header_delim_len: 25,
+            divider_delim_len: 3,
+            has_fields: false,
+            attributes_str: String::new(),
+            attributes,
+            file_name: None,
+        };
+        let test_entry = TestEntry::Group {
+            name: "corpus".to_string(),
+            file_path: None,
+            suffix: None,
+            children: vec![
+                example(
+                    "Skipped",
+                    TestAttributes {
+                        expectation: TestExpectation::Skip,
+                        ..Default::default()
+                    },
+                ),
+                example(
+                    "Other platform",
+                    TestAttributes {
+                        platform: false,
+                        ..Default::default()
+                    },
+                ),
+                example(
+                    "Two languages",
+                    TestAttributes {
+                        languages: vec!["c".into(), "c".into()],
+                        ..Default::default()
+                    },
+                ),
+            ],
+        };
+
+        let mut test_summary = TestSummary::new(TestStats::All, false, false, false);
+        let mut corrected_entries = Vec::new();
+        run_tests(
+            &mut parser,
+            test_entry,
+            &opts,
+            &mut test_summary,
+            &mut corrected_entries,
+            true,
+        )
+        .expect("Failed to run tests");
+
+        let output = "(translation_unit\n  (expression_statement\n    (number_literal)))";
+        assert_eq!(
+            corrected_entries,
+            vec![
+                TestCorrection::new("Skipped", "1;\n", output, "", 25, 3),
+                TestCorrection::new("Other platform", "1;\n", output, "", 25, 3),
+                TestCorrection::new("Two languages", "1;\n", output, "", 25, 3),
+            ]
         );
     }
 }
