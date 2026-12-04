@@ -15,7 +15,6 @@ use clap::ValueEnum;
 use indoc::indoc;
 use log::warn;
 use regex::Regex;
-use schemars::{JsonSchema, Schema, SchemaGenerator};
 use serde::Serialize;
 use similar::{ChangeTag, TextDiff};
 use tree_sitter::{Language, LogType, Parser, Query, Tree, format_sexp};
@@ -174,10 +173,11 @@ pub struct TestOptions<'a> {
 }
 
 /// A stateful object used to collect results from running a grammar's test suite
-#[derive(Debug, Default, Serialize, JsonSchema)]
+#[derive(Debug, Default, Serialize)]
+#[cfg_attr(json_schema, derive(schemars::JsonSchema))]
 pub struct TestSummary {
     // Parse test results and associated data
-    #[schemars(with = "Vec<TestResult>")]
+    #[cfg_attr(json_schema, schemars(with = "Vec<TestResult>"))]
     #[serde(serialize_with = "serialize_as_array")]
     pub parse_results: TestResultHierarchy,
     pub parse_failures: Vec<TestFailure>,
@@ -188,13 +188,13 @@ pub struct TestSummary {
     pub parse_stat_display: TestStats,
 
     // Other test results
-    #[schemars(with = "Vec<TestResult>")]
+    #[cfg_attr(json_schema, schemars(with = "Vec<TestResult>"))]
     #[serde(serialize_with = "serialize_as_array")]
     pub highlight_results: TestResultHierarchy,
-    #[schemars(with = "Vec<TestResult>")]
+    #[cfg_attr(json_schema, schemars(with = "Vec<TestResult>"))]
     #[serde(serialize_with = "serialize_as_array")]
     pub tag_results: TestResultHierarchy,
-    #[schemars(with = "Vec<TestResult>")]
+    #[cfg_attr(json_schema, schemars(with = "Vec<TestResult>"))]
     #[serde(serialize_with = "serialize_as_array")]
     pub query_results: TestResultHierarchy,
 
@@ -317,14 +317,16 @@ impl<'a> Iterator for TestResultIterWithDepth<'a> {
     }
 }
 
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, Serialize)]
+#[cfg_attr(json_schema, derive(schemars::JsonSchema))]
 pub struct TestResult {
     pub name: String,
     #[serde(flatten)]
     pub info: TestInfo,
 }
 
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, Serialize)]
+#[cfg_attr(json_schema, derive(schemars::JsonSchema))]
 #[serde(untagged)]
 pub enum TestInfo {
     Group {
@@ -333,7 +335,7 @@ pub enum TestInfo {
     ParseTest {
         outcome: TestOutcome,
         // True parse rate, adjusted parse rate
-        #[schemars(schema_with = "parse_rate_schema")]
+        #[cfg_attr(json_schema, schemars(schema_with = "parse_rate_schema"))]
         #[serde(serialize_with = "serialize_parse_rates")]
         parse_rate: Option<(f64, f64)>,
         test_num: usize,
@@ -361,11 +363,13 @@ where
     }
 }
 
-fn parse_rate_schema(schema_gen: &mut SchemaGenerator) -> Schema {
+#[cfg(json_schema)]
+fn parse_rate_schema(schema_gen: &mut schemars::SchemaGenerator) -> schemars::Schema {
     schema_gen.subschema_for::<Option<f64>>()
 }
 
-#[derive(Debug, Clone, Eq, PartialEq, Serialize, JsonSchema)]
+#[derive(Debug, Clone, Eq, PartialEq, Serialize)]
+#[cfg_attr(json_schema, derive(schemars::JsonSchema))]
 pub enum TestOutcome {
     // Parse outcomes
     Passed,
@@ -707,7 +711,8 @@ impl std::fmt::Display for TestDiff<'_> {
     }
 }
 
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, Serialize)]
+#[cfg_attr(json_schema, derive(schemars::JsonSchema))]
 pub struct TestFailure {
     name: String,
     actual: String,

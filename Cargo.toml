@@ -57,6 +57,7 @@ tuple_array_conversions = "allow"
 
 [workspace.lints.rust]
 mismatched_lifetime_syntaxes = "allow"
+unexpected_cfgs = { check-cfg = [ "cfg(json_schema)" ], level = "warn" }
 
 [profile.optimize]
 inherits = "release"

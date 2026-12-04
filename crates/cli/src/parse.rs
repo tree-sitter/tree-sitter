@@ -11,7 +11,6 @@ use anstyle::{AnsiColor, Color, RgbColor};
 use anyhow::{Context, Result, anyhow};
 use clap::ValueEnum;
 use log::info;
-use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use tree_sitter::{
     InputEdit, Language, LogType, ParseOptions, ParseState, Parser, Point, Range, Tree, TreeCursor,
@@ -20,7 +19,8 @@ use tree_sitter::{
 
 use crate::{fuzz::edits::Edit, paint::paint, util};
 
-#[derive(Debug, Default, Serialize, JsonSchema)]
+#[derive(Debug, Default, Serialize)]
+#[cfg_attr(json_schema, derive(schemars::JsonSchema))]
 pub struct Stats {
     pub successful_parses: usize,
     pub total_parses: usize,
