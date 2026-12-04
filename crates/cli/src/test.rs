@@ -1256,7 +1256,7 @@ fn write_tests_to_buffer(
     Ok(())
 }
 
-pub fn parse_tests(path: &Path) -> io::Result<TestEntry> {
+pub fn parse_tests(path: &Path) -> Result<TestEntry> {
     let name = path
         .file_stem()
         .and_then(|s| s.to_str())
@@ -1279,7 +1279,7 @@ pub fn parse_tests(path: &Path) -> io::Result<TestEntry> {
         let children = children
             .iter()
             .map(|path| parse_tests(path))
-            .collect::<io::Result<Vec<TestEntry>>>()?;
+            .collect::<Result<Vec<TestEntry>>>()?;
         Ok(TestEntry::Group {
             name,
             children,
@@ -1287,7 +1287,8 @@ pub fn parse_tests(path: &Path) -> io::Result<TestEntry> {
         })
     } else {
         let content = fs::read_to_string(path)?;
-        Ok(parse_test_content(name, &content, Some(path.to_path_buf())))
+        parse_test_content(name, &content, Some(path.to_path_buf()))
+            .with_context(|| format!("Error in test file {}", path.display()))
     }
 }
 
@@ -1412,17 +1413,31 @@ fn attribute_parameter<'a>(line: &'a str, name: &str) -> Option<&'a str> {
     (!parameter.is_empty()).then_some(parameter)
 }
 
+#[derive(thiserror::Error, Debug, PartialEq, Eq)]
+enum TestHeaderError {
+    #[error("Line {line}: `{attribute}` takes a non-empty parameter in parentheses")]
+    MissingParameter { line: usize, attribute: String },
+    #[error("Line {line}: `{attribute}` does not take a parameter")]
+    UnexpectedParameter { line: usize, attribute: String },
+}
+
 /// Try to parse a header block (opening `===`, name/markers, closing `===`) starting at
 /// `lines[start_line]`. Returns the parsed header and the line index after the closing `===`,
 /// or `None` if `lines[start_line]` isn't a matching `===` delimiter.
+///
+/// # Errors
+///
+/// Returns `Err` if the header has a malformed attribute.
 fn parse_header(
     lines: &[&str],
     first_suffix: Option<&str>,
     start_line: usize,
-) -> Option<(PendingTest, usize)> {
-    let (header_delim_len, suffix) = parse_delimiter_line(lines[start_line], '=')?;
+) -> Result<Option<(PendingTest, usize)>, TestHeaderError> {
+    let Some((header_delim_len, suffix)) = parse_delimiter_line(lines[start_line], '=') else {
+        return Ok(None);
+    };
     if !suffix_matches(first_suffix, suffix) {
-        return None;
+        return Ok(None);
     }
 
     // Collect name and attribute lines until the closing `===` line.
@@ -1431,6 +1446,7 @@ fn parse_header(
     let mut seen_skip = false;
     let mut seen_error = false;
     let (mut platform, mut fail_fast, mut cst, mut languages) = (None, false, false, vec![]);
+    let mut attribute_error = None;
 
     let mut line_num = start_line + 1; // start past opening === line
     while line_num < lines.len() {
@@ -1451,17 +1467,27 @@ fn parse_header(
                 .map(|line| line.trim())
                 .find(|line| !line.is_empty());
             if !next_line.is_some_and(|line| line.starts_with(':')) {
-                return None;
+                return Ok(None);
             }
         }
-        match trimmed.split('(').next().unwrap() {
+        let attribute = trimmed.split('(').next().unwrap();
+        match attribute {
+            ":skip" | ":fail-fast" | ":error" | ":cst" if attribute != trimmed => {
+                attribute_error = Some(TestHeaderError::UnexpectedParameter {
+                    line: line_num + 1,
+                    attribute: attribute.to_string(),
+                });
+            }
             ":skip" => (seen_marker, seen_skip) = (true, true),
             ":platform" => {
                 if let Some(platforms) = attribute_parameter(trimmed, ":platform") {
                     seen_marker = true;
                     platform = Some(platform.unwrap_or(false) || platforms == std::env::consts::OS);
                 } else {
-                    warn!("Test header line `{trimmed}` looks like a test attribute but isn't.");
+                    attribute_error = Some(TestHeaderError::MissingParameter {
+                        line: line_num + 1,
+                        attribute: attribute.to_string(),
+                    });
                 }
             }
             ":fail-fast" => (seen_marker, fail_fast) = (true, true),
@@ -1471,7 +1497,10 @@ fn parse_header(
                     seen_marker = true;
                     languages.push(lang.into());
                 } else {
-                    warn!("Test header line `{trimmed}` looks like a test attribute but isn't.");
+                    attribute_error = Some(TestHeaderError::MissingParameter {
+                        line: line_num + 1,
+                        attribute: attribute.to_string(),
+                    });
                 }
             }
             ":cst" => (seen_marker, cst) = (true, true),
@@ -1510,7 +1539,13 @@ fn parse_header(
 
     if line_num >= lines.len() {
         warn!("No closing `===` line found for {}", test_name.trim_end());
-        return None; // No closing `===` line found.
+        return Ok(None); // No closing `===` line found.
+    }
+
+    // The closing `===` line shows that this block is a header, so its malformed attribute is an
+    // error. A block without a closing line is part of a test body.
+    if let Some(error) = attribute_error {
+        return Err(error);
     }
 
     let expectation = match (seen_skip, seen_error) {
@@ -1552,31 +1587,40 @@ fn parse_header(
         body_start_line: line_num + 1,
     };
 
-    Some((pending, line_num + 1)) // +1 to consume the closing `===` line
+    Ok(Some((pending, line_num + 1))) // +1 to consume the closing `===` line
 }
 
-fn parse_test_content(name: String, content: &str, file_path: Option<PathBuf>) -> TestEntry {
+fn parse_test_content(
+    name: String,
+    content: &str,
+    file_path: Option<PathBuf>,
+) -> Result<TestEntry, TestHeaderError> {
     let mut children = Vec::new();
     let lines = content.split_inclusive('\n').collect::<Vec<_>>();
 
     // The first header in the file sets the suffix that every header and divider must carry.
-    let first_header = lines.iter().enumerate().find_map(|(line_num, line)| {
-        let (_, suffix) = parse_delimiter_line(line, '=')?;
+    let mut first_header = None;
+    for (line_num, line) in lines.iter().enumerate() {
+        let Some((_, suffix)) = parse_delimiter_line(line, '=') else {
+            continue;
+        };
         let suffix = (!suffix.is_empty()).then_some(suffix);
-        let (pending, body_start_line) = parse_header(&lines, suffix, line_num)?;
-        Some((suffix, pending, body_start_line))
-    });
+        if let Some((pending, body_start_line)) = parse_header(&lines, suffix, line_num)? {
+            first_header = Some((suffix, pending, body_start_line));
+            break;
+        }
+    }
     let Some((first_suffix, mut prev_test, mut line_num)) = first_header else {
-        return TestEntry::Group {
+        return Ok(TestEntry::Group {
             name,
             children,
             file_path,
-        };
+        });
     };
 
     // Scan for header blocks and build test entries from the bodies between them.
     while line_num < lines.len() {
-        let Some((pending, body_start_line)) = parse_header(&lines, first_suffix, line_num) else {
+        let Some((pending, body_start_line)) = parse_header(&lines, first_suffix, line_num)? else {
             line_num += 1;
             continue;
         };
@@ -1607,11 +1651,11 @@ fn parse_test_content(name: String, content: &str, file_path: Option<PathBuf>) -
         children.push(entry);
     }
 
-    TestEntry::Group {
+    Ok(TestEntry::Group {
         name,
         children,
         file_path,
-    }
+    })
 }
 
 /// Build a single test entry from the body lines between a header and the next header.
@@ -1716,7 +1760,8 @@ d
         "
             .trim(),
             None,
-        );
+        )
+        .unwrap();
 
         assert_eq!(
             entry,
@@ -1779,7 +1824,8 @@ abc
         "
             .trim(),
             None,
-        );
+        )
+        .unwrap();
 
         assert_eq!(
             entry,
@@ -1839,7 +1885,8 @@ c
         "
             .trim(),
             None,
-        );
+        )
+        .unwrap();
 
         assert_eq!(
             entry,
@@ -1897,7 +1944,8 @@ b
         "
             .trim(),
             None,
-        );
+        )
+        .unwrap();
 
         assert_eq!(
             entry,
@@ -1953,7 +2001,8 @@ b
         "
             .trim(),
             None,
-        );
+        )
+        .unwrap();
 
         assert_eq!(
             entry,
@@ -2107,7 +2156,8 @@ code
         "#
             .trim(),
             None,
-        );
+        )
+        .unwrap();
 
         assert_eq!(
             entry,
@@ -2219,7 +2269,8 @@ Subsequent test containing equals
 "
             .trim(),
             None,
-        );
+        )
+        .unwrap();
 
         let expected_input = b"\n=========================\n\
             NOT A TEST HEADER\n\
@@ -2315,7 +2366,8 @@ c
         "
             .trim(),
             None,
-        );
+        )
+        .unwrap();
 
         assert_eq!(
             entry,
@@ -2372,7 +2424,8 @@ code with ----
 (d)
 ",
             None,
-        );
+        )
+        .unwrap();
 
         assert_eq!(
             entry,
@@ -2423,7 +2476,8 @@ a
 (b)
 ",
             None,
-        );
+        )
+        .unwrap();
 
         assert_eq!(
             entry,
@@ -2491,7 +2545,8 @@ Test with cst marker
                 }
             ),
             None,
-        );
+        )
+        .unwrap();
 
         assert_eq!(
             entry,
@@ -2559,6 +2614,53 @@ Test with cst marker
                     }
                 ]
             }
+        );
+    }
+
+    #[test]
+    fn test_parse_test_with_malformed_markers() {
+        let result = parse_test_content(
+            "the-filename".to_string(),
+            r"
+==========
+Skip with a parameter
+:skip(windows)
+==========
+a
+---
+(b)
+        "
+            .trim(),
+            None,
+        );
+        assert_eq!(
+            result,
+            Err(TestHeaderError::UnexpectedParameter {
+                line: 3,
+                attribute: ":skip".to_string(),
+            })
+        );
+
+        let result = parse_test_content(
+            "the-filename".to_string(),
+            r"
+==========
+Language without a parameter
+:language()
+==========
+a
+---
+(b)
+        "
+            .trim(),
+            None,
+        );
+        assert_eq!(
+            result,
+            Err(TestHeaderError::MissingParameter {
+                line: 3,
+                attribute: ":language".to_string(),
+            })
         );
     }
 
