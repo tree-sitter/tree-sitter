@@ -4,6 +4,7 @@ use std::{
     fmt::{Display as _, Write as _},
     fs,
     io::{self, Write},
+    ops::ControlFlow,
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -97,7 +98,6 @@ pub enum TestEntry {
         has_fields: bool,
         attributes_str: String,
         attributes: TestAttributes,
-        file_name: Option<String>,
     },
 }
 
@@ -171,7 +171,6 @@ pub struct TestOptions<'a> {
     pub open_log: bool,
     pub languages: BTreeMap<&'a str, &'a Language>,
     pub show_fields: bool,
-    pub overview_only: bool,
 }
 
 /// A stateful object used to collect results from running a grammar's test suite
@@ -215,24 +214,15 @@ pub struct TestSummary {
     #[schemars(skip)]
     #[serde(skip)]
     pub update: bool,
-    #[schemars(skip)]
-    #[serde(skip)]
-    pub json: bool,
 }
 
 impl TestSummary {
     #[must_use]
-    pub fn new(
-        stat_display: TestStats,
-        parse_update: bool,
-        overview_only: bool,
-        json_summary: bool,
-    ) -> Self {
+    pub fn new(stat_display: TestStats, parse_update: bool, overview_only: bool) -> Self {
         Self {
             parse_stat_display: stat_display,
             update: parse_update,
             overview_only,
-            json: json_summary,
             test_num: 1,
             ..Default::default()
         }
@@ -243,6 +233,7 @@ impl TestSummary {
 pub struct TestResultHierarchy {
     root_group: Vec<TestResult>,
     traversal_idxs: Vec<usize>,
+    pending_groups: Vec<String>,
 }
 
 fn serialize_as_array<S>(results: &TestResultHierarchy, serializer: S) -> Result<S::Ok, S::Error>
@@ -259,84 +250,49 @@ fn schema_as_array(schema_gen: &mut SchemaGenerator) -> Schema {
 /// Stores arbitrarily nested parent test groups and child cases. Supports creation
 /// in DFS traversal order
 impl TestResultHierarchy {
-    /// Signifies the start of a new group's traversal during construction.
-    fn push_traversal(&mut self, idx: usize) {
-        self.traversal_idxs.push(idx);
+    /// Starts a group inside the current group. The group is added with its first case, so a
+    /// group without cases is left out. Must be paired with [`TestResultHierarchy::end_group`].
+    pub fn begin_group(&mut self, group_name: &str) {
+        self.pending_groups.push(group_name.to_string());
     }
 
-    /// Signifies the end of the current group's traversal during construction.
-    /// Must be paired with a prior call to [`TestResultHierarchy::add_group`].
-    pub fn pop_traversal(&mut self) {
-        self.traversal_idxs.pop();
-    }
-
-    /// Adds a new group as a child of the current group. Caller is responsible
-    /// for calling [`TestResultHierarchy::pop_traversal`] once the group is done
-    /// being traversed.
-    pub fn add_group(&mut self, group_name: &str) {
-        let new_group_idx = self.curr_group_len();
-        self.push(TestResult {
-            name: group_name.to_string(),
-            info: TestInfo::Group {
-                children: Vec::new(),
-            },
-        });
-        self.push_traversal(new_group_idx);
+    pub fn end_group(&mut self) {
+        if self.pending_groups.pop().is_none() {
+            self.traversal_idxs.pop();
+        }
     }
 
     /// Adds a new test example as a child of the current group.
     /// Asserts that `test_case.info` is not [`TestInfo::Group`].
     pub fn add_case(&mut self, test_case: TestResult) {
         assert!(!matches!(test_case.info, TestInfo::Group { .. }));
-        self.push(test_case);
+        for name in self.pending_groups.drain(..) {
+            let group = Self::group_at(&mut self.root_group, &self.traversal_idxs);
+            self.traversal_idxs.push(group.len());
+            group.push(TestResult {
+                name,
+                info: TestInfo::Group {
+                    children: Vec::new(),
+                },
+            });
+        }
+        Self::group_at(&mut self.root_group, &self.traversal_idxs).push(test_case);
     }
 
-    /// Adds a new `TestResult` to the current group.
-    fn push(&mut self, result: TestResult) {
-        // If there are no traversal steps, we're adding to the root
-        if self.traversal_idxs.is_empty() {
-            self.root_group.push(result);
-            return;
-        }
-
-        #[expect(
-            clippy::manual_let_else,
-            reason = "mutable borrow in match arm prevents let-else"
-        )]
-        let mut curr_group = match self.root_group[self.traversal_idxs[0]].info {
-            TestInfo::Group { ref mut children } => children,
-            _ => unreachable!(),
-        };
-        for idx in self.traversal_idxs.iter().skip(1) {
-            curr_group = match curr_group[*idx].info {
-                TestInfo::Group { ref mut children } => children,
-                _ => unreachable!(),
+    /// Returns the children of the group that `path` leads to from the root.
+    fn group_at<'a>(
+        root_group: &'a mut Vec<TestResult>,
+        path: &[usize],
+    ) -> &'a mut Vec<TestResult> {
+        let mut group = root_group;
+        for &idx in path {
+            // INVARIANT: the path only goes through groups.
+            let TestInfo::Group { children } = &mut group[idx].info else {
+                unreachable!()
             };
+            group = children;
         }
-
-        curr_group.push(result);
-    }
-
-    fn curr_group_len(&self) -> usize {
-        if self.traversal_idxs.is_empty() {
-            return self.root_group.len();
-        }
-
-        #[expect(
-            clippy::manual_let_else,
-            reason = "destructuring borrow in match arm prevents let-else"
-        )]
-        let mut curr_group = match self.root_group[self.traversal_idxs[0]].info {
-            TestInfo::Group { ref children } => children,
-            _ => unreachable!(),
-        };
-        for idx in self.traversal_idxs.iter().skip(1) {
-            curr_group = match curr_group[*idx].info {
-                TestInfo::Group { ref children } => children,
-                _ => unreachable!(),
-            };
-        }
-        curr_group.len()
+        group
     }
 
     #[expect(
@@ -562,28 +518,16 @@ impl TestSummary {
                 if expected == "NO ERROR" {
                     writeln!(f, "\n  {}. {name}:\n", i + 1)?;
                     writeln!(f, "  Expected an ERROR node, but got:")?;
-                    let actual = if *is_cst {
-                        actual
-                    } else {
-                        &format_sexp(actual, 2)
-                    };
+                    let actual = format_output(actual, *is_cst, 2);
                     writeln!(f, "  {}", paint(Some(AnsiColor::Red), actual))?;
                 } else {
                     writeln!(f, "\n  {}. {name}:", i + 1)?;
-                    if *is_cst {
-                        writeln!(
-                            f,
-                            "{}",
-                            TestDiff::new(actual, expected).with_markers(self.use_markers)
-                        )?;
-                    } else {
-                        writeln!(
-                            f,
-                            "{}",
-                            TestDiff::new(&format_sexp(actual, 2), &format_sexp(expected, 2))
-                                .with_markers(self.use_markers)
-                        )?;
-                    }
+                    let (actual, expected) = (
+                        format_output(actual, *is_cst, 2),
+                        format_output(expected, *is_cst, 2),
+                    );
+                    let diff = TestDiff::new(&actual, &expected).with_markers(self.use_markers);
+                    writeln!(f, "{diff}")?;
                 }
             }
         } else {
@@ -668,15 +612,7 @@ pub fn run_tests_at_path(
         })));
     }
 
-    let mut corrected_entries = Vec::new();
-    run_tests(
-        parser,
-        test_entry,
-        opts,
-        test_summary,
-        &mut corrected_entries,
-        true,
-    )?;
+    TestRunner::new(parser, opts, test_summary).run(test_entry)?;
 
     parser.stop_printing_dot_graphs();
 
@@ -791,22 +727,6 @@ pub struct TestFailure {
     is_cst: bool,
 }
 
-impl TestFailure {
-    fn new<T, U, V>(name: T, actual: U, expected: V, is_cst: bool) -> Self
-    where
-        T: Into<String>,
-        U: Into<String>,
-        V: Into<String>,
-    {
-        Self {
-            name: name.into(),
-            actual: actual.into(),
-            expected: expected.into(),
-            is_cst,
-        }
-    }
-}
-
 #[derive(Debug, PartialEq, Eq)]
 struct TestCorrection {
     name: String,
@@ -817,312 +737,248 @@ struct TestCorrection {
     divider_delim_len: usize,
 }
 
-impl TestCorrection {
-    fn new<T, U, V, W>(
-        name: T,
-        input: U,
-        output: V,
-        attributes_str: W,
-        header_delim_len: usize,
-        divider_delim_len: usize,
-    ) -> Self
-    where
-        T: Into<String>,
-        U: Into<String>,
-        V: Into<String>,
-        W: Into<String>,
-    {
-        Self {
-            name: name.into(),
-            input: input.into(),
-            output: output.into(),
-            attributes_str: attributes_str.into(),
-            header_delim_len,
-            divider_delim_len,
-        }
-    }
+/// Runs corpus tests and records their results in a [`TestSummary`].
+struct TestRunner<'a> {
+    parser: &'a mut Parser,
+    opts: &'a TestOptions<'a>,
+    summary: &'a mut TestSummary,
+    default_language: Language,
 }
 
-/// This will return false if we want to "fail fast". It will bail and not parse any more tests.
-fn run_tests(
-    parser: &mut Parser,
-    test_entry: TestEntry,
-    opts: &TestOptions,
-    test_summary: &mut TestSummary,
-    corrected_entries: &mut Vec<TestCorrection>,
-    is_root: bool,
-) -> Result<bool> {
-    match test_entry {
-        TestEntry::Example {
-            name,
-            input,
-            output,
-            header_delim_len,
-            divider_delim_len,
-            has_fields,
-            attributes_str,
-            attributes,
-            ..
-        } => {
-            // `--update` rewrites the whole file, so every test keeps an entry, with its expected
-            // output unless the test is updated below.
-            if opts.update {
-                let output = if attributes.cst {
-                    output.clone()
-                } else {
-                    format_sexp(&output, 0)
-                };
-                corrected_entries.push(TestCorrection::new(
-                    &name,
-                    String::from_utf8(input.clone()).unwrap(),
-                    output,
-                    &attributes_str,
-                    header_delim_len,
-                    divider_delim_len,
-                ));
-            }
-            if attributes.skip() {
-                test_summary.parse_results.add_case(TestResult {
-                    name,
-                    info: TestInfo::ParseTest {
-                        outcome: TestOutcome::Skipped,
-                        parse_rate: None,
-                        test_num: test_summary.test_num,
-                    },
-                });
-                test_summary.test_num += 1;
-                return Ok(true);
-            }
-
-            if !attributes.platform {
-                test_summary.parse_results.add_case(TestResult {
-                    name,
-                    info: TestInfo::ParseTest {
-                        outcome: TestOutcome::Platform,
-                        parse_rate: None,
-                        test_num: test_summary.test_num,
-                    },
-                });
-                test_summary.test_num += 1;
-                return Ok(true);
-            }
-
-            // INVARIANT: the caller sets the parser's default language before running tests.
-            let default_language = parser.language().unwrap().clone();
-            for (i, language_name) in attributes.languages.iter().enumerate() {
-                if !language_name.is_empty() {
-                    let language = opts
-                        .languages
-                        .get(language_name.as_ref())
-                        .ok_or_else(|| anyhow!("Language not found: {language_name}"))?;
-                    parser.set_language(language)?;
-                }
-                let start = std::time::Instant::now();
-                let tree = parser.parse(&input, None).unwrap();
-                let parse_rate = {
-                    let parse_time = start.elapsed();
-                    let byte_len = tree.root_node().byte_range().len();
-                    let true_parse_rate =
-                        byte_len as f64 / (parse_time.as_nanos() as f64 / 1_000_000.0);
-                    let adj_parse_rate = adjusted_parse_rate(&tree, parse_time);
-
-                    test_summary.parse_stats.total_parses += 1;
-                    test_summary.parse_stats.total_duration += parse_time;
-                    test_summary.parse_stats.total_bytes += byte_len;
-
-                    Some((true_parse_rate, adj_parse_rate))
-                };
-
-                if attributes.error() {
-                    if tree.root_node().has_error() {
-                        test_summary.parse_results.add_case(TestResult {
-                            name: name.clone(),
-                            info: TestInfo::ParseTest {
-                                outcome: TestOutcome::Passed,
-                                parse_rate,
-                                test_num: test_summary.test_num,
-                            },
-                        });
-                        test_summary.parse_stats.successful_parses += 1;
-                    } else {
-                        test_summary.parse_results.add_case(TestResult {
-                            name: name.clone(),
-                            info: TestInfo::ParseTest {
-                                outcome: TestOutcome::Failed,
-                                parse_rate,
-                                test_num: test_summary.test_num,
-                            },
-                        });
-                        let actual = render_test_output(&input, &tree, attributes.cst, true)?;
-                        test_summary.parse_failures.push(TestFailure::new(
-                            &name,
-                            actual,
-                            "NO ERROR",
-                            attributes.cst,
-                        ));
-
-                        if attributes.fail_fast {
-                            return Ok(false);
-                        }
-                    }
-                } else {
-                    let actual = render_test_output(
-                        &input,
-                        &tree,
-                        attributes.cst,
-                        opts.show_fields || has_fields,
-                    )?;
-
-                    if actual == output {
-                        test_summary.parse_results.add_case(TestResult {
-                            name: name.clone(),
-                            info: TestInfo::ParseTest {
-                                outcome: TestOutcome::Passed,
-                                parse_rate,
-                                test_num: test_summary.test_num,
-                            },
-                        });
-                        test_summary.parse_stats.successful_parses += 1;
-                    } else {
-                        if opts.update {
-                            // Only bail early before updating if `actual` does not match `output`.
-                            // Sometimes users want to test cases that are intended to have
-                            // errors, hence why this check isn't shown above.
-                            if tree.root_node().has_error() {
-                                // keep the original `expected` output if the tree has an error.
-                                test_summary.has_parse_errors = true;
-                            } else {
-                                // INVARIANT: this test's entry was pushed before the language loop.
-                                corrected_entries.last_mut().unwrap().output = if attributes.cst {
-                                    actual.clone()
-                                } else {
-                                    format_sexp(&actual, 0)
-                                };
-                                test_summary.parse_results.add_case(TestResult {
-                                    name: name.clone(),
-                                    info: TestInfo::ParseTest {
-                                        outcome: TestOutcome::Updated,
-                                        parse_rate,
-                                        test_num: test_summary.test_num,
-                                    },
-                                });
-                            }
-                        } else {
-                            test_summary.parse_results.add_case(TestResult {
-                                name: name.clone(),
-                                info: TestInfo::ParseTest {
-                                    outcome: TestOutcome::Failed,
-                                    parse_rate,
-                                    test_num: test_summary.test_num,
-                                },
-                            });
-                        }
-                        test_summary.parse_failures.push(TestFailure::new(
-                            &name,
-                            actual,
-                            &output,
-                            attributes.cst,
-                        ));
-
-                        if attributes.fail_fast {
-                            return Ok(false);
-                        }
-                    }
-                }
-
-                if i == attributes.languages.len() - 1 {
-                    // reset to the default language
-                    parser.set_language(&default_language)?;
-                }
-            }
-            test_summary.test_num += 1;
+impl<'a> TestRunner<'a> {
+    fn new(
+        parser: &'a mut Parser,
+        opts: &'a TestOptions<'a>,
+        summary: &'a mut TestSummary,
+    ) -> Self {
+        // INVARIANT: the caller sets the parser's default language before running tests.
+        let default_language = parser.language().unwrap().clone();
+        Self {
+            parser,
+            opts,
+            summary,
+            default_language,
         }
-        TestEntry::Group {
-            name,
-            children,
-            file_path,
-            suffix,
-        } => {
-            if children.is_empty() {
-                return Ok(true);
+    }
+
+    fn run(&mut self, corpus: TestEntry) -> Result<()> {
+        // The corpus itself is not listed as a group.
+        let _ = match corpus {
+            TestEntry::Group {
+                children,
+                file_path,
+                suffix,
+                ..
+            } => self.run_group(children, file_path.as_deref(), suffix.as_deref())?,
+            test @ TestEntry::Example { .. } => self.run_entry(test, None)?.0,
+        };
+        // Highlight and tag tests reuse the parser.
+        self.parser.set_language(&self.default_language)?;
+        Ok(())
+    }
+
+    /// Runs a test or a group of tests, where `file_name` is the name of a test's file. Returns
+    /// `Break` once a failing `:fail-fast` test stops the run. For a test, also returns the test as
+    /// `--update` writes it back.
+    fn run_entry(
+        &mut self,
+        entry: TestEntry,
+        file_name: Option<&str>,
+    ) -> Result<(ControlFlow<()>, Option<TestCorrection>)> {
+        match entry {
+            TestEntry::Group {
+                name,
+                children,
+                file_path,
+                suffix,
+            } => {
+                self.summary.parse_results.begin_group(&name);
+                let flow = self.run_group(children, file_path.as_deref(), suffix.as_deref())?;
+                self.summary.parse_results.end_group();
+                Ok((flow, None))
             }
-
-            let mut ran_test_in_group = false;
-
-            let matches_filter = |name: &str, file_name: &Option<String>, opts: &TestOptions| {
-                if let (Some(test_file_path), Some(filter_file_name)) = (file_name, &opts.file_name)
-                    && !filter_file_name.eq(test_file_path)
-                {
-                    return false;
-                }
-                if let Some(include) = &opts.include {
-                    include.is_match(name)
-                } else if let Some(exclude) = &opts.exclude {
-                    !exclude.is_match(name)
+            TestEntry::Example {
+                name,
+                input,
+                output,
+                header_delim_len,
+                divider_delim_len,
+                has_fields,
+                attributes_str,
+                attributes,
+            } => {
+                let (flow, updated_output) = if self.matches_filter(&name, file_name) {
+                    self.run_test(&name, &input, &output, has_fields, &attributes)?
                 } else {
-                    true
-                }
-            };
-
-            for child in children {
-                if let TestEntry::Example {
-                    ref name,
-                    ref file_name,
-                    ref input,
-                    ref output,
-                    ref attributes_str,
-                    ref attributes,
+                    (ControlFlow::Continue(()), None)
+                };
+                self.summary.test_num += 1;
+                let correction = self.opts.update.then(|| TestCorrection {
+                    name,
+                    input: String::from_utf8(input).unwrap(),
+                    output: format_output(
+                        updated_output.as_ref().unwrap_or(&output),
+                        attributes.cst,
+                        0,
+                    ),
+                    attributes_str,
                     header_delim_len,
                     divider_delim_len,
-                    ..
-                } = child
-                    && !matches_filter(name, file_name, opts)
-                {
-                    if opts.update {
-                        let input = String::from_utf8(input.clone()).unwrap();
-                        let output = if attributes.cst {
-                            output.clone()
-                        } else {
-                            format_sexp(output, 0)
-                        };
-                        corrected_entries.push(TestCorrection::new(
-                            name,
-                            input,
-                            output,
-                            attributes_str,
-                            header_delim_len,
-                            divider_delim_len,
-                        ));
-                    }
-
-                    test_summary.test_num += 1;
-                    continue;
-                }
-
-                if !ran_test_in_group && !is_root {
-                    test_summary.parse_results.add_group(&name);
-                    ran_test_in_group = true;
-                }
-                if !run_tests(parser, child, opts, test_summary, corrected_entries, false)? {
-                    // fail fast
-                    return Ok(false);
-                }
-            }
-            // Now that we're done traversing the children of the current group, pop
-            // the index, if the group was added
-            if ran_test_in_group {
-                test_summary.parse_results.pop_traversal();
-            }
-
-            if let Some(file_path) = file_path {
-                if opts.update {
-                    write_tests(&file_path, suffix.as_deref(), corrected_entries)?;
-                }
-                corrected_entries.clear();
+                });
+                Ok((flow, correction))
             }
         }
     }
-    Ok(true)
+
+    /// Runs a group's tests and subgroups, then rewrites the group's file if `--update` is set.
+    fn run_group(
+        &mut self,
+        children: Vec<TestEntry>,
+        file_path: Option<&Path>,
+        suffix: Option<&str>,
+    ) -> Result<ControlFlow<()>> {
+        let file_name = file_path
+            .and_then(Path::file_name)
+            .map(OsStr::to_string_lossy);
+        let mut corrections = Vec::new();
+        for child in children {
+            let (flow, correction) = self.run_entry(child, file_name.as_deref())?;
+            corrections.extend(correction);
+            if flow.is_break() {
+                return Ok(flow);
+            }
+        }
+        // A file without tests is left alone, as rewriting it would empty it.
+        if self.opts.update
+            && let Some(file_path) = file_path
+            && !corrections.is_empty()
+        {
+            write_tests(&mut fs::File::create(file_path)?, suffix, &corrections)?;
+        }
+        Ok(ControlFlow::Continue(()))
+    }
+
+    /// Runs a test with each of its languages. Returns `Break` if it fails with `:fail-fast`, and
+    /// its actual output if `--update` updates it.
+    fn run_test(
+        &mut self,
+        name: &str,
+        input: &[u8],
+        output: &str,
+        has_fields: bool,
+        attributes: &TestAttributes,
+    ) -> Result<(ControlFlow<()>, Option<String>)> {
+        if attributes.skip() {
+            self.record(name, TestOutcome::Skipped, None);
+            return Ok((ControlFlow::Continue(()), None));
+        }
+        if !attributes.platform {
+            self.record(name, TestOutcome::Platform, None);
+            return Ok((ControlFlow::Continue(()), None));
+        }
+        let mut updated_output = None;
+        for language in &attributes.languages {
+            let (tree, parse_rate) = self.parse(language, input)?;
+            if attributes.error() {
+                if tree.root_node().has_error() {
+                    self.record(name, TestOutcome::Passed, parse_rate);
+                    continue;
+                }
+                self.record(name, TestOutcome::Failed, parse_rate);
+                let actual = render_test_output(input, &tree, attributes.cst, true)?;
+                self.summary.parse_failures.push(TestFailure {
+                    name: name.to_string(),
+                    actual,
+                    expected: "NO ERROR".to_string(),
+                    is_cst: attributes.cst,
+                });
+            } else {
+                let actual = render_test_output(
+                    input,
+                    &tree,
+                    attributes.cst,
+                    self.opts.show_fields || has_fields,
+                )?;
+                if actual == output {
+                    self.record(name, TestOutcome::Passed, parse_rate);
+                    continue;
+                }
+                if !self.opts.update {
+                    self.record(name, TestOutcome::Failed, parse_rate);
+                } else if tree.root_node().has_error() {
+                    // Keep the expected output: a tree with an error is not written back.
+                    self.summary.has_parse_errors = true;
+                } else {
+                    updated_output = Some(actual.clone());
+                    self.record(name, TestOutcome::Updated, parse_rate);
+                }
+                self.summary.parse_failures.push(TestFailure {
+                    name: name.to_string(),
+                    actual,
+                    expected: output.to_string(),
+                    is_cst: attributes.cst,
+                });
+            }
+            if attributes.fail_fast {
+                return Ok((ControlFlow::Break(()), updated_output));
+            }
+        }
+        Ok((ControlFlow::Continue(()), updated_output))
+    }
+
+    /// Parses `input` with a test's language, or the default language if `language` is empty.
+    fn parse(&mut self, language: &str, input: &[u8]) -> Result<(Tree, Option<(f64, f64)>)> {
+        let language = if language.is_empty() {
+            &self.default_language
+        } else {
+            self.opts
+                .languages
+                .get(language)
+                .ok_or_else(|| anyhow!("Language not found: {language}"))?
+        };
+        self.parser.set_language(language)?;
+        let start = std::time::Instant::now();
+        let tree = self.parser.parse(input, None).unwrap();
+        let parse_time = start.elapsed();
+        let byte_len = tree.root_node().byte_range().len();
+        self.summary.parse_stats.total_parses += 1;
+        self.summary.parse_stats.total_duration += parse_time;
+        self.summary.parse_stats.total_bytes += byte_len;
+        let parse_rate = (
+            byte_len as f64 / (parse_time.as_nanos() as f64 / 1_000_000.0),
+            adjusted_parse_rate(&tree, parse_time),
+        );
+        Ok((tree, Some(parse_rate)))
+    }
+
+    fn matches_filter(&self, name: &str, file_name: Option<&str>) -> bool {
+        if let (Some(test_file_path), Some(filter_file_name)) = (file_name, &self.opts.file_name)
+            && filter_file_name != test_file_path
+        {
+            return false;
+        }
+        if let Some(include) = &self.opts.include {
+            include.is_match(name)
+        } else if let Some(exclude) = &self.opts.exclude {
+            !exclude.is_match(name)
+        } else {
+            true
+        }
+    }
+
+    fn record(&mut self, name: &str, outcome: TestOutcome, parse_rate: Option<(f64, f64)>) {
+        if outcome == TestOutcome::Passed {
+            self.summary.parse_stats.successful_parses += 1;
+        }
+        self.summary.parse_results.add_case(TestResult {
+            name: name.to_string(),
+            info: TestInfo::ParseTest {
+                outcome,
+                parse_rate,
+                test_num: self.summary.test_num,
+            },
+        });
+    }
 }
 
 /// Convenience wrapper to render a CST for a test entry.
@@ -1166,6 +1022,15 @@ pub(crate) fn render_test_output(
     }
 }
 
+/// Formats a test's output for a corpus file or a diff, indenting S-expressions by `indent`.
+fn format_output(output: &str, cst: bool, indent: usize) -> String {
+    if cst {
+        output.to_string()
+    } else {
+        format_sexp(output, indent)
+    }
+}
+
 // Parse time is interpreted in ns before converting to ms to avoid truncation issues
 // Parse rates often have several outliers, leading to a large standard deviation. Taking
 // the log of these rates serves to "flatten" out the distribution, yielding a more
@@ -1179,15 +1044,6 @@ pub fn adjusted_parse_rate(tree: &Tree, parse_time: Duration) -> f64 {
 }
 
 fn write_tests(
-    file_path: &Path,
-    suffix: Option<&str>,
-    corrected_entries: &[TestCorrection],
-) -> Result<()> {
-    let mut buffer = fs::File::create(file_path)?;
-    write_tests_to_buffer(&mut buffer, suffix, corrected_entries)
-}
-
-fn write_tests_to_buffer(
     buffer: &mut impl Write,
     suffix: Option<&str>,
     corrected_entries: &[TestCorrection],
@@ -1612,7 +1468,6 @@ fn parse_test_content(
             &lines[prev_test.body_start_line..opening_line],
             first_suffix,
             prev_test,
-            file_path.as_deref(),
         ) {
             children.push(entry);
         }
@@ -1621,12 +1476,9 @@ fn parse_test_content(
     }
 
     // Process the last test's body (terminated by end of content).
-    if let Some(entry) = build_test_entry(
-        &lines[prev_test.body_start_line..],
-        first_suffix,
-        prev_test,
-        file_path.as_deref(),
-    ) {
+    if let Some(entry) =
+        build_test_entry(&lines[prev_test.body_start_line..], first_suffix, prev_test)
+    {
         children.push(entry);
     }
 
@@ -1644,7 +1496,6 @@ fn build_test_entry(
     body_lines: &[&str],
     first_suffix: Option<&str>,
     pending: PendingTest,
-    file_path: Option<&Path>,
 ) -> Option<TestEntry> {
     // Find the longest `---` divider line in the body whose suffix matches.
     let mut best_divider: Option<(usize, usize)> = None; // (delim_len, line_index)
@@ -1691,10 +1542,6 @@ fn build_test_entry(
         normalize_sexp_output(&output_str)
     };
 
-    let file_name = file_path
-        .and_then(|p| p.file_name())
-        .map(|n| n.to_string_lossy().to_string());
-
     Some(TestEntry::Example {
         name: pending.name,
         input,
@@ -1704,7 +1551,6 @@ fn build_test_entry(
         has_fields,
         attributes_str: pending.attributes_str,
         attributes: pending.attributes,
-        file_name,
     })
 }
 
@@ -1757,7 +1603,6 @@ d
                         has_fields: false,
                         attributes_str: String::new(),
                         attributes: TestAttributes::default(),
-                        file_name: None,
                     },
                     TestEntry::Example {
                         name: "The second test".to_string(),
@@ -1768,7 +1613,6 @@ d
                         has_fields: false,
                         attributes_str: String::new(),
                         attributes: TestAttributes::default(),
-                        file_name: None,
                     },
                 ],
                 file_path: None,
@@ -1822,7 +1666,6 @@ abc
                         has_fields: false,
                         attributes_str: String::new(),
                         attributes: TestAttributes::default(),
-                        file_name: None,
                     },
                     TestEntry::Example {
                         name: "Code ending with dashes".to_string(),
@@ -1833,7 +1676,6 @@ abc
                         has_fields: false,
                         attributes_str: String::new(),
                         attributes: TestAttributes::default(),
-                        file_name: None,
                     },
                 ],
                 file_path: None,
@@ -1884,7 +1726,6 @@ c
                         has_fields: false,
                         attributes_str: String::new(),
                         attributes: TestAttributes::default(),
-                        file_name: None,
                     },
                     TestEntry::Example {
                         name: "Second".to_string(),
@@ -1895,7 +1736,6 @@ c
                         has_fields: false,
                         attributes_str: String::new(),
                         attributes: TestAttributes::default(),
-                        file_name: None,
                     },
                 ],
                 file_path: None,
@@ -1944,7 +1784,6 @@ b
                         has_fields: false,
                         attributes_str: String::new(),
                         attributes: TestAttributes::default(),
-                        file_name: None,
                     },
                     TestEntry::Example {
                         name: "Second".to_string(),
@@ -1958,7 +1797,6 @@ b
                             expectation: TestExpectation::Skip,
                             ..Default::default()
                         },
-                        file_name: None,
                     },
                 ],
                 file_path: None,
@@ -2001,7 +1839,6 @@ b
                     has_fields: false,
                     attributes_str: String::new(),
                     attributes: TestAttributes::default(),
-                    file_name: None,
                 }],
                 file_path: None,
                 suffix: None,
@@ -2059,27 +1896,27 @@ b
     }
 
     #[test]
-    fn test_write_tests_to_buffer() {
+    fn test_write_tests() {
         let mut buffer = Vec::new();
         let corrected_entries = vec![
-            TestCorrection::new(
-                "title 1".to_string(),
-                "input 1".to_string(),
-                "output 1".to_string(),
-                String::new(),
-                80,
-                80,
-            ),
-            TestCorrection::new(
-                "title 2".to_string(),
-                "input 2".to_string(),
-                "output 2".to_string(),
-                String::new(),
-                80,
-                80,
-            ),
+            TestCorrection {
+                name: "title 1".to_string(),
+                input: "input 1".to_string(),
+                output: "output 1".to_string(),
+                attributes_str: String::new(),
+                header_delim_len: 80,
+                divider_delim_len: 80,
+            },
+            TestCorrection {
+                name: "title 2".to_string(),
+                input: "input 2".to_string(),
+                output: "output 2".to_string(),
+                attributes_str: String::new(),
+                header_delim_len: 80,
+                divider_delim_len: 80,
+            },
         ];
-        write_tests_to_buffer(&mut buffer, None, &corrected_entries).unwrap();
+        write_tests(&mut buffer, None, &corrected_entries).unwrap();
         assert_eq!(
             String::from_utf8(buffer).unwrap(),
             r"
@@ -2105,17 +1942,17 @@ output 2
     }
 
     #[test]
-    fn test_write_tests_to_buffer_with_suffix() {
+    fn test_write_tests_with_suffix() {
         let mut buffer = Vec::new();
-        let corrected_entries = vec![TestCorrection::new(
-            "title".to_string(),
-            "input".to_string(),
-            "output".to_string(),
-            String::new(),
-            3,
-            3,
-        )];
-        write_tests_to_buffer(&mut buffer, Some("|||"), &corrected_entries).unwrap();
+        let corrected_entries = vec![TestCorrection {
+            name: "title".to_string(),
+            input: "input".to_string(),
+            output: "output".to_string(),
+            attributes_str: String::new(),
+            header_delim_len: 3,
+            divider_delim_len: 3,
+        }];
+        write_tests(&mut buffer, Some("|||"), &corrected_entries).unwrap();
         assert_eq!(
             String::from_utf8(buffer).unwrap(),
             r"
@@ -2186,7 +2023,6 @@ code
                         has_fields: false,
                         attributes_str: String::new(),
                         attributes: TestAttributes::default(),
-                        file_name: None,
                     },
                     TestEntry::Example {
                         name: "sexp with comment between".to_string(),
@@ -2197,7 +2033,6 @@ code
                         has_fields: false,
                         attributes_str: String::new(),
                         attributes: TestAttributes::default(),
-                        file_name: None,
                     },
                     TestEntry::Example {
                         name: "sexp with ';'".to_string(),
@@ -2208,7 +2043,6 @@ code
                         has_fields: false,
                         attributes_str: String::new(),
                         attributes: TestAttributes::default(),
-                        file_name: None,
                     }
                 ],
                 file_path: None,
@@ -2305,7 +2139,6 @@ Subsequent test containing equals
                         has_fields: false,
                         attributes_str: String::new(),
                         attributes: TestAttributes::default(),
-                        file_name: None,
                     },
                     TestEntry::Example {
                         name: "Second test".to_string(),
@@ -2316,7 +2149,6 @@ Subsequent test containing equals
                         has_fields: false,
                         attributes_str: String::new(),
                         attributes: TestAttributes::default(),
-                        file_name: None,
                     },
                     TestEntry::Example {
                         name: "Test name with = symbol".to_string(),
@@ -2327,7 +2159,6 @@ Subsequent test containing equals
                         has_fields: false,
                         attributes_str: String::new(),
                         attributes: TestAttributes::default(),
-                        file_name: None,
                     },
                     TestEntry::Example {
                         name: "Test containing equals".to_string(),
@@ -2338,7 +2169,6 @@ Subsequent test containing equals
                         has_fields: false,
                         attributes_str: String::new(),
                         attributes: TestAttributes::default(),
-                        file_name: None,
                     },
                     TestEntry::Example {
                         name: "Subsequent test containing equals".to_string(),
@@ -2349,7 +2179,6 @@ Subsequent test containing equals
                         has_fields: false,
                         attributes_str: String::new(),
                         attributes: TestAttributes::default(),
-                        file_name: None,
                     }
                 ],
                 file_path: None,
@@ -2398,7 +2227,6 @@ c
                         has_fields: false,
                         attributes_str: String::new(),
                         attributes: TestAttributes::default(),
-                        file_name: None,
                     },
                     TestEntry::Example {
                         name: "Second".to_string(),
@@ -2409,7 +2237,6 @@ c
                         has_fields: false,
                         attributes_str: String::new(),
                         attributes: TestAttributes::default(),
-                        file_name: None,
                     },
                 ],
                 file_path: None,
@@ -2459,7 +2286,6 @@ code with ----
                         has_fields: false,
                         attributes_str: String::new(),
                         attributes: TestAttributes::default(),
-                        file_name: None,
                     },
                     TestEntry::Example {
                         name: "name with === signs".to_string(),
@@ -2470,7 +2296,6 @@ code with ----
                         has_fields: false,
                         attributes_str: String::new(),
                         attributes: TestAttributes::default(),
-                        file_name: None,
                     }
                 ]
             }
@@ -2517,7 +2342,6 @@ a
                         cst: false,
                         languages: vec!["".into()]
                     },
-                    file_name: None,
                 }]
             }
         );
@@ -2588,7 +2412,6 @@ Test with cst marker
                             cst: false,
                             languages: vec!["".into()]
                         },
-                        file_name: None,
                     },
                     TestEntry::Example {
                         name: "Test with bad platform marker".to_string(),
@@ -2609,7 +2432,6 @@ Test with cst marker
                             cst: false,
                             languages: vec!["foo".into()]
                         },
-                        file_name: None,
                     },
                     TestEntry::Example {
                         name: "Test with cst marker".to_string(),
@@ -2629,7 +2451,6 @@ Test with cst marker
                             cst: true,
                             languages: vec!["".into()]
                         },
-                        file_name: None,
                     }
                 ]
             }
@@ -2712,7 +2533,6 @@ Test with cst marker
             open_log: false,
             languages,
             show_fields: false,
-            overview_only: false,
         }
     }
 
@@ -2734,21 +2554,13 @@ Test with cst marker
                 has_fields: false,
                 attributes_str: String::new(),
                 attributes: TestAttributes::default(),
-                file_name: None,
             }],
         };
 
-        let mut test_summary = TestSummary::new(TestStats::All, false, false, false);
-        let mut corrected_entries = Vec::new();
-        run_tests(
-            &mut parser,
-            test_entry,
-            &opts,
-            &mut test_summary,
-            &mut corrected_entries,
-            true,
-        )
-        .expect("Failed to run tests");
+        let mut test_summary = TestSummary::new(TestStats::All, false, false);
+        TestRunner::new(&mut parser, &opts, &mut test_summary)
+            .run(test_entry)
+            .expect("Failed to run tests");
 
         // parse rates will always be different, so we need to clear out these
         // fields to reliably assert equality below
@@ -2809,7 +2621,6 @@ Test with cst marker
                         has_fields: false,
                         attributes_str: String::new(),
                         attributes: TestAttributes::default(),
-                        file_name: None,
                     }],
                     file_path: None,
                     suffix: None,
@@ -2828,7 +2639,6 @@ Test with cst marker
                             has_fields: false,
                             attributes_str: String::new(),
                             attributes: TestAttributes::default(),
-                            file_name: None,
                         },
                         // This test fails, and is marked with fail-fast
                         TestEntry::Example {
@@ -2844,7 +2654,6 @@ Test with cst marker
                                 fail_fast: true,
                                 ..Default::default()
                             },
-                            file_name: None,
                         },
                     ],
                     file_path: None,
@@ -2864,7 +2673,6 @@ Test with cst marker
                         has_fields: false,
                         attributes_str: String::new(),
                         attributes: TestAttributes::default(),
-                        file_name: None,
                     }],
                     file_path: None,
                     suffix: None,
@@ -2872,17 +2680,10 @@ Test with cst marker
             ],
         };
 
-        let mut test_summary = TestSummary::new(TestStats::All, false, false, false);
-        let mut corrected_entries = Vec::new();
-        run_tests(
-            &mut parser,
-            test_entry,
-            &opts,
-            &mut test_summary,
-            &mut corrected_entries,
-            true,
-        )
-        .expect("Failed to run tests");
+        let mut test_summary = TestSummary::new(TestStats::All, false, false);
+        TestRunner::new(&mut parser, &opts, &mut test_summary)
+            .run(test_entry)
+            .expect("Failed to run tests");
 
         // parse rates will always be different, so we need to clear out these
         // fields to reliably assert equality below
@@ -2992,7 +2793,6 @@ Test with cst marker
                     has_fields: false,
                     attributes_str: String::new(),
                     attributes: error_fail_fast.clone(),
-                    file_name: None,
                 },
                 // This test fails, and is marked with fail-fast
                 TestEntry::Example {
@@ -3004,7 +2804,6 @@ Test with cst marker
                     has_fields: false,
                     attributes_str: String::new(),
                     attributes: error_fail_fast,
-                    file_name: None,
                 },
                 // This test never runs because of the previous failure
                 TestEntry::Example {
@@ -3017,22 +2816,14 @@ Test with cst marker
                     has_fields: false,
                     attributes_str: String::new(),
                     attributes: TestAttributes::default(),
-                    file_name: None,
                 },
             ],
         };
 
-        let mut test_summary = TestSummary::new(TestStats::All, false, false, false);
-        let mut corrected_entries = Vec::new();
-        run_tests(
-            &mut parser,
-            test_entry,
-            &opts,
-            &mut test_summary,
-            &mut corrected_entries,
-            true,
-        )
-        .expect("Failed to run tests");
+        let mut test_summary = TestSummary::new(TestStats::All, false, false);
+        TestRunner::new(&mut parser, &opts, &mut test_summary)
+            .run(test_entry)
+            .expect("Failed to run tests");
 
         // parse rates will always be different, so we need to clear out these
         // fields to reliably assert equality below
@@ -3091,67 +2882,57 @@ Test with cst marker
         let mut opts = c_test_options(&language);
         opts.update = true;
 
-        let example = |name: &str, attributes: TestAttributes| TestEntry::Example {
-            name: name.to_string(),
-            input: b"1;\n".to_vec(),
-            output: "(translation_unit (expression_statement (number_literal)))".to_string(),
-            header_delim_len: 25,
-            divider_delim_len: 3,
-            has_fields: false,
-            attributes_str: String::new(),
-            attributes,
-            file_name: None,
-        };
-        let test_entry = TestEntry::Group {
-            name: "corpus".to_string(),
-            file_path: None,
-            suffix: None,
-            children: vec![
-                example(
-                    "Skipped",
-                    TestAttributes {
-                        expectation: TestExpectation::Skip,
-                        ..Default::default()
-                    },
-                ),
-                example(
-                    "Other platform",
-                    TestAttributes {
-                        platform: false,
-                        ..Default::default()
-                    },
-                ),
-                example(
-                    "Two languages",
-                    TestAttributes {
-                        languages: vec!["c".into(), "c".into()],
-                        ..Default::default()
-                    },
-                ),
-            ],
-        };
-
-        let mut test_summary = TestSummary::new(TestStats::All, false, false, false);
-        let mut corrected_entries = Vec::new();
-        run_tests(
-            &mut parser,
-            test_entry,
-            &opts,
-            &mut test_summary,
-            &mut corrected_entries,
-            true,
-        )
-        .expect("Failed to run tests");
-
+        let mut test_summary = TestSummary::new(TestStats::All, false, false);
+        let mut runner = TestRunner::new(&mut parser, &opts, &mut test_summary);
         let output = "(translation_unit\n  (expression_statement\n    (number_literal)))";
-        assert_eq!(
-            corrected_entries,
-            vec![
-                TestCorrection::new("Skipped", "1;\n", output, "", 25, 3),
-                TestCorrection::new("Other platform", "1;\n", output, "", 25, 3),
-                TestCorrection::new("Two languages", "1;\n", output, "", 25, 3),
-            ]
-        );
+        for (name, attributes) in [
+            (
+                "Skipped",
+                TestAttributes {
+                    expectation: TestExpectation::Skip,
+                    ..Default::default()
+                },
+            ),
+            (
+                "Other platform",
+                TestAttributes {
+                    platform: false,
+                    ..Default::default()
+                },
+            ),
+            (
+                "Two languages",
+                TestAttributes {
+                    languages: vec!["c".into(), "c".into()],
+                    ..Default::default()
+                },
+            ),
+        ] {
+            let test = TestEntry::Example {
+                name: name.to_string(),
+                input: b"1;\n".to_vec(),
+                output: "(translation_unit (expression_statement (number_literal)))".to_string(),
+                header_delim_len: 25,
+                divider_delim_len: 3,
+                has_fields: false,
+                attributes_str: String::new(),
+                attributes,
+            };
+            assert_eq!(
+                runner.run_entry(test, None).unwrap(),
+                (
+                    ControlFlow::Continue(()),
+                    Some(TestCorrection {
+                        name: name.to_string(),
+                        input: "1;\n".to_string(),
+                        output: output.to_string(),
+                        attributes_str: String::new(),
+                        header_delim_len: 25,
+                        divider_delim_len: 3,
+                    })
+                )
+            );
+        }
     }
 
     #[test]
@@ -3175,7 +2956,6 @@ Test with cst marker
                 languages: vec![language.into()],
                 ..Default::default()
             },
-            file_name: None,
         };
         let test_entry = TestEntry::Group {
             name: "corpus".to_string(),
@@ -3187,16 +2967,10 @@ Test with cst marker
             ],
         };
 
-        let mut test_summary = TestSummary::new(TestStats::All, false, false, false);
-        run_tests(
-            &mut parser,
-            test_entry,
-            &opts,
-            &mut test_summary,
-            &mut Vec::new(),
-            true,
-        )
-        .expect("Failed to run tests");
+        let mut test_summary = TestSummary::new(TestStats::All, false, false);
+        TestRunner::new(&mut parser, &opts, &mut test_summary)
+            .run(test_entry)
+            .expect("Failed to run tests");
 
         // parse rates will always be different, so we need to clear out these
         // fields to reliably assert equality below
