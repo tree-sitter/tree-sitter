@@ -86,6 +86,7 @@ pub enum TestEntry {
         name: String,
         children: Vec<Self>,
         file_path: Option<PathBuf>,
+        suffix: Option<String>,
     },
     Example {
         name: String,
@@ -134,6 +135,7 @@ impl Default for TestEntry {
             name: String::new(),
             children: Vec::new(),
             file_path: None,
+            suffix: None,
         }
     }
 }
@@ -1086,6 +1088,7 @@ fn run_tests(
             name,
             children,
             file_path,
+            suffix,
         } => {
             if children.is_empty() {
                 return Ok(true);
@@ -1153,7 +1156,7 @@ fn run_tests(
 
             if let Some(file_path) = file_path {
                 if opts.update {
-                    write_tests(&file_path, corrected_entries)?;
+                    write_tests(&file_path, suffix.as_deref(), corrected_entries)?;
                 }
                 corrected_entries.clear();
             }
@@ -1215,15 +1218,21 @@ pub fn adjusted_parse_rate(tree: &Tree, parse_time: Duration) -> f64 {
     )
 }
 
-fn write_tests(file_path: &Path, corrected_entries: &[TestCorrection]) -> Result<()> {
+fn write_tests(
+    file_path: &Path,
+    suffix: Option<&str>,
+    corrected_entries: &[TestCorrection],
+) -> Result<()> {
     let mut buffer = fs::File::create(file_path)?;
-    write_tests_to_buffer(&mut buffer, corrected_entries)
+    write_tests_to_buffer(&mut buffer, suffix, corrected_entries)
 }
 
 fn write_tests_to_buffer(
     buffer: &mut impl Write,
+    suffix: Option<&str>,
     corrected_entries: &[TestCorrection],
 ) -> Result<()> {
+    let suffix = suffix.unwrap_or_default();
     for (
         i,
         TestCorrection {
@@ -1241,7 +1250,7 @@ fn write_tests_to_buffer(
         }
         writeln!(
             buffer,
-            "{}\n{name}\n{}{}\n{input}\n{}\n\n{}",
+            "{}{suffix}\n{name}\n{}{}{suffix}\n{input}\n{}{suffix}\n\n{}",
             "=".repeat(*header_delim_len),
             if attributes_str.is_empty() {
                 attributes_str.clone()
@@ -1284,6 +1293,7 @@ pub fn parse_tests(path: &Path) -> Result<TestEntry> {
             name,
             children,
             file_path: None,
+            suffix: None,
         })
     } else {
         let content = fs::read_to_string(path)?;
@@ -1623,6 +1633,7 @@ fn parse_test_content(
             name,
             children,
             file_path,
+            suffix: None,
         });
     };
 
@@ -1663,6 +1674,7 @@ fn parse_test_content(
         name,
         children,
         file_path,
+        suffix: first_suffix.map(str::to_string),
     })
 }
 
@@ -1800,6 +1812,7 @@ d
                     },
                 ],
                 file_path: None,
+                suffix: None,
             }
         );
     }
@@ -1864,6 +1877,7 @@ abc
                     },
                 ],
                 file_path: None,
+                suffix: None,
             }
         );
     }
@@ -1925,6 +1939,7 @@ c
                     },
                 ],
                 file_path: None,
+                suffix: None,
             }
         );
     }
@@ -1987,6 +2002,7 @@ b
                     },
                 ],
                 file_path: None,
+                suffix: None,
             }
         );
     }
@@ -2028,6 +2044,7 @@ b
                     file_name: None,
                 }],
                 file_path: None,
+                suffix: None,
             }
         );
     }
@@ -2102,7 +2119,7 @@ b
                 80,
             ),
         ];
-        write_tests_to_buffer(&mut buffer, &corrected_entries).unwrap();
+        write_tests_to_buffer(&mut buffer, None, &corrected_entries).unwrap();
         assert_eq!(
             String::from_utf8(buffer).unwrap(),
             r"
@@ -2121,6 +2138,34 @@ input 2
 --------------------------------------------------------------------------------
 
 output 2
+"
+            .trim_start()
+            .to_string()
+        );
+    }
+
+    #[test]
+    fn test_write_tests_to_buffer_with_suffix() {
+        let mut buffer = Vec::new();
+        let corrected_entries = vec![TestCorrection::new(
+            "title".to_string(),
+            "input".to_string(),
+            "output".to_string(),
+            String::new(),
+            3,
+            3,
+        )];
+        write_tests_to_buffer(&mut buffer, Some("|||"), &corrected_entries).unwrap();
+        assert_eq!(
+            String::from_utf8(buffer).unwrap(),
+            r"
+===|||
+title
+===|||
+input
+---|||
+
+output
 "
             .trim_start()
             .to_string()
@@ -2207,6 +2252,7 @@ code
                     }
                 ],
                 file_path: None,
+                suffix: None,
             }
         );
     }
@@ -2347,6 +2393,7 @@ Subsequent test containing equals
                     }
                 ],
                 file_path: None,
+                suffix: Some(r"asdf\()[]|{}*+?^$.-".to_string()),
             }
         );
     }
@@ -2406,6 +2453,7 @@ c
                     },
                 ],
                 file_path: None,
+                suffix: None,
             }
         );
     }
@@ -2440,6 +2488,7 @@ code with ----
             TestEntry::Group {
                 name: "the-filename".to_string(),
                 file_path: None,
+                suffix: None,
                 children: vec![
                     TestEntry::Example {
                         name: "name\nwith\nnewlines".to_string(),
@@ -2492,6 +2541,7 @@ a
             TestEntry::Group {
                 name: "the-filename".to_string(),
                 file_path: None,
+                suffix: None,
                 children: vec![TestEntry::Example {
                     name: "Test with skip marker".to_string(),
                     input: b"a".to_vec(),
@@ -2561,6 +2611,7 @@ Test with cst marker
             TestEntry::Group {
                 name: "the-filename".to_string(),
                 file_path: None,
+                suffix: None,
                 children: vec![
                     TestEntry::Example {
                         name: "Test with platform marker".to_string(),
@@ -2713,6 +2764,7 @@ Test with cst marker
         let test_entry = TestEntry::Group {
             name: "foo".to_string(),
             file_path: None,
+            suffix: None,
             children: vec![TestEntry::Example {
                 name: "C Test 1".to_string(),
                 input: b"1;\n".to_vec(),
@@ -2782,6 +2834,7 @@ Test with cst marker
         let test_entry = TestEntry::Group {
             name: "corpus".to_string(),
             file_path: None,
+            suffix: None,
             children: vec![
                 TestEntry::Group {
                     name: "group1".to_string(),
@@ -2799,6 +2852,7 @@ Test with cst marker
                         file_name: None,
                     }],
                     file_path: None,
+                    suffix: None,
                 },
                 TestEntry::Group {
                     name: "group2".to_string(),
@@ -2834,6 +2888,7 @@ Test with cst marker
                         },
                     ],
                     file_path: None,
+                    suffix: None,
                 },
                 // This group never runs because of the previous failure
                 TestEntry::Group {
@@ -2852,6 +2907,7 @@ Test with cst marker
                         file_name: None,
                     }],
                     file_path: None,
+                    suffix: None,
                 },
             ],
         };
@@ -2964,6 +3020,7 @@ Test with cst marker
         let test_entry = TestEntry::Group {
             name: "corpus".to_string(),
             file_path: None,
+            suffix: None,
             children: vec![
                 // This test passes, so it does not stop the run
                 TestEntry::Example {
