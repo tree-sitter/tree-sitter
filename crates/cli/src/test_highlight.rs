@@ -58,7 +58,7 @@ pub fn test_highlights(
         if test_file_path.is_dir() && test_file_path.read_dir()?.next().is_some() {
             test_summary
                 .highlight_results
-                .add_group(test_file_name.to_string_lossy().as_ref());
+                .begin_group(test_file_name.to_string_lossy().as_ref());
             if test_highlights(
                 loader,
                 loader_config,
@@ -70,7 +70,7 @@ pub fn test_highlights(
             {
                 failed = true;
             }
-            test_summary.highlight_results.pop_traversal();
+            test_summary.highlight_results.end_group();
         } else {
             let (language, language_config) = loader
                 .language_configuration_for_file_name(&test_file_path)?

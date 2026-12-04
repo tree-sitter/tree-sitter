@@ -1333,8 +1333,7 @@ impl Test {
         parser.set_language(language)?;
 
         let test_dir = current_dir.join("test");
-        let mut test_summary =
-            TestSummary::new(stat, self.update, self.overview_only, self.json_summary);
+        let mut test_summary = TestSummary::new(stat, self.update, self.overview_only);
         test_summary.use_markers = self.show_diff_markers;
 
         // Run the corpus tests. Look for them in `test/corpus`.
@@ -1351,7 +1350,6 @@ impl Test {
                 open_log: self.open_log,
                 languages: languages.iter().map(|(l, n)| (n.as_str(), l)).collect(),
                 show_fields: self.show_fields,
-                overview_only: self.overview_only,
             };
 
             check_test(
@@ -1436,9 +1434,7 @@ impl Test {
                         }
                     })
                     .collect::<Vec<_>>();
-                if !entries.is_empty() {
-                    test_summary.query_results.add_group(stem);
-                }
+                test_summary.query_results.begin_group(stem);
 
                 test_summary.test_num = 1;
                 let opts = QueryFileOptions::default();
@@ -1457,9 +1453,7 @@ impl Test {
                         self.json_summary,
                     )?;
                 }
-                if !entries.is_empty() {
-                    test_summary.query_results.pop_traversal();
-                }
+                test_summary.query_results.end_group();
             }
         }
         test_summary.test_num = 1;

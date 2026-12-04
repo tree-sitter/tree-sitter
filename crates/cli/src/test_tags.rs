@@ -57,7 +57,7 @@ pub fn test_tags(
         if test_file_path.is_dir() && test_file_path.read_dir()?.next().is_some() {
             test_summary
                 .tag_results
-                .add_group(test_file_name.to_string_lossy().as_ref());
+                .begin_group(test_file_name.to_string_lossy().as_ref());
             if test_tags(
                 loader,
                 loader_config,
@@ -69,7 +69,7 @@ pub fn test_tags(
             {
                 failed = true;
             }
-            test_summary.tag_results.pop_traversal();
+            test_summary.tag_results.end_group();
         } else {
             let (language, language_config) = loader
                 .language_configuration_for_file_name(&test_file_path)?
