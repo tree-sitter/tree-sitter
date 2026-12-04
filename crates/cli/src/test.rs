@@ -1240,13 +1240,15 @@ fn attribute_parameter<'a>(line: &'a str, name: &str) -> Option<&'a str> {
 }
 
 #[derive(thiserror::Error, Debug, PartialEq, Eq)]
-enum TestHeaderError {
+enum TestFileError {
     #[error("Line {line}: `{attribute}` takes a non-empty parameter in parentheses")]
     MissingParameter { line: usize, attribute: String },
     #[error("Line {line}: `{attribute}` does not take a parameter")]
     UnexpectedParameter { line: usize, attribute: String },
     #[error("Line {line}: `{attribute}` is not a test attribute")]
     UnknownAttribute { line: usize, attribute: String },
+    #[error("Line {line}: the test has no `---` line")]
+    MissingDivider { line: usize },
 }
 
 /// Try to parse a header block (opening `===`, name/markers, closing `===`) starting at
@@ -1260,7 +1262,7 @@ fn parse_header(
     lines: &[&str],
     first_suffix: Option<&str>,
     start_line: usize,
-) -> Result<Option<(PendingTest, usize)>, TestHeaderError> {
+) -> Result<Option<(PendingTest, usize)>, TestFileError> {
     let Some((header_delim_len, suffix)) = parse_delimiter_line(lines[start_line], '=') else {
         return Ok(None);
     };
@@ -1301,7 +1303,7 @@ fn parse_header(
         let attribute = trimmed.split('(').next().unwrap();
         match attribute {
             ":skip" | ":fail-fast" | ":error" | ":cst" if attribute != trimmed => {
-                attribute_error = Some(TestHeaderError::UnexpectedParameter {
+                attribute_error = Some(TestFileError::UnexpectedParameter {
                     line: line_num + 1,
                     attribute: attribute.to_string(),
                 });
@@ -1312,7 +1314,7 @@ fn parse_header(
                     seen_marker = true;
                     platform = Some(platform.unwrap_or(false) || platforms == std::env::consts::OS);
                 } else {
-                    attribute_error = Some(TestHeaderError::MissingParameter {
+                    attribute_error = Some(TestFileError::MissingParameter {
                         line: line_num + 1,
                         attribute: attribute.to_string(),
                     });
@@ -1325,7 +1327,7 @@ fn parse_header(
                     seen_marker = true;
                     languages.push(lang.into());
                 } else {
-                    attribute_error = Some(TestHeaderError::MissingParameter {
+                    attribute_error = Some(TestFileError::MissingParameter {
                         line: line_num + 1,
                         attribute: attribute.to_string(),
                     });
@@ -1350,7 +1352,7 @@ fn parse_header(
                 // A line that is itself a single `:` prefixed token and didn't
                 // match any known marker is most likely a typo'd attribute.
                 if !warned && trimmed.starts_with(':') && !trimmed.contains(char::is_whitespace) {
-                    attribute_error = Some(TestHeaderError::UnknownAttribute {
+                    attribute_error = Some(TestFileError::UnknownAttribute {
                         line: line_num + 1,
                         attribute: trimmed.to_string(),
                     });
@@ -1361,7 +1363,7 @@ fn parse_header(
                 // In the marker region, lines that start with `:` but don't
                 // match any known marker are most likely a typo.
                 if trimmed.starts_with(':') {
-                    attribute_error = Some(TestHeaderError::UnknownAttribute {
+                    attribute_error = Some(TestFileError::UnknownAttribute {
                         line: line_num + 1,
                         attribute: trimmed.to_string(),
                     });
@@ -1428,7 +1430,7 @@ fn parse_test_content(
     name: String,
     content: &str,
     file_path: Option<PathBuf>,
-) -> Result<TestEntry, TestHeaderError> {
+) -> Result<TestEntry, TestFileError> {
     let mut children = Vec::new();
     let lines = content.split_inclusive('\n').collect::<Vec<_>>();
 
@@ -1464,23 +1466,21 @@ fn parse_test_content(
         line_num = body_start_line;
 
         // Process the PREVIOUS test's body now that we know where it ends.
-        if let Some(entry) = build_test_entry(
+        children.push(build_test_entry(
             &lines[prev_test.body_start_line..opening_line],
             first_suffix,
             prev_test,
-        ) {
-            children.push(entry);
-        }
+        )?);
 
         prev_test = pending;
     }
 
     // Process the last test's body (terminated by end of content).
-    if let Some(entry) =
-        build_test_entry(&lines[prev_test.body_start_line..], first_suffix, prev_test)
-    {
-        children.push(entry);
-    }
+    children.push(build_test_entry(
+        &lines[prev_test.body_start_line..],
+        first_suffix,
+        prev_test,
+    )?);
 
     Ok(TestEntry::Group {
         name,
@@ -1496,7 +1496,7 @@ fn build_test_entry(
     body_lines: &[&str],
     first_suffix: Option<&str>,
     pending: PendingTest,
-) -> Option<TestEntry> {
+) -> Result<TestEntry, TestFileError> {
     // Find the longest `---` divider line in the body whose suffix matches.
     let mut best_divider: Option<(usize, usize)> = None; // (delim_len, line_index)
     let mut best_total_len = 0;
@@ -1514,7 +1514,12 @@ fn build_test_entry(
         }
     }
 
-    let (divider_delim_len, divider_line) = best_divider?;
+    let Some((divider_delim_len, divider_line)) = best_divider else {
+        // `body_start_line` is the 1-based line of the header's closing `===`.
+        return Err(TestFileError::MissingDivider {
+            line: pending.body_start_line,
+        });
+    };
 
     // Input: lines before the divider (as bytes), with trailing newline stripped.
     let mut input = body_lines[..divider_line]
@@ -1542,7 +1547,7 @@ fn build_test_entry(
         normalize_sexp_output(&output_str)
     };
 
-    Some(TestEntry::Example {
+    Ok(TestEntry::Example {
         name: pending.name,
         input,
         output,
@@ -2462,28 +2467,28 @@ Test with cst marker
         for (attributes, error) in [
             (
                 ":skip(windows)",
-                TestHeaderError::UnexpectedParameter {
+                TestFileError::UnexpectedParameter {
                     line: 3,
                     attribute: ":skip".to_string(),
                 },
             ),
             (
                 ":language()",
-                TestHeaderError::MissingParameter {
+                TestFileError::MissingParameter {
                     line: 3,
                     attribute: ":language".to_string(),
                 },
             ),
             (
                 ":skp",
-                TestHeaderError::UnknownAttribute {
+                TestFileError::UnknownAttribute {
                     line: 3,
                     attribute: ":skp".to_string(),
                 },
             ),
             (
                 ":error\n:skp",
-                TestHeaderError::UnknownAttribute {
+                TestFileError::UnknownAttribute {
                     line: 4,
                     attribute: ":skp".to_string(),
                 },
@@ -2495,6 +2500,18 @@ Test with cst marker
                 Err(error)
             );
         }
+    }
+
+    #[test]
+    fn test_parse_test_content_without_divider() {
+        assert_eq!(
+            parse_test_content(
+                "the-filename".to_string(),
+                "==========\nNo divider\n==========\na\n(a)\n",
+                None,
+            ),
+            Err(TestFileError::MissingDivider { line: 3 })
+        );
     }
 
     fn clear_parse_rate(result: &mut TestResult) {
