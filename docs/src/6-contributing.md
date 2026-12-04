@@ -218,7 +218,7 @@ or in grammar parsers. The standard recipe is
 
 ```sh
 CFLAGS=-fsanitize=address \
-RUSTFLAGS="-lasan --cfg sanitizing" \
+RUSTFLAGS="-lasan" \
 ASAN_OPTIONS=verify_asan_link_order=0 \
 cargo test
 ```

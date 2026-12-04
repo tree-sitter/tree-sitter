@@ -48,4 +48,4 @@ jobs:
         env:
           ASAN_OPTIONS: verify_asan_link_order=0
           CFLAGS: -fsanitize=address
-          RUSTFLAGS: ${{ env.RUSTFLAGS }} -lasan --cfg sanitizing
+          RUSTFLAGS: ${{ env.RUSTFLAGS }} -lasan

@@ -10,7 +10,6 @@ fn main() {
     };
     println!("cargo:rustc-env=TREE_SITTER_VERSION={version}");
 
-    println!("cargo:rustc-check-cfg=cfg(sanitizing)");
     println!("cargo:rustc-check-cfg=cfg(TREE_SITTER_EMBED_WASM_BINDING)");
 
     if web_playground_files_present() {
