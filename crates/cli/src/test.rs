@@ -1419,6 +1419,8 @@ enum TestHeaderError {
     MissingParameter { line: usize, attribute: String },
     #[error("Line {line}: `{attribute}` does not take a parameter")]
     UnexpectedParameter { line: usize, attribute: String },
+    #[error("Line {line}: `{attribute}` is not a test attribute")]
+    UnknownAttribute { line: usize, attribute: String },
 }
 
 /// Try to parse a header block (opening `===`, name/markers, closing `===`) starting at
@@ -1522,7 +1524,10 @@ fn parse_header(
                 // A line that is itself a single `:` prefixed token and didn't
                 // match any known marker is most likely a typo'd attribute.
                 if !warned && trimmed.starts_with(':') && !trimmed.contains(char::is_whitespace) {
-                    warn!("Test header line `{trimmed}` looks like a test attribute but isn't.");
+                    attribute_error = Some(TestHeaderError::UnknownAttribute {
+                        line: line_num + 1,
+                        attribute: trimmed.to_string(),
+                    });
                 }
                 test_name.push_str(lines[line_num]);
             }
@@ -1530,7 +1535,10 @@ fn parse_header(
                 // In the marker region, lines that start with `:` but don't
                 // match any known marker are most likely a typo.
                 if trimmed.starts_with(':') {
-                    warn!("Test header line `{trimmed}` looks like a test attribute but isn't.");
+                    attribute_error = Some(TestHeaderError::UnknownAttribute {
+                        line: line_num + 1,
+                        attribute: trimmed.to_string(),
+                    });
                 }
             }
         }
@@ -2619,49 +2627,42 @@ Test with cst marker
 
     #[test]
     fn test_parse_test_with_malformed_markers() {
-        let result = parse_test_content(
-            "the-filename".to_string(),
-            r"
-==========
-Skip with a parameter
-:skip(windows)
-==========
-a
----
-(b)
-        "
-            .trim(),
-            None,
-        );
-        assert_eq!(
-            result,
-            Err(TestHeaderError::UnexpectedParameter {
-                line: 3,
-                attribute: ":skip".to_string(),
-            })
-        );
-
-        let result = parse_test_content(
-            "the-filename".to_string(),
-            r"
-==========
-Language without a parameter
-:language()
-==========
-a
----
-(b)
-        "
-            .trim(),
-            None,
-        );
-        assert_eq!(
-            result,
-            Err(TestHeaderError::MissingParameter {
-                line: 3,
-                attribute: ":language".to_string(),
-            })
-        );
+        for (attributes, error) in [
+            (
+                ":skip(windows)",
+                TestHeaderError::UnexpectedParameter {
+                    line: 3,
+                    attribute: ":skip".to_string(),
+                },
+            ),
+            (
+                ":language()",
+                TestHeaderError::MissingParameter {
+                    line: 3,
+                    attribute: ":language".to_string(),
+                },
+            ),
+            (
+                ":skp",
+                TestHeaderError::UnknownAttribute {
+                    line: 3,
+                    attribute: ":skp".to_string(),
+                },
+            ),
+            (
+                ":error\n:skp",
+                TestHeaderError::UnknownAttribute {
+                    line: 4,
+                    attribute: ":skp".to_string(),
+                },
+            ),
+        ] {
+            let content = format!("==========\nTest\n{attributes}\n==========\na\n---\n(b)\n");
+            assert_eq!(
+                parse_test_content("the-filename".to_string(), &content, None),
+                Err(error)
+            );
+        }
     }
 
     fn clear_parse_rate(result: &mut TestResult) {
