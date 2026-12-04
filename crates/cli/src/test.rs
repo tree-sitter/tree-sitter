@@ -1109,8 +1109,10 @@ fn run_tests(
                 }
             }
             // Now that we're done traversing the children of the current group, pop
-            // the index
-            test_summary.parse_results.pop_traversal();
+            // the index, if the group was added
+            if ran_test_in_group {
+                test_summary.parse_results.pop_traversal();
+            }
 
             if let Some(file_path) = file_path {
                 if opts.update {
