@@ -878,20 +878,15 @@ fn write_node_text(
     } else {
         let multiline = source.contains('\n');
         for (i, line) in source.split_inclusive('\n').enumerate() {
-            if line.is_empty() {
-                break;
-            }
             let mut node_range = cursor.node().range();
             // For each line of text, adjust the row by shifting it down `i` rows,
             // and adjust the column by setting it to the length of *this* line.
             node_range.start_point.row += i;
+            if i > 0 {
+                node_range.start_point.column = 0;
+            }
             node_range.end_point.row = node_range.start_point.row;
-            node_range.end_point.column = line.len()
-                + if i == 0 {
-                    node_range.start_point.column
-                } else {
-                    0
-                };
+            node_range.end_point.column = node_range.start_point.column + line.len();
             if multiline {
                 writeln!(out)?;
                 if !opts.no_ranges {
