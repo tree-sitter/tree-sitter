@@ -1401,6 +1401,17 @@ fn known_attribute(token: &str) -> Option<&str> {
     .then_some(head)
 }
 
+/// Returns the parameter of an attribute line like `:language(json)`, or `None` if the line is
+/// not `name` followed by a non-empty parameter in parentheses.
+fn attribute_parameter<'a>(line: &'a str, name: &str) -> Option<&'a str> {
+    let parameter = line
+        .strip_prefix(name)?
+        .strip_prefix('(')?
+        .strip_suffix(')')?
+        .trim();
+    (!parameter.is_empty()).then_some(parameter)
+}
+
 /// Try to parse a header block (opening `===`, name/markers, closing `===`) starting at
 /// `lines[start_line]`. Returns the parsed header and the line index after the closing `===`,
 /// or `None` if `lines[start_line]` isn't a matching `===` delimiter.
@@ -1446,24 +1457,21 @@ fn parse_header(
         match trimmed.split('(').next().unwrap() {
             ":skip" => (seen_marker, seen_skip) = (true, true),
             ":platform" => {
-                if let Some(platforms) = trimmed.strip_prefix(':').and_then(|s| {
-                    s.strip_prefix("platform(")
-                        .and_then(|s| s.strip_suffix(')'))
-                }) {
+                if let Some(platforms) = attribute_parameter(trimmed, ":platform") {
                     seen_marker = true;
-                    platform =
-                        Some(platform.unwrap_or(false) || platforms.trim() == std::env::consts::OS);
+                    platform = Some(platform.unwrap_or(false) || platforms == std::env::consts::OS);
+                } else {
+                    warn!("Test header line `{trimmed}` looks like a test attribute but isn't.");
                 }
             }
             ":fail-fast" => (seen_marker, fail_fast) = (true, true),
             ":error" => (seen_marker, seen_error) = (true, true),
             ":language" => {
-                if let Some(lang) = trimmed.strip_prefix(':').and_then(|s| {
-                    s.strip_prefix("language(")
-                        .and_then(|s| s.strip_suffix(')'))
-                }) {
+                if let Some(lang) = attribute_parameter(trimmed, ":language") {
                     seen_marker = true;
                     languages.push(lang.into());
+                } else {
+                    warn!("Test header line `{trimmed}` looks like a test attribute but isn't.");
                 }
             }
             ":cst" => (seen_marker, cst) = (true, true),
