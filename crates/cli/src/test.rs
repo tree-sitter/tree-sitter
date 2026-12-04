@@ -907,6 +907,8 @@ fn run_tests(
                 return Ok(true);
             }
 
+            // INVARIANT: the caller sets the parser's default language before running tests.
+            let default_language = parser.language().unwrap().clone();
             for (i, language_name) in attributes.languages.iter().enumerate() {
                 if !language_name.is_empty() {
                     let language = opts
@@ -1029,8 +1031,8 @@ fn run_tests(
                 }
 
                 if i == attributes.languages.len() - 1 {
-                    // reset to the first language
-                    parser.set_language(opts.languages.values().next().unwrap())?;
+                    // reset to the default language
+                    parser.set_language(&default_language)?;
                 }
             }
             test_summary.test_num += 1;
@@ -3147,6 +3149,94 @@ Test with cst marker
                 TestCorrection::new("Other platform", "1;\n", output, "", 25, 3),
                 TestCorrection::new("Two languages", "1;\n", output, "", 25, 3),
             ]
+        );
+    }
+
+    #[test]
+    fn run_tests_restores_default_language() {
+        // `c` sorts before `json`, which is the default language here.
+        let (c_language, json_language) = (get_language("c"), get_language("json"));
+        let mut parser = Parser::new();
+        parser.set_language(&json_language).unwrap();
+        let mut opts = c_test_options(&c_language);
+        opts.languages.insert("json", &json_language);
+
+        let example = |name: &str, language: &str| TestEntry::Example {
+            name: name.to_string(),
+            input: b"1".to_vec(),
+            output: "(document (number))".to_string(),
+            header_delim_len: 25,
+            divider_delim_len: 3,
+            has_fields: false,
+            attributes_str: String::new(),
+            attributes: TestAttributes {
+                languages: vec![language.into()],
+                ..Default::default()
+            },
+            file_name: None,
+        };
+        let test_entry = TestEntry::Group {
+            name: "corpus".to_string(),
+            file_path: None,
+            suffix: None,
+            children: vec![
+                example("Explicit language", "json"),
+                example("Default language", ""),
+            ],
+        };
+
+        let mut test_summary = TestSummary::new(TestStats::All, false, false, false);
+        run_tests(
+            &mut parser,
+            test_entry,
+            &opts,
+            &mut test_summary,
+            &mut Vec::new(),
+            true,
+        )
+        .expect("Failed to run tests");
+
+        // parse rates will always be different, so we need to clear out these
+        // fields to reliably assert equality below
+        for result in &mut test_summary.parse_results.root_group {
+            clear_parse_rate(result);
+        }
+        test_summary.parse_stats.total_duration = Duration::from_secs(0);
+
+        let json_results = serde_json::to_string(&test_summary).unwrap();
+
+        assert_eq!(
+            json_results,
+            json!({
+              "parse_results": [
+                {
+                  "name": "Explicit language",
+                  "outcome": "Passed",
+                  "parse_rate": null,
+                  "test_num": 1
+                },
+                {
+                  "name": "Default language",
+                  "outcome": "Passed",
+                  "parse_rate": null,
+                  "test_num": 2
+                }
+              ],
+              "parse_failures": [],
+              "parse_stats": {
+                "successful_parses": 2,
+                "total_parses": 2,
+                "total_bytes": 2,
+                "total_duration": {
+                  "secs": 0,
+                  "nanos": 0,
+                }
+              },
+              "highlight_results": [],
+              "tag_results": [],
+              "query_results": []
+            })
+            .to_string()
         );
     }
 }
