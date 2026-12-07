@@ -201,6 +201,19 @@ static bool stack__subtree_is_equivalent(Subtree left, Subtree right) {
   );
 }
 
+// The last external token before the given node, which sets the external scanner state there.
+static Subtree stack_node_last_external_token(const StackNode *node) {
+  while (node->link_count > 0) {
+    // Every path to a node has the same scanner state, so follow each node's first link.
+    Subtree subtree = node->links[0].subtree;
+    if (subtree.ptr && ts_subtree_has_external_tokens(subtree)) {
+      return ts_subtree_last_external_token(subtree);
+    }
+    node = node->links[0].node;
+  }
+  return NULL_SUBTREE;
+}
+
 static void stack_node_add_link(
   StackNode *self,
   StackLink link,
@@ -229,11 +242,24 @@ static void stack_node_add_link(
         return;
       }
 
-      // If the previous nodes are mergeable, merge them recursively.
+      // If the previous nodes are mergeable, merge them recursively. Like stack versions, they 
+      // must have the same external scanner state. This only needs checking when a link's subtree
+      // contains an external token, because this node and the node `link` belongs to already have
+      // the same scanner state.
       if (
         existing_link->node->state == link.node->state &&
         existing_link->node->position.bytes == link.node->position.bytes &&
-        existing_link->node->error_cost == link.node->error_cost
+        existing_link->node->error_cost == link.node->error_cost &&
+        (
+          (
+            !(existing_link->subtree.ptr && ts_subtree_has_external_tokens(existing_link->subtree)) &&
+            !(link.subtree.ptr && ts_subtree_has_external_tokens(link.subtree))
+          ) ||
+          ts_subtree_external_scanner_state_eq(
+            stack_node_last_external_token(existing_link->node),
+            stack_node_last_external_token(link.node)
+          )
+        )
       ) {
         for (uint32_t j = 0; j < link.node->link_count; j++) {
           stack_node_add_link(existing_link->node, link.node->links[j], subtree_pool);

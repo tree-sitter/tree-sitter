@@ -1,0 +1,16 @@
+=================================================
+Dynamic precedence across external scanner states
+=================================================
+
+a b ! x ;
+
+---
+
+(source_file
+  (head
+    (a_2
+      (a))
+    (mode_2))
+  (tail
+    (x_2))
+  (reset))
