@@ -1210,6 +1210,14 @@ struct PendingTest {
     body_start_line: usize,
 }
 
+/// Whether a header line is an attribute line: it starts with `:`, with no whitespace before its
+/// first `(` or its end.
+fn is_attribute_line(line: &str) -> bool {
+    let line = line.trim_end();
+    let name = line.split('(').next().unwrap();
+    line.starts_with(':') && !name.contains(char::is_whitespace)
+}
+
 /// If `token` matches the shape of one of the known test attributes,
 /// then return the prefix
 fn known_attribute(token: &str) -> Option<&str> {
@@ -1240,6 +1248,8 @@ enum TestFileError {
     UnexpectedParameter { line: usize, attribute: String },
     #[error("Line {line}: `{attribute}` is not a test attribute")]
     UnknownAttribute { line: usize, attribute: String },
+    #[error("Line {line}: `{text}` follows an attribute, but is not one")]
+    NotAnAttribute { line: usize, text: String },
     #[error("Line {line}: the test has no `---` line")]
     MissingDivider { line: usize },
 }
@@ -1250,7 +1260,8 @@ enum TestFileError {
 ///
 /// # Errors
 ///
-/// Returns `Err` if the header has a malformed attribute.
+/// Returns `Err` if the header has a malformed or unknown attribute, or a line after its
+/// attributes that is not one.
 fn parse_header(
     lines: &[&str],
     first_suffix: Option<&str>,
@@ -1278,21 +1289,23 @@ fn parse_header(
         {
             break;
         }
-        let trimmed = lines[line_num].trim();
+        let trimmed = lines[line_num].trim_end();
+        let is_attribute = is_attribute_line(trimmed);
         // Reject a blank line in the name region so a literal `===` inside a
         // test body can't be mistaken for an opening delimiter. Blank lines
-        // are allowed as visual separators before a line that starts with `:`
-        // and between markers.
+        // are allowed as visual separators before an attribute line and
+        // between attributes.
         if trimmed.is_empty() && !seen_marker {
             let next_line = lines[line_num..]
                 .iter()
                 .skip(1)
-                .map(|line| line.trim())
-                .find(|line| !line.is_empty());
-            if !next_line.is_some_and(|line| line.starts_with(':')) {
+                .find(|line| !line.trim_end().is_empty());
+            if !next_line.is_some_and(|line| is_attribute_line(line)) {
                 return Ok(None);
             }
         }
+        // Any attribute line ends the name, even a malformed one.
+        seen_marker |= is_attribute;
         let attribute = trimmed.split('(').next().unwrap();
         match attribute {
             ":skip" | ":fail-fast" | ":error" | ":cst" if attribute != trimmed => {
@@ -1301,10 +1314,9 @@ fn parse_header(
                     attribute: attribute.to_string(),
                 });
             }
-            ":skip" => (seen_marker, seen_skip) = (true, true),
+            ":skip" => seen_skip = true,
             ":platform" => {
                 if let Some(platforms) = attribute_parameter(trimmed, ":platform") {
-                    seen_marker = true;
                     platform = Some(platform.unwrap_or(false) || platforms == std::env::consts::OS);
                 } else {
                     attribute_error = Some(TestFileError::MissingParameter {
@@ -1313,11 +1325,10 @@ fn parse_header(
                     });
                 }
             }
-            ":fail-fast" => (seen_marker, fail_fast) = (true, true),
-            ":error" => (seen_marker, seen_error) = (true, true),
+            ":fail-fast" => fail_fast = true,
+            ":error" => seen_error = true,
             ":language" => {
                 if let Some(lang) = attribute_parameter(trimmed, ":language") {
-                    seen_marker = true;
                     languages.push(lang.into());
                 } else {
                     attribute_error = Some(TestFileError::MissingParameter {
@@ -1326,41 +1337,34 @@ fn parse_header(
                     });
                 }
             }
-            ":cst" => (seen_marker, cst) = (true, true),
+            ":cst" => cst = true,
+            _ if is_attribute => {
+                attribute_error = Some(TestFileError::UnknownAttribute {
+                    line: line_num + 1,
+                    attribute: attribute.to_string(),
+                });
+            }
+            _ if trimmed.is_empty() => {}
             _ if !seen_marker => {
                 // This line is part of the test name. If it contains a token that
                 // looks like an attribute marker, warn the user.
-                let mut warned = false;
                 for token in trimmed.split_whitespace() {
                     if let Some(attr) = known_attribute(token) {
                         warn!(
                             "Test header line `{trimmed}` contains `{attr}`, \
                              which looks like a test attribute but won't be \
-                             recognized as one. Attributes must appear on \
-                             their own line(s) below the test name."
+                             recognized as one. Attributes must appear at the \
+                             start of their own line(s) below the test name."
                         );
-                        warned = true;
                     }
-                }
-                // A line that is itself a single `:` prefixed token and didn't
-                // match any known marker is most likely a typo'd attribute.
-                if !warned && trimmed.starts_with(':') && !trimmed.contains(char::is_whitespace) {
-                    attribute_error = Some(TestFileError::UnknownAttribute {
-                        line: line_num + 1,
-                        attribute: trimmed.to_string(),
-                    });
                 }
                 test_name.push_str(lines[line_num]);
             }
             _ => {
-                // In the marker region, lines that start with `:` but don't
-                // match any known marker are most likely a typo.
-                if trimmed.starts_with(':') {
-                    attribute_error = Some(TestFileError::UnknownAttribute {
-                        line: line_num + 1,
-                        attribute: trimmed.to_string(),
-                    });
-                }
+                attribute_error = Some(TestFileError::NotAnAttribute {
+                    line: line_num + 1,
+                    text: trimmed.to_string(),
+                });
             }
         }
         line_num += 1;
@@ -1790,7 +1794,7 @@ b
                         header_delim_len: 10,
                         divider_delim_len: 3,
                         has_fields: false,
-                        attributes_str: ":skip".to_string(),
+                        attributes_str: "\n:skip".to_string(),
                         attributes: TestAttributes {
                             expectation: TestExpectation::Skip,
                             ..Default::default()
@@ -1801,6 +1805,43 @@ b
                 suffix: None,
             }
         );
+    }
+
+    #[test]
+    fn test_parse_test_content_header_lines() {
+        for (header, tests) in [
+            (
+                "Test\n:skip  \n\n:error",
+                vec![("Test", ":skip  \n\n:error")],
+            ),
+            (
+                ":nth-child selectors\n:skip",
+                vec![(":nth-child selectors", ":skip")],
+            ),
+            ("Test\n  :skip", vec![("Test\n  :skip", "")]),
+            ("First\nsecond\n\n:skip", vec![("First\nsecond", "\n:skip")]),
+            // A blank line before the attributes must be followed by one.
+            ("Test\n\n: a note", vec![]),
+        ] {
+            let content = format!("==========\n{header}\n==========\na\n---\n(b)\n");
+            let TestEntry::Group { children, .. } =
+                parse_test_content(String::new(), &content, None).unwrap()
+            else {
+                unreachable!()
+            };
+            let actual = children
+                .iter()
+                .map(|child| match child {
+                    TestEntry::Example {
+                        name,
+                        attributes_str,
+                        ..
+                    } => (name.as_str(), attributes_str.as_str()),
+                    TestEntry::Group { .. } => unreachable!(),
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(actual, tests, "{header:?}");
+        }
     }
 
     #[test]
@@ -2484,6 +2525,27 @@ Test with cst marker
                 TestFileError::UnknownAttribute {
                     line: 4,
                     attribute: ":skp".to_string(),
+                },
+            ),
+            (
+                ":language()\n\nmore",
+                TestFileError::NotAnAttribute {
+                    line: 5,
+                    text: "more".to_string(),
+                },
+            ),
+            (
+                ":error\n  :skip",
+                TestFileError::NotAnAttribute {
+                    line: 4,
+                    text: "  :skip".to_string(),
+                },
+            ),
+            (
+                ":error\n(a)",
+                TestFileError::NotAnAttribute {
+                    line: 4,
+                    text: "(a)".to_string(),
                 },
             ),
         ] {

@@ -114,8 +114,9 @@ but doubly acquaints readers with a way to examine expected outputs and understa
 
 ## Attributes
 
-Tests can be annotated with a few `attributes`. Attributes must be put in the header, below the test name, and start with
-a `:`. A couple of attributes also take in a parameter, which require the use of parenthesis.
+Tests can be annotated with a few `attributes`. Attributes must be put in the header, below the test name, each on its
+own line, starting with a `:` at the beginning of the line. A couple of attributes also take in a parameter, which
+require the use of parenthesis. Blank lines may separate the attributes from the test name, and from each other.
 
 > [!TIP]
 > If you'd like to supply in multiple parameters, e.g. to run tests on multiple platforms or to test multiple languages,
