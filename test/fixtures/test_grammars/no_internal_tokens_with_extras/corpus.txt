@@ -7,3 +7,17 @@ a b
 ---
 
 (source_file (a) (b))
+
+==============================
+Text the scanner does not take
+==============================
+
+a ? b
+
+---
+
+(source_file
+  (a)
+  (ERROR
+    (UNEXPECTED '?'))
+  (b))
