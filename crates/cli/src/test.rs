@@ -28,17 +28,17 @@ use crate::{
     },
 };
 
-/// Check if a line consists of 3+ repetitions of `ch` followed by an optional suffix.
+/// Check if a line consists of 3+ repetitions of `c` followed by an optional suffix.
 ///
 /// Returns `Some((delim_len, suffix))` if so, where `suffix` is the part after the
-/// repeated characters (empty string if no suffix). Returns `None` otherwise.
-fn parse_delimiter_line(line: &str, c: char) -> Option<(usize, &str)> {
+/// repeated characters without trailing whitespace, if any. Returns `None` otherwise.
+fn parse_delimiter_line(line: &str, c: char) -> Option<(usize, Option<&str>)> {
     let delim_len = line.len() - line.trim_start_matches(c).len();
     if delim_len < 3 {
         return None;
     }
-    let suffix = line[delim_len..].trim_end_matches(['\r', '\n']);
-    Some((delim_len, suffix))
+    let suffix = line[delim_len..].trim_end();
+    Some((delim_len, (!suffix.is_empty()).then_some(suffix)))
 }
 
 /// Normalize expected sexp output: remove comment lines (lines starting with `;`),
@@ -1192,15 +1192,6 @@ fn expect_digits(text: &str) -> Option<usize> {
     Some(end)
 }
 
-/// Check if a delimiter line's suffix matches the file's first suffix.
-fn suffix_matches(first_suffix: Option<&str>, suffix: &str) -> bool {
-    match (first_suffix, suffix.is_empty()) {
-        (None, true) => true,
-        (Some(fs), false) => fs == suffix,
-        _ => false,
-    }
-}
-
 /// Parsed header info stored between iterations while we wait to discover the body boundaries.
 struct PendingTest {
     name: String,
@@ -1270,7 +1261,7 @@ fn parse_header(
     let Some((header_delim_len, suffix)) = parse_delimiter_line(lines[start_line], '=') else {
         return Ok(None);
     };
-    if !suffix_matches(first_suffix, suffix) {
+    if suffix != first_suffix {
         return Ok(None);
     }
 
@@ -1285,7 +1276,7 @@ fn parse_header(
     let mut line_num = start_line + 1; // start past opening === line
     while line_num < lines.len() {
         if let Some((_, closing_suffix)) = parse_delimiter_line(lines[line_num], '=')
-            && suffix_matches(first_suffix, closing_suffix)
+            && closing_suffix == first_suffix
         {
             break;
         }
@@ -1437,7 +1428,6 @@ fn parse_test_content(
         let Some((_, suffix)) = parse_delimiter_line(line, '=') else {
             continue;
         };
-        let suffix = (!suffix.is_empty()).then_some(suffix);
         if let Some((pending, body_start_line)) = parse_header(&lines, suffix, line_num)? {
             first_header = Some((suffix, pending, body_start_line));
             break;
@@ -1499,9 +1489,9 @@ fn build_test_entry(
     let mut best_total_len = 0;
     for (j, line) in body_lines.iter().enumerate() {
         if let Some((delim_len, suffix)) = parse_delimiter_line(line, '-')
-            && suffix_matches(first_suffix, suffix)
+            && suffix == first_suffix
         {
-            let total_len = delim_len + suffix.len();
+            let total_len = delim_len + suffix.map_or(0, str::len);
             // For ties prefer the later candidate, as an earlier same-length
             // `---` is a literal in the input.
             if total_len >= best_total_len {
