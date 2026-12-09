@@ -561,7 +561,7 @@ impl<'a> HighlightIterLayer<'a> {
                             .as_chunks::<2>()
                             .0
                             .iter()
-                            .map(|&chunk| u16::from_le_bytes(chunk))
+                            .map(|&chunk| u16::from_ne_bytes(chunk))
                             .collect::<Vec<_>>();
                         highlighter
                             .parser
@@ -583,7 +583,7 @@ impl<'a> HighlightIterLayer<'a> {
                             .as_chunks::<2>()
                             .0
                             .iter()
-                            .map(|&chunk| u16::from_be_bytes(chunk))
+                            .map(|&chunk| u16::from_ne_bytes(chunk))
                             .collect::<Vec<_>>();
                         highlighter
                             .parser
