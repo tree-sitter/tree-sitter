@@ -1484,20 +1484,15 @@ fn build_test_entry(
     first_suffix: Option<&str>,
     pending: PendingTest,
 ) -> Result<TestEntry, TestFileError> {
-    // Find the longest `---` divider line in the body whose suffix matches.
+    // Find the longest `---` divider line in the body whose suffix matches. For ties prefer the
+    // later candidate, as an earlier same-length `---` is a literal in the input.
     let mut best_divider: Option<(usize, usize)> = None; // (delim_len, line_index)
-    let mut best_total_len = 0;
-    for (j, line) in body_lines.iter().enumerate() {
+    for (i, line) in body_lines.iter().enumerate() {
         if let Some((delim_len, suffix)) = parse_delimiter_line(line, '-')
             && suffix == first_suffix
+            && best_divider.is_none_or(|(best_len, _)| delim_len >= best_len)
         {
-            let total_len = delim_len + suffix.map_or(0, str::len);
-            // For ties prefer the later candidate, as an earlier same-length
-            // `---` is a literal in the input.
-            if total_len >= best_total_len {
-                best_divider = Some((delim_len, j));
-                best_total_len = total_len;
-            }
+            best_divider = Some((delim_len, i));
         }
     }
 
