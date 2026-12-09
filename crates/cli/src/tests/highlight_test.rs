@@ -687,6 +687,49 @@ fn test_highlighting_with_all_captures_applied() {
 }
 
 #[test]
+fn test_highlighting_utf16() {
+    use tree_sitter::ffi::{TSInputEncodingUTF16BE, TSInputEncodingUTF16LE};
+
+    let source = "const a = b;\n";
+    let utf16_le: Vec<u8> = source.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    let utf16_be: Vec<u8> = source.encode_utf16().flat_map(u16::to_be_bytes).collect();
+
+    // The UTF-8 offset of each UTF-16 code unit, to translate the offsets in UTF-16 events.
+    let utf8_offsets = source
+        .char_indices()
+        .flat_map(|(offset, c)| std::iter::repeat_n(offset, c.len_utf16()))
+        .chain([source.len()])
+        .collect::<Vec<_>>();
+
+    let mut highlighter = Highlighter::new();
+    let mut events = |source_code: &[u8], encoding: Option<u32>| {
+        highlighter
+            .highlight(
+                &JS_HIGHLIGHT,
+                source_code,
+                encoding,
+                None,
+                &test_language_for_injection_string,
+            )
+            .unwrap()
+            .map(|event| match event.unwrap() {
+                HighlightEvent::Source { start, end } if encoding.is_some() => {
+                    HighlightEvent::Source {
+                        start: utf8_offsets[start / 2],
+                        end: utf8_offsets[end / 2],
+                    }
+                }
+                event => event,
+            })
+            .collect::<Vec<_>>()
+    };
+
+    let expected = events(source.as_bytes(), None);
+    assert_eq!(events(&utf16_le, Some(TSInputEncodingUTF16LE)), expected);
+    assert_eq!(events(&utf16_be, Some(TSInputEncodingUTF16BE)), expected);
+}
+
+#[test]
 fn test_decode_utf8_lossy() {
     use tree_sitter::LossyUtf8;
 
