@@ -565,7 +565,7 @@ pub fn highlight(
                 HighlightEvent::Source { start, end } => {
                     let style = style_stack.last().unwrap();
                     write!(&mut stdout, "{style}").unwrap();
-                    stdout.write_all(&source[start..end])?;
+                    write_utf8(&mut stdout, &source[start..end], encoding)?;
                     write!(&mut stdout, "{style:#}").unwrap();
                 }
             }
@@ -577,6 +577,20 @@ pub fn highlight(
     }
 
     Ok(())
+}
+
+/// Writes `bytes` as UTF-8, decoding them first if they are UTF-16.
+fn write_utf8(out: &mut impl io::Write, bytes: &[u8], encoding: Encoding) -> io::Result<()> {
+    let from_bytes: fn([u8; 2]) -> u16 = match encoding {
+        Encoding::Utf8 => return out.write_all(bytes),
+        Encoding::Utf16Le => u16::from_le_bytes,
+        Encoding::Utf16Be => u16::from_be_bytes,
+    };
+    let code_units = bytes.as_chunks::<2>().0.iter().copied().map(from_bytes);
+    let text = char::decode_utf16(code_units)
+        .map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER))
+        .collect::<String>();
+    out.write_all(text.as_bytes())
 }
 
 #[cfg(test)]
@@ -627,6 +641,22 @@ mod tests {
             unsafe { env::set_var("COLORTERM", environment_variable) };
         } else {
             unsafe { env::remove_var("COLORTERM") };
+        }
+    }
+
+    #[test]
+    fn test_write_utf8_decodes_utf16() {
+        let text = "a ü 😀\n";
+        let utf16_le: Vec<u8> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        let utf16_be: Vec<u8> = text.encode_utf16().flat_map(u16::to_be_bytes).collect();
+        for (bytes, encoding) in [
+            (text.as_bytes(), Encoding::Utf8),
+            (&utf16_le[..], Encoding::Utf16Le),
+            (&utf16_be[..], Encoding::Utf16Be),
+        ] {
+            let mut output = Vec::new();
+            write_utf8(&mut output, bytes, encoding).unwrap();
+            assert_eq!(output, text.as_bytes());
         }
     }
 }
