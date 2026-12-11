@@ -12,7 +12,7 @@ to parse, to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-tree-sitter-highlight = "0.25.4"
+tree-sitter-highlight = "0.28.0"
 tree-sitter-javascript = "0.23.1"
 ```
 
@@ -88,7 +88,8 @@ use tree_sitter_highlight::HighlightEvent;
 let highlights = highlighter.highlight(
     &javascript_config,
     b"const x = new Y();",
-    None,
+    None, // encoding: UTF-8
+    None, // cancellation flag
     |_| None
 ).unwrap();
 
