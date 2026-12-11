@@ -394,6 +394,7 @@ impl TSHighlighter {
         let highlights = output.highlighter.highlight(
             configuration,
             source,
+            None,
             cancellation_flag,
             move |injection_string| {
                 languages.values().find_map(|(injection_regex, config)| {
@@ -418,7 +419,9 @@ impl TSHighlighter {
             });
             match result {
                 Err(Error::Cancelled | Error::Unknown) => ErrorCode::Timeout,
-                Err(Error::InvalidLanguage(_)) => ErrorCode::InvalidLanguage,
+                Err(Error::InvalidLanguage(_) | Error::LanguageMismatch) => {
+                    ErrorCode::InvalidLanguage
+                }
                 Ok(()) => ErrorCode::Ok,
             }
         } else {
