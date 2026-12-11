@@ -14,8 +14,9 @@ use clap::ValueEnum;
 use log::{info, warn};
 use serde::{Deserialize, Deserializer, Serialize, Serializer, ser::SerializeMap};
 use serde_json::{Value, json};
-use tree_sitter::ffi::{self, TSInputEncoding};
-use tree_sitter_highlight::{HighlightConfiguration, HighlightEvent, Highlighter, HtmlRenderer};
+use tree_sitter_highlight::{
+    Encoded, Encoding, HighlightConfiguration, HighlightEvent, Highlighter, HtmlRenderer,
+};
 use tree_sitter_loader::Loader;
 
 pub const HTML_HEAD_HEADER: &str = "
@@ -403,7 +404,7 @@ pub struct HighlightOptions {
     pub quiet: bool,
     pub print_time: bool,
     pub cancellation_flag: Arc<AtomicUsize>,
-    pub encoding: Option<TSInputEncoding>,
+    pub encoding: Option<Encoding>,
 }
 
 pub fn highlight(
@@ -458,27 +459,24 @@ pub fn highlight(
     let encoding = match opts.encoding {
         None if source.len() >= 2 => {
             if is_utf16_le_bom(&source[0..2]) {
-                Some(ffi::TSInputEncodingUTF16LE)
+                Encoding::Utf16Le
             } else if is_utf16_be_bom(&source[0..2]) {
-                Some(ffi::TSInputEncodingUTF16BE)
+                Encoding::Utf16Be
             } else {
-                None
+                Encoding::Utf8
             }
         }
-        _ => opts.encoding,
+        _ => opts.encoding.unwrap_or_default(),
     };
 
     let stdout = io::stdout();
     let mut stdout = stdout.lock();
     let time = Instant::now();
     let mut highlighter = Highlighter::new();
-    let events = highlighter.highlight(
-        config,
-        &source,
-        encoding,
-        Some(&opts.cancellation_flag),
-        |string| loader.highlight_config_for_injection_string(string),
-    )?;
+    let text = Encoded(&source, encoding);
+    let events = highlighter.highlight(config, text, Some(&opts.cancellation_flag), |string| {
+        loader.highlight_config_for_injection_string(string)
+    })?;
     let theme = &opts.theme;
 
     // A fragment is pure code markup, so it must not be prefixed with the filename.
@@ -507,7 +505,7 @@ pub fn highlight(
         }
 
         let mut renderer = HtmlRenderer::new();
-        renderer.render(events, &source, &move |highlight, output| {
+        renderer.render(events, text, &move |highlight, output| {
             if style == HtmlStyling::Inline {
                 output.extend(b"style='");
                 output.extend(

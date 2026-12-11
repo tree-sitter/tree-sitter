@@ -1674,9 +1674,9 @@ impl Highlight {
         }
 
         let encoding = self.encoding.map(|e| match e {
-            Encoding::Utf8 => ffi::TSInputEncodingUTF8,
-            Encoding::Utf16LE => ffi::TSInputEncodingUTF16LE,
-            Encoding::Utf16BE => ffi::TSInputEncodingUTF16BE,
+            Encoding::Utf8 => tree_sitter_highlight::Encoding::Utf8,
+            Encoding::Utf16LE => tree_sitter_highlight::Encoding::Utf16Le,
+            Encoding::Utf16BE => tree_sitter_highlight::Encoding::Utf16Be,
         });
 
         let style = if self.css_classes {
