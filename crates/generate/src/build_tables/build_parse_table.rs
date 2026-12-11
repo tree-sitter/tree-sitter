@@ -8,7 +8,7 @@ use std::{
 use hashbrown::{HashTable, hash_table};
 use indexmap::{
     IndexMap,
-    map::{Entry, RawEntryApiV1, raw_entry_v1::RawEntryMut},
+    map::{RawEntryApiV1, raw_entry_v1::RawEntryMut},
 };
 use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet, FxHasher};
 use serde::{Deserialize, Serialize};
@@ -21,6 +21,7 @@ use super::{
 };
 use crate::{
     Diagnostic,
+    bitvec::{BitVec, SetBitsIter},
     build_tables::item::{LookaheadSetPool, START_PRODUCTION_ID, prec_display},
     grammars::{LexicalGrammar, PrecedenceEntry, ReservedWordSetId, SyntaxGrammar, VariableType},
     node_types::VariableInfo,
@@ -259,6 +260,67 @@ impl ReductionInfos {
     }
 }
 
+/// The terminal entries of the state that `add_actions` is working on.
+struct TerminalEntryScratch {
+    /// Gives each token its slot in `entries`.
+    indexer: SymbolIndexer,
+    /// Each token's entry, by [`SymbolIndexer::index`].
+    entries: Vec<Option<ParseTableEntry>>,
+    /// The positions in `entries` that have an entry.
+    occupied: BitVec,
+    /// The number of entries.
+    len: usize,
+}
+
+impl TerminalEntryScratch {
+    fn new(indexer: SymbolIndexer) -> Self {
+        let mut occupied = BitVec::new();
+        occupied.resize(indexer.token_count() as usize, false);
+        Self {
+            indexer,
+            entries: vec![None; indexer.token_count() as usize],
+            occupied,
+            len: 0,
+        }
+    }
+
+    /// The entry for `symbol`, with `entry` inserted first if it has none.
+    fn get_or_insert(&mut self, symbol: Symbol, entry: ParseTableEntry) -> &mut ParseTableEntry {
+        let position = self.indexer.index(symbol);
+        let slot = &mut self.entries[position];
+        if slot.is_none() {
+            self.occupied.set(position, true);
+            self.len += 1;
+        }
+        slot.get_or_insert(entry)
+    }
+
+    fn get_mut(&mut self, symbol: Symbol) -> Option<&mut ParseTableEntry> {
+        self.entries[self.indexer.index(symbol)].as_mut()
+    }
+
+    fn contains_key(&self, symbol: Symbol) -> bool {
+        self.entries[self.indexer.index(symbol)].is_some()
+    }
+
+    const fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Takes the entries out in symbol order, leaving this empty for the next state.
+    fn drain(&mut self, mut f: impl FnMut(Symbol, ParseTableEntry)) {
+        for position in SetBitsIter::new(self.occupied.as_slice()) {
+            // INVARIANT: occupied positions have entries
+            f(
+                self.indexer.symbol(position),
+                self.entries[position].take().unwrap(),
+            );
+        }
+        self.occupied.unset_all();
+        self.len = 0;
+    }
+}
+
 /// The item sets of a state's successors, one for each symbol that follows a dot in the state.
 struct SuccessorSets<'a> {
     /// Gives each symbol its slot in `sets`.
@@ -341,7 +403,7 @@ struct ParseTableBuilder<'a> {
     str_pool: &'a StrPool,
     /// Scratch for `add_actions`: The terminal entries of the state it's working on. They are
     /// interned into the table once the state is complete.
-    terminal_entries: IndexMap<Symbol, ParseTableEntry, BuildHasherDefault<FxHasher>>,
+    terminal_entries: TerminalEntryScratch,
     /// Scratch for `add_actions`: The successor item sets of the state currently being built.
     successor_sets: SuccessorSets<'a>,
     /// Scratch for `add_actions`: The reductions on each lookahead of the state currently being
@@ -566,7 +628,7 @@ impl<'a> ParseTableBuilder<'a> {
             },
             action_list_ids: FxHashMap::default(),
             str_pool,
-            terminal_entries: IndexMap::default(),
+            terminal_entries: TerminalEntryScratch::new(symbol_indexer),
             successor_sets: SuccessorSets::new(symbol_indexer),
             reduction_infos: ReductionInfos::new(symbol_indexer),
         }
@@ -836,8 +898,7 @@ impl<'a> ParseTableBuilder<'a> {
                     }
                     let table_entry = self
                         .terminal_entries
-                        .entry(lookahead)
-                        .or_insert_with(ParseTableEntry::new);
+                        .get_or_insert(lookahead, ParseTableEntry::new());
                     let reduction_info = self.reduction_infos.get_mut(lookahead);
 
                     // While inserting Reduce actions, eagerly resolve conflicts related
@@ -911,20 +972,17 @@ impl<'a> ParseTableBuilder<'a> {
                 self.add_parse_state(&preceding_symbols, auxiliary_context, next_item_set);
             preceding_symbols.pop();
 
-            let entry = self.terminal_entries.entry(symbol);
-            if let Entry::Occupied(e) = &entry
-                && !e.get().actions.is_empty()
-            {
+            let entry = self
+                .terminal_entries
+                .get_or_insert(symbol, ParseTableEntry::new());
+            if !entry.actions.is_empty() {
                 lookaheads_with_conflicts.insert(symbol);
             }
 
-            entry
-                .or_insert_with(ParseTableEntry::new)
-                .actions
-                .push(ParseAction::Shift {
-                    state: next_state_id,
-                    is_repetition: false,
-                });
+            entry.actions.push(ParseAction::Shift {
+                state: next_state_id,
+                is_repetition: false,
+            });
         }
 
         for &(symbol, ref next_item_set) in non_terminal_successors {
@@ -961,7 +1019,7 @@ impl<'a> ParseTableBuilder<'a> {
         // Same check as `ParseState::is_end_of_non_terminal_extra` for entries not in the table yet
         let is_end_of_non_terminal_extra = self
             .terminal_entries
-            .contains_key(&Symbol::EndOfNonTerminalExtra);
+            .contains_key(Symbol::EndOfNonTerminalExtra);
 
         // If this state represents the end of a non-terminal extra rule, then make sure that
         // it doesn't have other successor states. Non-terminal extra rules must have
@@ -996,15 +1054,16 @@ impl<'a> ParseTableBuilder<'a> {
         // Add actions for the start tokens of each non-terminal extra rule.
         else {
             for (terminal, state_id) in &self.non_terminal_extra_states {
-                self.terminal_entries
-                    .entry(*terminal)
-                    .or_insert(ParseTableEntry {
+                self.terminal_entries.get_or_insert(
+                    *terminal,
+                    ParseTableEntry {
                         reusable: true,
                         actions: ActionList::One(ParseAction::Shift {
                             state: *state_id,
                             is_repetition: false,
                         }),
-                    });
+                    },
+                );
             }
 
             // Add ShiftExtra actions for the terminal extra tokens. These actions
@@ -1018,12 +1077,13 @@ impl<'a> ParseTableBuilder<'a> {
                             .insert(*extra_token, GotoAction::ShiftExtra);
                     }
                     SymbolView::Terminal(_) | SymbolView::External(_) => {
-                        self.terminal_entries
-                            .entry(*extra_token)
-                            .or_insert(ParseTableEntry {
+                        self.terminal_entries.get_or_insert(
+                            *extra_token,
+                            ParseTableEntry {
                                 reusable: true,
                                 actions: ActionList::One(ParseAction::ShiftExtra),
-                            });
+                            },
+                        );
                     }
                     SymbolView::End | SymbolView::EndOfNonTerminalExtra => unreachable!(),
                 }
@@ -1065,15 +1125,16 @@ impl<'a> ParseTableBuilder<'a> {
         state
             .terminal_entries
             .reserve_exact(self.terminal_entries.len());
-        for (symbol, entry) in self.terminal_entries.drain(..) {
-            let index = self
-                .parse_table
-                .action_lists
-                .intern(&mut self.action_list_ids, entry.actions);
+        let (action_lists, action_list_ids) = (
+            &mut self.parse_table.action_lists,
+            &mut self.action_list_ids,
+        );
+        self.terminal_entries.drain(|symbol, entry| {
+            let index = action_lists.intern(action_list_ids, entry.actions);
             state
                 .terminal_entries
                 .push(symbol, ActionListId::new(index, entry.reusable));
-        }
+        });
         state.nonterminal_entries.shrink_to_fit();
 
         Ok(())
@@ -1088,7 +1149,7 @@ impl<'a> ParseTableBuilder<'a> {
     ) -> BuildTableResult<()> {
         let entry = self
             .terminal_entries
-            .get_mut(&conflicting_lookahead)
+            .get_mut(conflicting_lookahead)
             .unwrap();
         let reduction_info = self.reduction_infos.get(conflicting_lookahead);
 
@@ -1222,7 +1283,7 @@ impl<'a> ParseTableBuilder<'a> {
         // If all of the actions but one have been eliminated, then there's no problem.
         let entry = self
             .terminal_entries
-            .get_mut(&conflicting_lookahead)
+            .get_mut(conflicting_lookahead)
             .unwrap();
         if entry.actions.len() == 1 {
             return Ok(());
