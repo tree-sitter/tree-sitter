@@ -94,6 +94,8 @@ pub enum Error {
     Cancelled,
     #[error("Invalid language: {0}")]
     InvalidLanguage(#[from] tree_sitter::LanguageError),
+    #[error("Tree language doesn't match the highlight configuration")]
+    LanguageMismatch,
     #[error("Unknown error")]
     Unknown,
 }
@@ -400,13 +402,29 @@ impl Highlighter {
     }
 
     /// Iterate over the highlighted regions of `source`.
+    ///
+    /// `tree` is a syntax tree already parsed from `source` with `config`'s language, which is
+    /// highlighted instead of parsing `source` again.
     pub fn highlight<'a, S: HighlightSource + 'a>(
         &'a mut self,
         config: &'a HighlightConfiguration,
         source: S,
+        tree: Option<&Tree>,
         cancellation_flag: Option<&'a AtomicUsize>,
         mut injection_callback: impl FnMut(&str) -> Option<&'a HighlightConfiguration> + 'a,
     ) -> Result<impl Iterator<Item = Result<HighlightEvent, Error>> + 'a, Error> {
+        let ranges = match tree {
+            Some(tree) if *tree.language() != config.language => {
+                return Err(Error::LanguageMismatch);
+            }
+            Some(tree) => tree.included_ranges(),
+            None => vec![Range {
+                start_byte: 0,
+                end_byte: usize::MAX,
+                start_point: Point::new(0, 0),
+                end_point: Point::new(usize::MAX, usize::MAX),
+            }],
+        };
         let layers = HighlightIterLayer::new(
             source,
             None,
@@ -415,12 +433,8 @@ impl Highlighter {
             &mut injection_callback,
             config,
             0,
-            vec![Range {
-                start_byte: 0,
-                end_byte: usize::MAX,
-                start_point: Point::new(0, 0),
-                end_point: Point::new(usize::MAX, usize::MAX),
-            }],
+            ranges,
+            tree.cloned(),
         )?;
         assert_ne!(layers.len(), 0);
         let mut result = HighlightIter {
@@ -627,6 +641,8 @@ impl<'a, S: HighlightSource> HighlightIterLayer<'a, S> {
     /// In the event that the new layer contains "combined injections" (injections where multiple
     /// disjoint ranges are parsed as one syntax tree), these will be eagerly processed and
     /// added to the returned vector.
+    ///
+    /// If `tree` is given, the new layer uses it instead of parsing `source`.
     #[expect(
         clippy::too_many_arguments,
         reason = "all parameters are required for layer initialization"
@@ -640,39 +656,22 @@ impl<'a, S: HighlightSource> HighlightIterLayer<'a, S> {
         mut config: &'a HighlightConfiguration,
         mut depth: usize,
         mut ranges: Vec<Range>,
+        mut tree: Option<Tree>,
     ) -> Result<Vec<Self>, Error> {
         let mut result = Vec::with_capacity(1);
         let mut queue = Vec::new();
         loop {
-            if highlighter.parser.set_included_ranges(&ranges).is_ok() {
-                highlighter.parser.set_language(&config.language)?;
-
-                let progress_callack = &mut |_: &ParseState| {
-                    if let Some(cancellation_flag) = cancellation_flag {
-                        if cancellation_flag.load(Ordering::SeqCst) != 0 {
-                            ControlFlow::Break(())
-                        } else {
-                            ControlFlow::Continue(())
-                        }
-                    } else {
-                        ControlFlow::Continue(())
-                    }
-                };
-                let parse_opts = ParseOptions::new().progress_callback(progress_callack);
-
-                let read = &mut |i: usize, _: Point| source.chunk_at(i);
-                let parser = &mut highlighter.parser;
-                let options = Some(parse_opts);
-                let tree = match source.encoding() {
-                    Encoding::Utf8 => parser.parse_with_options(read, None, options),
-                    Encoding::Utf16Le => {
-                        parser.parse_custom_encoding::<Utf16Le, _, _>(read, None, options)
-                    }
-                    Encoding::Utf16Be => {
-                        parser.parse_custom_encoding::<Utf16Be, _, _>(read, None, options)
-                    }
-                }
-                .ok_or(Error::Cancelled)?;
+            let layer_tree = match tree.take() {
+                Some(tree) => Some(tree),
+                None => Self::parse(
+                    &mut highlighter.parser,
+                    &config.language,
+                    source,
+                    &ranges,
+                    cancellation_flag,
+                )?,
+            };
+            if let Some(tree) = layer_tree {
                 let mut cursor = highlighter.cursors.pop().unwrap_or_default();
 
                 // Process combined injections.
@@ -757,6 +756,42 @@ impl<'a, S: HighlightSource> HighlightIterLayer<'a, S> {
         }
 
         Ok(result)
+    }
+
+    /// Parse the parts of `source` in `ranges`, or return `None` if the ranges are invalid.
+    fn parse(
+        parser: &mut Parser,
+        language: &Language,
+        source: S,
+        ranges: &[Range],
+        cancellation_flag: Option<&AtomicUsize>,
+    ) -> Result<Option<Tree>, Error> {
+        if parser.set_included_ranges(ranges).is_err() {
+            return Ok(None);
+        }
+        parser.set_language(language)?;
+
+        let progress_callback = &mut |_: &ParseState| {
+            if let Some(cancellation_flag) = cancellation_flag {
+                if cancellation_flag.load(Ordering::SeqCst) != 0 {
+                    ControlFlow::Break(())
+                } else {
+                    ControlFlow::Continue(())
+                }
+            } else {
+                ControlFlow::Continue(())
+            }
+        };
+        let parse_opts = ParseOptions::new().progress_callback(progress_callback);
+
+        let read = &mut |i: usize, _: Point| source.chunk_at(i);
+        let options = Some(parse_opts);
+        let tree = match source.encoding() {
+            Encoding::Utf8 => parser.parse_with_options(read, None, options),
+            Encoding::Utf16Le => parser.parse_custom_encoding::<Utf16Le, _, _>(read, None, options),
+            Encoding::Utf16Be => parser.parse_custom_encoding::<Utf16Be, _, _>(read, None, options),
+        };
+        tree.map(Some).ok_or(Error::Cancelled)
     }
 
     // Compute the ranges that should be included when parsing an injection.
@@ -1049,6 +1084,7 @@ where
                             config,
                             self.layers[0].depth + 1,
                             ranges,
+                            None,
                         ) {
                             Ok(layers) => {
                                 for layer in layers {

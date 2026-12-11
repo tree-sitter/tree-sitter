@@ -475,9 +475,13 @@ pub fn highlight(
     let time = Instant::now();
     let mut highlighter = Highlighter::new();
     let text = Encoded(&source, encoding);
-    let events = highlighter.highlight(config, text, Some(&opts.cancellation_flag), |string| {
-        loader.highlight_config_for_injection_string(string)
-    })?;
+    let events = highlighter.highlight(
+        config,
+        text,
+        None,
+        Some(&opts.cancellation_flag),
+        |string| loader.highlight_config_for_injection_string(string),
+    )?;
     let theme = &opts.theme;
 
     // A fragment is pure code markup, so it must not be prefixed with the filename.
