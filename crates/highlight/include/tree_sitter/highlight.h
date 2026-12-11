@@ -16,6 +16,7 @@ typedef enum {
   TSHighlightInvalidUtf8,
   TSHighlightInvalidRegex,
   TSHighlightInvalidQuery,
+  TSHighlightInvalidLanguageName,
 } TSHighlightError;
 
 typedef struct TSHighlighter TSHighlighter;
