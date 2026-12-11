@@ -5,9 +5,7 @@ use core::slice;
 use std::{
     borrow::Cow,
     collections::HashSet,
-    iter,
-    marker::PhantomData,
-    mem::{self, MaybeUninit},
+    iter, mem,
     ops::{self, ControlFlow},
     sync::{
         LazyLock,
@@ -20,8 +18,7 @@ use streaming_iterator::StreamingIterator;
 use thiserror::Error;
 use tree_sitter::{
     Decode, Language, LossyUtf8, Node, ParseOptions, ParseState, Parser, Point, Query,
-    QueryCapture, QueryCaptures, QueryCursor, QueryError, QueryMatch, Range, TextProvider, Tree,
-    ffi,
+    QueryCaptures, QueryCursor, QueryError, QueryMatch, Range, TextProvider, Tree, ffi,
 };
 
 const CANCELLATION_CHECK_INTERVAL: usize = 100;
@@ -269,7 +266,7 @@ where
 struct HighlightIterLayer<'a> {
     _tree: Tree,
     cursor: QueryCursor,
-    captures: iter::Peekable<_QueryCaptures<'a, 'a, SourceText<'a>, Cow<'a, [u8]>>>,
+    captures: iter::Peekable<Captures<'a, SourceText<'a>, Cow<'a, [u8]>>>,
     config: &'a HighlightConfiguration,
     highlight_end_stack: Vec<usize>,
     scope_stack: Vec<LocalScope<'a>>,
@@ -277,85 +274,16 @@ struct HighlightIterLayer<'a> {
     depth: usize,
 }
 
-pub struct _QueryCaptures<'query, 'tree, T: TextProvider<I>, I: AsRef<[u8]>> {
-    ptr: *mut ffi::TSQueryCursor,
-    query: &'query Query,
-    text_provider: T,
-    buffer1: Vec<u8>,
-    buffer2: Vec<u8>,
-    _current_match: Option<(QueryMatch<'query, 'tree>, usize)>,
-    _options: Option<*mut ffi::TSQueryCursorOptions>,
-    _phantom: PhantomData<(&'tree (), I)>,
-}
+/// A query's captures as an iterator of owned matches, so that the highlighter can peek ahead.
+struct Captures<'a, T: TextProvider<I>, I: AsRef<[u8]>>(QueryCaptures<'a, 'a, 'static, T, I>);
 
-struct _QueryMatch<'cursor, 'tree> {
-    pub _pattern_index: usize,
-    pub _captures: &'cursor [QueryCapture<'tree>],
-    _id: u32,
-    _cursor: *mut ffi::TSQueryCursor,
-}
-
-impl<'tree> _QueryMatch<'_, 'tree> {
-    #[expect(
-        clippy::used_underscore_items,
-        reason = "mirrors internal QueryMatch layout for transmute"
-    )]
-    fn new(m: &ffi::TSQueryMatch, cursor: *mut ffi::TSQueryCursor) -> Self {
-        _QueryMatch {
-            _cursor: cursor,
-            _id: m.id,
-            _pattern_index: m.pattern_index as usize,
-            _captures: if m.capture_count > 0 {
-                unsafe {
-                    slice::from_raw_parts(
-                        m.captures.cast::<QueryCapture<'tree>>(),
-                        m.capture_count as usize,
-                    )
-                }
-            } else {
-                Default::default()
-            },
-        }
-    }
-}
-
-impl<'query, 'tree, T: TextProvider<I>, I: AsRef<[u8]>> Iterator
-    for _QueryCaptures<'query, 'tree, T, I>
-{
-    type Item = (QueryMatch<'query, 'tree>, usize);
+impl<'a, T: TextProvider<I>, I: AsRef<[u8]>> Iterator for Captures<'a, T, I> {
+    type Item = (QueryMatch<'a, 'a>, usize);
 
     fn next(&mut self) -> Option<Self::Item> {
-        unsafe {
-            loop {
-                let mut capture_index = 0u32;
-                let mut m = MaybeUninit::<ffi::TSQueryMatch>::uninit();
-                if ffi::ts_query_cursor_next_capture(
-                    self.ptr,
-                    m.as_mut_ptr(),
-                    core::ptr::addr_of_mut!(capture_index),
-                ) {
-                    #[expect(
-                        clippy::transmute_undefined_repr,
-                        reason = "intentional transmute between mirror types"
-                    )]
-                    let result = std::mem::transmute::<_QueryMatch, QueryMatch>(_QueryMatch::new(
-                        &m.assume_init(),
-                        self.ptr,
-                    ));
-                    if result.satisfies_text_predicates(
-                        self.query,
-                        &mut self.buffer1,
-                        &mut self.buffer2,
-                        &mut self.text_provider,
-                    ) {
-                        return Some((result, capture_index as usize));
-                    }
-                    result.remove();
-                } else {
-                    return None;
-                }
-            }
-        }
+        // SAFETY: `QueryMatch` has no destructor, so this copies a handle to the cursor's current
+        // match. Its captures are only read before the cursor advances again.
+        self.0.next().map(|item| unsafe { core::ptr::read(item) })
     }
 }
 
@@ -715,16 +643,9 @@ impl<'a> HighlightIterLayer<'a> {
                 let cursor_ref = unsafe {
                     mem::transmute::<&mut QueryCursor, &'static mut QueryCursor>(&mut cursor)
                 };
-                #[expect(
-                    clippy::transmute_undefined_repr,
-                    reason = "intentional transmute between mirror types"
-                )]
-                let captures = unsafe {
-                    std::mem::transmute::<QueryCaptures<_, _>, _QueryCaptures<_, _>>(
-                        cursor_ref.captures(&config.query, tree_ref.root_node(), source),
-                    )
-                }
-                .peekable();
+                let captures =
+                    Captures(cursor_ref.captures(&config.query, tree_ref.root_node(), source))
+                        .peekable();
 
                 result.push(HighlightIterLayer {
                     highlight_end_stack: Vec::new(),
