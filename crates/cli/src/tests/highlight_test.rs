@@ -690,7 +690,13 @@ fn test_highlighting_with_all_captures_applied() {
 fn test_highlighting_utf16() {
     use tree_sitter::ffi::{TSInputEncodingUTF16BE, TSInputEncodingUTF16LE};
 
-    let source = "const a = b;\n";
+    let source = [
+        "console.log(FOO_BAR, require('y'));",
+        "const ü = function() {};",
+        "x = ü;",
+        "html`<b>${x}</b>`;",
+    ]
+    .join("\n");
     let utf16_le: Vec<u8> = source.encode_utf16().flat_map(u16::to_le_bytes).collect();
     let utf16_be: Vec<u8> = source.encode_utf16().flat_map(u16::to_be_bytes).collect();
 
