@@ -22,6 +22,7 @@ use tree_sitter_loader::Loader;
 pub const HTML_HEAD_HEADER: &str = "
 <!doctype HTML>
 <head>
+  <meta charset=\"utf-8\">
   <title>Tree-sitter Highlighting</title>
   <style>
     body {
