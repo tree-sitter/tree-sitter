@@ -13,7 +13,9 @@ use tree_sitter_highlight::{
     Error, Highlight, HighlightConfiguration, HighlightEvent, Highlighter, HtmlRenderer, c,
 };
 
-use super::helpers::fixtures::{get_highlight_config, get_language, get_language_queries_path};
+use super::helpers::fixtures::{
+    get_highlight_config, get_language, get_language_queries_path, get_test_fixture_language,
+};
 
 static JS_HIGHLIGHT: LazyLock<HighlightConfiguration> =
     LazyLock::new(|| get_highlight_config("javascript", Some("injections.scm"), &HIGHLIGHT_NAMES));
@@ -733,6 +735,46 @@ fn test_highlighting_utf16() {
     let expected = events(source.as_bytes(), None);
     assert_eq!(events(&utf16_le, Some(TSInputEncodingUTF16LE)), expected);
     assert_eq!(events(&utf16_be, Some(TSInputEncodingUTF16BE)), expected);
+}
+
+#[test]
+fn test_highlighting_utf16_surrogates() {
+    use tree_sitter::ffi::{TSInputEncodingUTF16BE, TSInputEncodingUTF16LE};
+
+    let language = get_test_fixture_language("utf16_surrogate_oob");
+    let query = "(supplementary) @string (surrogate) @keyword";
+    let mut config =
+        HighlightConfiguration::new(language, "utf16_surrogate_oob", query, "", "").unwrap();
+    config.configure(&HIGHLIGHT_NAMES);
+    let highlight = |name: &str| Highlight(HIGHLIGHT_NAMES.iter().position(|n| n == name).unwrap());
+
+    // A surrogate pair, then an unpaired lead surrogate.
+    let code_units = [0xD83D_u16, 0xDE00, 0xD83E];
+    let utf16_le: Vec<u8> = code_units.iter().flat_map(|u| u.to_le_bytes()).collect();
+    let utf16_be: Vec<u8> = code_units.iter().flat_map(|u| u.to_be_bytes()).collect();
+
+    let mut highlighter = Highlighter::new();
+    for (source, encoding) in [
+        (utf16_le, TSInputEncodingUTF16LE),
+        (utf16_be, TSInputEncodingUTF16BE),
+    ] {
+        let events = highlighter
+            .highlight(&config, &source, Some(encoding), None, |_| None)
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(
+            events,
+            [
+                HighlightEvent::HighlightStart(highlight("string")),
+                HighlightEvent::Source { start: 0, end: 4 },
+                HighlightEvent::HighlightEnd,
+                HighlightEvent::HighlightStart(highlight("keyword")),
+                HighlightEvent::Source { start: 4, end: 6 },
+                HighlightEvent::HighlightEnd,
+            ]
+        );
+    }
 }
 
 #[test]

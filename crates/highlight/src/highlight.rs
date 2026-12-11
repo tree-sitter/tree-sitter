@@ -19,8 +19,9 @@ pub use c_lib as c;
 use streaming_iterator::StreamingIterator;
 use thiserror::Error;
 use tree_sitter::{
-    Language, LossyUtf8, Node, ParseOptions, ParseState, Parser, Point, Query, QueryCapture,
-    QueryCaptures, QueryCursor, QueryError, QueryMatch, Range, TextProvider, Tree, ffi,
+    Decode, Language, LossyUtf8, Node, ParseOptions, ParseState, Parser, Point, Query,
+    QueryCapture, QueryCaptures, QueryCursor, QueryError, QueryMatch, Range, TextProvider, Tree,
+    ffi,
 };
 
 const CANCELLATION_CHECK_INTERVAL: usize = 100;
@@ -206,6 +207,32 @@ impl<'a> TextProvider<Cow<'a, [u8]>> for SourceText<'a> {
             ),
             None => Cow::Borrowed(&self.bytes[range]),
         })
+    }
+}
+
+struct Utf16Le;
+struct Utf16Be;
+
+impl Decode for Utf16Le {
+    fn decode(bytes: &[u8]) -> (i32, u32) {
+        decode_utf16(bytes, u16::from_le_bytes)
+    }
+}
+
+impl Decode for Utf16Be {
+    fn decode(bytes: &[u8]) -> (i32, u32) {
+        decode_utf16(bytes, u16::from_be_bytes)
+    }
+}
+
+/// Decodes the first code point in UTF-16 `bytes`, returning it and its length in bytes. An
+/// unpaired surrogate is returned as is.
+fn decode_utf16(bytes: &[u8], from_bytes: fn([u8; 2]) -> u16) -> (i32, u32) {
+    let code_units = bytes.as_chunks::<2>().0.iter().copied().map(from_bytes);
+    match char::decode_utf16(code_units).next() {
+        Some(Ok(c)) => (c as i32, 2 * c.len_utf16() as u32),
+        Some(Err(error)) => (i32::from(error.unpaired_surrogate()), 2),
+        None => (-1, bytes.len() as u32),
     }
 }
 
@@ -622,68 +649,25 @@ impl<'a> HighlightIterLayer<'a> {
                 };
                 let parse_opts = ParseOptions::new().progress_callback(progress_callack);
 
+                let read = &mut |i: usize, _: Point| {
+                    if i < source.len() {
+                        &source.bytes[i..]
+                    } else {
+                        &[]
+                    }
+                };
+                let parser = &mut highlighter.parser;
+                let options = Some(parse_opts);
                 let tree = match source.encoding {
+                    Encoding::Utf8 => parser.parse_with_options(read, None, options),
                     Encoding::Utf16Le => {
-                        let source_code_utf16 = source
-                            .bytes
-                            .as_chunks::<2>()
-                            .0
-                            .iter()
-                            .map(|&chunk| u16::from_ne_bytes(chunk))
-                            .collect::<Vec<_>>();
-                        highlighter
-                            .parser
-                            .parse_utf16_le_with_options(
-                                &mut |i, _| {
-                                    if i < source_code_utf16.len() {
-                                        &source_code_utf16[i..]
-                                    } else {
-                                        &[]
-                                    }
-                                },
-                                None,
-                                Some(parse_opts),
-                            )
-                            .ok_or(Error::Cancelled)?
+                        parser.parse_custom_encoding::<Utf16Le, _, _>(read, None, options)
                     }
                     Encoding::Utf16Be => {
-                        let source_code_utf16 = source
-                            .bytes
-                            .as_chunks::<2>()
-                            .0
-                            .iter()
-                            .map(|&chunk| u16::from_ne_bytes(chunk))
-                            .collect::<Vec<_>>();
-                        highlighter
-                            .parser
-                            .parse_utf16_be_with_options(
-                                &mut |i, _| {
-                                    if i < source_code_utf16.len() {
-                                        &source_code_utf16[i..]
-                                    } else {
-                                        &[]
-                                    }
-                                },
-                                None,
-                                Some(parse_opts),
-                            )
-                            .ok_or(Error::Cancelled)?
+                        parser.parse_custom_encoding::<Utf16Be, _, _>(read, None, options)
                     }
-                    Encoding::Utf8 => highlighter
-                        .parser
-                        .parse_with_options(
-                            &mut |i, _| {
-                                if i < source.len() {
-                                    &source.bytes[i..]
-                                } else {
-                                    &[]
-                                }
-                            },
-                            None,
-                            Some(parse_opts),
-                        )
-                        .ok_or(Error::Cancelled)?,
-                };
+                }
+                .ok_or(Error::Cancelled)?;
                 let mut cursor = highlighter.cursors.pop().unwrap_or_default();
 
                 // Process combined injections.
