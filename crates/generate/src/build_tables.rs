@@ -434,6 +434,11 @@ fn identify_keywords(
         }
     };
     let mut cursor = NfaCursor::new(&lexical_grammar.nfa, Vec::new());
+    let mut reached = Vec::new();
+    let word_token_skips_separators = lexical_grammar.can_skip_separators(
+        lexical_grammar.variables[word_token_index].start_state,
+        &mut reached,
+    );
 
     // First find all of the candidate keyword tokens: tokens that start with
     // letters or underscore and can match the same string as a word token.
@@ -458,10 +463,24 @@ fn identify_keywords(
         })
         .collect::<TokenSet>();
 
-    // Exclude keyword candidates that shadow another keyword candidate.
+    // Exclude keyword candidates that another keyword candidate shadows. Also
+    // exclude the ones that skip different separators than the word token. A
+    // keyword is lexed as the word token, so an immediate keyword would be
+    // accepted after separators. Excluded tokens stay candidates, which the
+    // conflict check below skips.
     let keywords = keyword_candidates
         .terminals()
         .filter(|&token| {
+            let variable = &lexical_grammar.variables[usize::from(token)];
+            if lexical_grammar.can_skip_separators(variable.start_state, &mut reached)
+                != word_token_skips_separators
+            {
+                debug!(
+                    "Keywords - exclude {} because it skips different separators than the word token",
+                    str_pool.resolve(variable.name)
+                );
+                return false;
+            }
             for other in keyword_candidates.terminals() {
                 if other != token
                     && token_conflict_map
@@ -482,7 +501,6 @@ fn identify_keywords(
 
     // Exclude keyword candidates for which substituting the keyword capture
     // token would introduce new lexical conflicts with other tokens.
-
     keywords
         .terminals()
         .filter(|&token| {
