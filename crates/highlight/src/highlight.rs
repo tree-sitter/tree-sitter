@@ -1,7 +1,6 @@
 #![cfg_attr(not(any(test, doctest)), doc = include_str!("../README.md"))]
 
 pub mod c_lib;
-use core::slice;
 use std::{
     borrow::Cow,
     collections::HashSet,
@@ -18,7 +17,7 @@ use streaming_iterator::StreamingIterator;
 use thiserror::Error;
 use tree_sitter::{
     Decode, Language, LossyUtf8, Node, ParseOptions, ParseState, Parser, Point, Query,
-    QueryCaptures, QueryCursor, QueryError, QueryMatch, Range, TextProvider, Tree, ffi,
+    QueryCaptures, QueryCursor, QueryError, QueryMatch, Range, TextProvider, Tree,
 };
 
 const CANCELLATION_CHECK_INTERVAL: usize = 100;
@@ -146,64 +145,157 @@ pub struct HtmlRenderer {
     last_carriage_return: Option<usize>,
 }
 
-#[derive(Clone, Copy)]
-enum Encoding {
+/// How a [`HighlightSource`]'s bytes encode its text.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Encoding {
+    #[default]
     Utf8,
     Utf16Le,
     Utf16Be,
 }
 
-#[derive(Clone, Copy)]
-struct SourceText<'a> {
-    bytes: &'a [u8],
-    encoding: Encoding,
-}
+/// The text of a document to highlight.
+///
+/// This is implemented for references to UTF-8 text, such as `&[u8]`, `&str` and `&Vec<u8>`.
+/// Wrap a source in [`Encoded`] if its text is UTF-16. Implement it for a rope or another chunked
+/// buffer to highlight its text without first copying it into one slice. Chunks must not split a
+/// character.
+pub trait HighlightSource: Copy {
+    /// A chunk of the text's bytes.
+    type Chunk: AsRef<[u8]>;
 
-type CodeUnits<'a> = iter::Map<iter::Copied<slice::Iter<'a, [u8; 2]>>, fn([u8; 2]) -> u16>;
+    /// An iterator over the consecutive chunks of a byte range.
+    type Chunks: Iterator<Item = Self::Chunk>;
 
-impl<'a> SourceText<'a> {
-    /// The UTF-16 code units in `range`, or `None` if the source is UTF-8.
-    fn code_units(self, range: ops::Range<usize>) -> Option<CodeUnits<'a>> {
-        let decode: fn([u8; 2]) -> u16 = match self.encoding {
-            Encoding::Utf8 => return None,
-            Encoding::Utf16Le => u16::from_le_bytes,
-            Encoding::Utf16Be => u16::from_be_bytes,
-        };
-        let pairs = self.bytes[range].as_chunks::<2>().0.iter().copied();
-        Some(pairs.map(decode))
+    /// The length of the text, in bytes.
+    fn len(&self) -> usize;
+
+    /// Whether the text is empty.
+    fn is_empty(&self) -> bool {
+        self.len() == 0
     }
 
-    /// The text in `range` as a string, or `None` if it isn't valid in the source's encoding.
-    fn utf8_text(self, range: ops::Range<usize>) -> Option<Cow<'a, str>> {
-        match self.code_units(range.clone()) {
-            Some(code_units) => char::decode_utf16(code_units)
-                .collect::<Result<String, _>>()
-                .ok()
-                .map(Cow::Owned),
-            None => str::from_utf8(&self.bytes[range]).ok().map(Cow::Borrowed),
+    /// The bytes from `byte_offset` to the end of the chunk that contains it, or an empty chunk if
+    /// `byte_offset` is at or past the end of the text.
+    fn chunk_at(&self, byte_offset: usize) -> Self::Chunk;
+
+    /// The bytes in `range`, as consecutive chunks.
+    fn chunks(&self, range: ops::Range<usize>) -> Self::Chunks;
+
+    /// How the bytes encode the text.
+    fn encoding(&self) -> Encoding {
+        Encoding::Utf8
+    }
+}
+
+impl<'a, T: AsRef<[u8]> + ?Sized> HighlightSource for &'a T {
+    type Chunk = &'a [u8];
+    type Chunks = iter::Once<&'a [u8]>;
+
+    fn len(&self) -> usize {
+        (*self).as_ref().len()
+    }
+
+    fn chunk_at(&self, byte_offset: usize) -> &'a [u8] {
+        (*self).as_ref().get(byte_offset..).unwrap_or_default()
+    }
+
+    fn chunks(&self, range: ops::Range<usize>) -> Self::Chunks {
+        iter::once(&(*self).as_ref()[range])
+    }
+}
+
+/// A source whose bytes are in the given encoding.
+#[derive(Clone, Copy)]
+pub struct Encoded<S>(pub S, pub Encoding);
+
+impl<S: HighlightSource> HighlightSource for Encoded<S> {
+    type Chunk = S::Chunk;
+    type Chunks = S::Chunks;
+
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    fn chunk_at(&self, byte_offset: usize) -> S::Chunk {
+        self.0.chunk_at(byte_offset)
+    }
+
+    fn chunks(&self, range: ops::Range<usize>) -> S::Chunks {
+        self.0.chunks(range)
+    }
+
+    fn encoding(&self) -> Encoding {
+        self.1
+    }
+}
+
+/// The bytes of a range of the source: the chunk itself when the range lies within one chunk.
+#[derive(Debug)]
+enum SourceBytes<C> {
+    Chunk(C),
+    Owned(Vec<u8>),
+}
+
+impl<C: AsRef<[u8]>> AsRef<[u8]> for SourceBytes<C> {
+    fn as_ref(&self) -> &[u8] {
+        match self {
+            Self::Chunk(chunk) => chunk.as_ref(),
+            Self::Owned(bytes) => bytes,
         }
     }
+}
 
-    /// The length of `self.bytes`.
-    const fn len(&self) -> usize {
-        self.bytes.len()
+/// The bytes in `range`.
+fn source_bytes<S: HighlightSource>(source: S, range: ops::Range<usize>) -> SourceBytes<S::Chunk> {
+    let mut chunks = source.chunks(range);
+    let Some(first) = chunks.next() else {
+        return SourceBytes::Owned(Vec::new());
+    };
+    match chunks.next() {
+        None => SourceBytes::Chunk(first),
+        Some(second) => {
+            let mut bytes = first.as_ref().to_vec();
+            bytes.extend_from_slice(second.as_ref());
+            chunks.for_each(|chunk| bytes.extend_from_slice(chunk.as_ref()));
+            SourceBytes::Owned(bytes)
+        }
     }
 }
 
-impl<'a> TextProvider<Cow<'a, [u8]>> for SourceText<'a> {
-    type I = iter::Once<Cow<'a, [u8]>>;
+/// The text in `range` as UTF-8. UTF-16 text is decoded, with any unpaired surrogates replaced by
+/// U+FFFD.
+fn source_utf8<S: HighlightSource>(source: S, range: ops::Range<usize>) -> SourceBytes<S::Chunk> {
+    let from_bytes: fn([u8; 2]) -> u16 = match source.encoding() {
+        Encoding::Utf8 => return source_bytes(source, range),
+        Encoding::Utf16Le => u16::from_le_bytes,
+        Encoding::Utf16Be => u16::from_be_bytes,
+    };
+    let mut text = String::new();
+    for chunk in source.chunks(range) {
+        let code_units = chunk
+            .as_ref()
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .copied()
+            .map(from_bytes);
+        text.extend(
+            char::decode_utf16(code_units).map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER)),
+        );
+    }
+    SourceBytes::Owned(text.into_bytes())
+}
+
+/// Gives query predicates the source's text as UTF-8.
+#[derive(Clone, Copy)]
+struct SourceText<S>(S);
+
+impl<S: HighlightSource> TextProvider<SourceBytes<S::Chunk>> for SourceText<S> {
+    type I = iter::Once<SourceBytes<S::Chunk>>;
 
     fn text(&mut self, node: Node) -> Self::I {
-        let range = node.byte_range();
-        iter::once(match self.code_units(range.clone()) {
-            Some(code_units) => Cow::Owned(
-                char::decode_utf16(code_units)
-                    .map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER))
-                    .collect::<String>()
-                    .into_bytes(),
-            ),
-            None => Cow::Borrowed(&self.bytes[range]),
-        })
+        iter::once(source_utf8(self.0, node.byte_range()))
     }
 }
 
@@ -234,42 +326,43 @@ fn decode_utf16(bytes: &[u8], from_bytes: fn([u8; 2]) -> u16) -> (i32, u32) {
 }
 
 #[derive(Debug)]
-struct LocalDef<'a> {
-    name: &'a [u8],
+struct LocalDef<C> {
+    name: SourceBytes<C>,
     value_range: ops::Range<usize>,
     highlight: Option<Highlight>,
 }
 
 #[derive(Debug)]
-struct LocalScope<'a> {
+struct LocalScope<C> {
     inherits: bool,
     range: ops::Range<usize>,
-    local_defs: Vec<LocalDef<'a>>,
+    local_defs: Vec<LocalDef<C>>,
 }
 
-struct HighlightIter<'a, F>
+struct HighlightIter<'a, F, S>
 where
     F: FnMut(&str) -> Option<&'a HighlightConfiguration> + 'a,
+    S: HighlightSource,
 {
-    source: SourceText<'a>,
+    source: S,
     language_name: &'a str,
     byte_offset: usize,
     highlighter: &'a mut Highlighter,
     injection_callback: F,
     cancellation_flag: Option<&'a AtomicUsize>,
-    layers: Vec<HighlightIterLayer<'a>>,
+    layers: Vec<HighlightIterLayer<'a, S>>,
     iter_count: usize,
     next_event: Option<HighlightEvent>,
     last_highlight_range: Option<(usize, usize, usize)>,
 }
 
-struct HighlightIterLayer<'a> {
+struct HighlightIterLayer<'a, S: HighlightSource> {
     _tree: Tree,
     cursor: QueryCursor,
-    captures: iter::Peekable<Captures<'a, SourceText<'a>, Cow<'a, [u8]>>>,
+    captures: iter::Peekable<Captures<'a, SourceText<S>, SourceBytes<S::Chunk>>>,
     config: &'a HighlightConfiguration,
     highlight_end_stack: Vec<usize>,
-    scope_stack: Vec<LocalScope<'a>>,
+    scope_stack: Vec<LocalScope<S::Chunk>>,
     ranges: Vec<Range>,
     depth: usize,
 }
@@ -306,24 +399,14 @@ impl Highlighter {
         &mut self.parser
     }
 
-    /// Iterate over the highlighted regions for a given slice of source code.
-    pub fn highlight<'a>(
+    /// Iterate over the highlighted regions of `source`.
+    pub fn highlight<'a, S: HighlightSource + 'a>(
         &'a mut self,
         config: &'a HighlightConfiguration,
-        source: &'a [u8],
-        encoding: Option<u32>,
+        source: S,
         cancellation_flag: Option<&'a AtomicUsize>,
         mut injection_callback: impl FnMut(&str) -> Option<&'a HighlightConfiguration> + 'a,
     ) -> Result<impl Iterator<Item = Result<HighlightEvent, Error>> + 'a, Error> {
-        let encoding = match encoding {
-            Some(encoding) if encoding == ffi::TSInputEncodingUTF16LE => Encoding::Utf16Le,
-            Some(encoding) if encoding == ffi::TSInputEncodingUTF16BE => Encoding::Utf16Be,
-            _ => Encoding::Utf8,
-        };
-        let source = SourceText {
-            bytes: source,
-            encoding,
-        };
         let layers = HighlightIterLayer::new(
             source,
             None,
@@ -538,7 +621,7 @@ impl HighlightConfiguration {
     }
 }
 
-impl<'a> HighlightIterLayer<'a> {
+impl<'a, S: HighlightSource> HighlightIterLayer<'a, S> {
     /// Create a new 'layer' of highlighting for this document.
     ///
     /// In the event that the new layer contains "combined injections" (injections where multiple
@@ -549,7 +632,7 @@ impl<'a> HighlightIterLayer<'a> {
         reason = "all parameters are required for layer initialization"
     )]
     fn new<F: FnMut(&str) -> Option<&'a HighlightConfiguration> + 'a>(
-        source: SourceText<'a>,
+        source: S,
         parent_name: Option<&str>,
         highlighter: &mut Highlighter,
         cancellation_flag: Option<&'a AtomicUsize>,
@@ -577,16 +660,10 @@ impl<'a> HighlightIterLayer<'a> {
                 };
                 let parse_opts = ParseOptions::new().progress_callback(progress_callack);
 
-                let read = &mut |i: usize, _: Point| {
-                    if i < source.len() {
-                        &source.bytes[i..]
-                    } else {
-                        &[]
-                    }
-                };
+                let read = &mut |i: usize, _: Point| source.chunk_at(i);
                 let parser = &mut highlighter.parser;
                 let options = Some(parse_opts);
-                let tree = match source.encoding {
+                let tree = match source.encoding() {
                     Encoding::Utf8 => parser.parse_with_options(read, None, options),
                     Encoding::Utf16Le => {
                         parser.parse_custom_encoding::<Utf16Le, _, _>(read, None, options)
@@ -602,8 +679,11 @@ impl<'a> HighlightIterLayer<'a> {
                 if let Some(combined_injections_query) = &config.combined_injections_query {
                     let mut injections_by_pattern_index =
                         vec![(None, Vec::new(), false); combined_injections_query.pattern_count()];
-                    let mut matches =
-                        cursor.matches(combined_injections_query, tree.root_node(), source);
+                    let mut matches = cursor.matches(
+                        combined_injections_query,
+                        tree.root_node(),
+                        SourceText(source),
+                    );
                     while let Some(mat) = matches.next() {
                         let entry = &mut injections_by_pattern_index[mat.pattern_index];
                         let (language_name, content_node, include_children) = injection_for_match(
@@ -643,9 +723,12 @@ impl<'a> HighlightIterLayer<'a> {
                 let cursor_ref = unsafe {
                     mem::transmute::<&mut QueryCursor, &'static mut QueryCursor>(&mut cursor)
                 };
-                let captures =
-                    Captures(cursor_ref.captures(&config.query, tree_ref.root_node(), source))
-                        .peekable();
+                let captures = Captures(cursor_ref.captures(
+                    &config.query,
+                    tree_ref.root_node(),
+                    SourceText(source),
+                ))
+                .peekable();
 
                 result.push(HighlightIterLayer {
                     highlight_end_stack: Vec::new(),
@@ -795,9 +878,10 @@ impl<'a> HighlightIterLayer<'a> {
     }
 }
 
-impl<'a, F> HighlightIter<'a, F>
+impl<'a, F, S> HighlightIter<'a, F, S>
 where
     F: FnMut(&str) -> Option<&'a HighlightConfiguration> + 'a,
+    S: HighlightSource,
 {
     fn emit_event(
         &mut self,
@@ -842,7 +926,7 @@ where
         }
     }
 
-    fn insert_layer(&mut self, mut layer: HighlightIterLayer<'a>) {
+    fn insert_layer(&mut self, mut layer: HighlightIterLayer<'a, S>) {
         if let Some(sort_key) = layer.sort_key() {
             let mut i = 1;
             while i < self.layers.len() {
@@ -861,9 +945,10 @@ where
     }
 }
 
-impl<'a, F> Iterator for HighlightIter<'a, F>
+impl<'a, F, S> Iterator for HighlightIter<'a, F, S>
 where
     F: FnMut(&str) -> Option<&'a HighlightConfiguration> + 'a,
+    S: HighlightSource,
 {
     type Item = Result<HighlightEvent, Error>;
 
@@ -949,7 +1034,7 @@ where
                 if let (Some(language_name), Some(content_node)) = (language_name, content_node)
                     && let Some(config) = (self.injection_callback)(&language_name)
                 {
-                    let ranges = HighlightIterLayer::intersect_ranges(
+                    let ranges = HighlightIterLayer::<S>::intersect_ranges(
                         &self.layers[0].ranges,
                         &[content_node],
                         include_children,
@@ -1020,7 +1105,7 @@ where
                     }
 
                     scope.local_defs.push(LocalDef {
-                        name: &self.source.bytes[range.clone()],
+                        name: source_bytes(self.source, range.clone()),
                         value_range,
                         highlight: None,
                     });
@@ -1032,10 +1117,12 @@ where
                     && definition_highlight.is_none()
                 {
                     definition_highlight = None;
-                    let name = &self.source.bytes[range.clone()];
+                    let name = source_bytes(self.source, range.clone());
                     for scope in layer.scope_stack.iter().rev() {
                         if let Some(highlight) = scope.local_defs.iter().rev().find_map(|def| {
-                            if def.name == name && range.start >= def.value_range.end {
+                            if def.name.as_ref() == name.as_ref()
+                                && range.start >= def.value_range.end
+                            {
                                 Some(def.highlight)
                             } else {
                                 None
@@ -1151,10 +1238,10 @@ impl HtmlRenderer {
         self.line_offsets.push(0);
     }
 
-    pub fn render<F>(
+    pub fn render<F, S: HighlightSource>(
         &mut self,
         highlighter: impl Iterator<Item = Result<HighlightEvent, Error>>,
-        source: &[u8],
+        source: S,
         attribute_callback: &F,
     ) -> Result<(), Error>
     where
@@ -1172,7 +1259,8 @@ impl HtmlRenderer {
                     self.end_highlight();
                 }
                 Ok(HighlightEvent::Source { start, end }) => {
-                    self.add_text(&source[start..end], &highlights, &attribute_callback);
+                    let text = source_bytes(source, start..end);
+                    self.add_text(text.as_ref(), &highlights, &attribute_callback);
                 }
                 Err(a) => return Err(a),
             }
@@ -1282,12 +1370,12 @@ impl HtmlRenderer {
     }
 }
 
-fn injection_for_match<'a>(
+fn injection_for_match<'a, S: HighlightSource>(
     config: &'a HighlightConfiguration,
     parent_name: Option<&'a str>,
     query: &'a Query,
     query_match: &QueryMatch<'a, 'a>,
-    source: SourceText<'a>,
+    source: S,
 ) -> (Option<Cow<'a, str>>, Option<Node<'a>>, bool) {
     let content_capture_index = config.injection_content_capture_index;
     let language_capture_index = config.injection_language_capture_index;
@@ -1298,7 +1386,9 @@ fn injection_for_match<'a>(
     for capture in query_match.captures() {
         let index = Some(capture.index);
         if index == language_capture_index {
-            language_name = source.utf8_text(capture.node.byte_range());
+            language_name = str::from_utf8(source_utf8(source, capture.node.byte_range()).as_ref())
+                .ok()
+                .map(|name| Cow::Owned(name.to_owned()));
         } else if index == content_capture_index {
             content_node = Some(capture.node);
         }
