@@ -242,7 +242,7 @@ pub struct ParseTableEntry {
     pub reusable: bool,
 }
 
-/// A parse state's entries, one per symbol, in the order they were added.
+/// A parse state's entries, one per symbol, sorted by symbol.
 #[derive(Clone, Debug)]
 pub struct ParseStateEntries<V>(Vec<(Symbol, V)>);
 
@@ -284,12 +284,15 @@ impl<V> ParseStateEntries<V> {
         self.0.iter_mut().map(|(_, value)| value)
     }
 
+    /// The position of `symbol`'s entry, or where it would go.
+    fn position(&self, symbol: Symbol) -> Result<usize, usize> {
+        self.0.binary_search_by_key(&symbol, |&(symbol, _)| symbol)
+    }
+
     #[must_use]
     pub fn get(&self, symbol: Symbol) -> Option<&V> {
-        self.0
-            .iter()
-            .find(|(entry_symbol, _)| *entry_symbol == symbol)
-            .map(|(_, value)| value)
+        let index = self.position(symbol).ok()?;
+        Some(&self.0[index].1)
     }
 
     #[must_use]
@@ -305,33 +308,27 @@ impl<V> ParseStateEntries<V> {
 
     #[must_use]
     pub fn contains_key(&self, symbol: Symbol) -> bool {
-        self.0
-            .iter()
-            .any(|&(entry_symbol, _)| entry_symbol == symbol)
+        self.position(symbol).is_ok()
     }
 
-    /// Sets the value for `symbol`. An existing entry keeps its place.
+    /// Sets the value for `symbol`.
     pub fn insert(&mut self, symbol: Symbol, value: V) {
-        match self
-            .0
-            .iter_mut()
-            .find(|(entry_symbol, _)| *entry_symbol == symbol)
-        {
-            Some((_, entry_value)) => *entry_value = value,
-            None => self.0.push((symbol, value)),
+        match self.position(symbol) {
+            Ok(index) => self.0[index].1 = value,
+            Err(index) => self.0.insert(index, (symbol, value)),
         }
     }
 
     /// Adds an entry for `symbol`, unless it already has one.
     pub fn insert_if_missing(&mut self, symbol: Symbol, value: V) {
-        if !self.contains_key(symbol) {
-            self.0.push((symbol, value));
+        if let Err(index) = self.position(symbol) {
+            self.0.insert(index, (symbol, value));
         }
     }
 
-    /// Adds an entry for `symbol`, which must not have one yet.
+    /// Adds an entry for `symbol`, which must sort after every symbol these have.
     pub fn push(&mut self, symbol: Symbol, value: V) {
-        debug_assert!(!self.contains_key(symbol));
+        debug_assert!(self.0.last().is_none_or(|&(last, _)| last < symbol));
         self.0.push((symbol, value));
     }
 
@@ -346,11 +343,6 @@ impl<V> ParseStateEntries<V> {
     #[must_use]
     pub fn as_slice(&self) -> &[(Symbol, V)] {
         &self.0
-    }
-
-    /// Sorts entries by symbol.
-    pub fn sort_by_symbol(&mut self) {
-        self.0.sort_unstable_by_key(|&(symbol, _)| symbol);
     }
 
     /// Merges `other` into these entries, both sorted by symbol, keeping this one's entry for a
@@ -390,6 +382,7 @@ impl<V> ParseStateEntries<V> {
     where
         V: Copy,
     {
+        debug_assert!(new_entries.is_sorted_by_key(|&(symbol, _)| symbol));
         let Some(&filler) = new_entries.first() else {
             return;
         };

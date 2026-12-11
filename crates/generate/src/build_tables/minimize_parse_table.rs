@@ -733,7 +733,6 @@ impl<'m, 'a> StateMerger<'m, 'a> {
                         terminal_scratch.push(other_entries[entry]);
                     }
                 }
-                debug_assert!(terminal_scratch.is_sorted_by_key(|&(symbol, _)| symbol));
                 terminal_entries.insert_sorted(&terminal_scratch);
                 nonterminal_entries
                     .merge_sorted(self.nonterminal_entries(other), &mut nonterminal_scratch);
@@ -1176,12 +1175,6 @@ impl Minimizer<'_> {
     }
 
     fn merge_compatible_states(&mut self) {
-        // The merger compares states' entries in symbol order.
-        for state in &mut self.parse_table.states {
-            state.terminal_entries.sort_by_symbol();
-            state.nonterminal_entries.sort_by_symbol();
-        }
-
         let mut states = mem::take(&mut self.parse_table.states);
         let (state_ids_by_group_id, group_ids_by_state_id) =
             StateMerger::new(self, &mut states).merge();
