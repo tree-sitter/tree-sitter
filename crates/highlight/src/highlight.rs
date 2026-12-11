@@ -1259,7 +1259,7 @@ impl HtmlRenderer {
                     self.end_highlight();
                 }
                 Ok(HighlightEvent::Source { start, end }) => {
-                    let text = source_bytes(source, start..end);
+                    let text = source_utf8(source, start..end);
                     self.add_text(text.as_ref(), &highlights, &attribute_callback);
                 }
                 Err(a) => return Err(a),
