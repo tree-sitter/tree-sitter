@@ -3,6 +3,7 @@
 pub mod c_lib;
 use core::slice;
 use std::{
+    borrow::Cow,
     collections::HashSet,
     iter,
     marker::PhantomData,
@@ -147,9 +148,70 @@ pub struct HtmlRenderer {
     last_carriage_return: Option<usize>,
 }
 
+#[derive(Clone, Copy)]
+enum Encoding {
+    Utf8,
+    Utf16Le,
+    Utf16Be,
+}
+
+#[derive(Clone, Copy)]
+struct SourceText<'a> {
+    bytes: &'a [u8],
+    encoding: Encoding,
+}
+
+type CodeUnits<'a> = iter::Map<iter::Copied<slice::Iter<'a, [u8; 2]>>, fn([u8; 2]) -> u16>;
+
+impl<'a> SourceText<'a> {
+    /// The UTF-16 code units in `range`, or `None` if the source is UTF-8.
+    fn code_units(self, range: ops::Range<usize>) -> Option<CodeUnits<'a>> {
+        let decode: fn([u8; 2]) -> u16 = match self.encoding {
+            Encoding::Utf8 => return None,
+            Encoding::Utf16Le => u16::from_le_bytes,
+            Encoding::Utf16Be => u16::from_be_bytes,
+        };
+        let pairs = self.bytes[range].as_chunks::<2>().0.iter().copied();
+        Some(pairs.map(decode))
+    }
+
+    /// The text in `range` as a string, or `None` if it isn't valid in the source's encoding.
+    fn utf8_text(self, range: ops::Range<usize>) -> Option<Cow<'a, str>> {
+        match self.code_units(range.clone()) {
+            Some(code_units) => char::decode_utf16(code_units)
+                .collect::<Result<String, _>>()
+                .ok()
+                .map(Cow::Owned),
+            None => str::from_utf8(&self.bytes[range]).ok().map(Cow::Borrowed),
+        }
+    }
+
+    /// The length of `self.bytes`.
+    const fn len(&self) -> usize {
+        self.bytes.len()
+    }
+}
+
+impl<'a> TextProvider<Cow<'a, [u8]>> for SourceText<'a> {
+    type I = iter::Once<Cow<'a, [u8]>>;
+
+    fn text(&mut self, node: Node) -> Self::I {
+        let range = node.byte_range();
+        iter::once(match self.code_units(range.clone()) {
+            Some(code_units) => Cow::Owned(
+                char::decode_utf16(code_units)
+                    .map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER))
+                    .collect::<String>()
+                    .into_bytes(),
+            ),
+            None => Cow::Borrowed(&self.bytes[range]),
+        })
+    }
+}
+
 #[derive(Debug)]
 struct LocalDef<'a> {
-    name: &'a str,
+    name: &'a [u8],
     value_range: ops::Range<usize>,
     highlight: Option<Highlight>,
 }
@@ -165,8 +227,7 @@ struct HighlightIter<'a, F>
 where
     F: FnMut(&str) -> Option<&'a HighlightConfiguration> + 'a,
 {
-    source: &'a [u8],
-    encoding: Option<u32>,
+    source: SourceText<'a>,
     language_name: &'a str,
     byte_offset: usize,
     highlighter: &'a mut Highlighter,
@@ -181,7 +242,7 @@ where
 struct HighlightIterLayer<'a> {
     _tree: Tree,
     cursor: QueryCursor,
-    captures: iter::Peekable<_QueryCaptures<'a, 'a, &'a [u8], &'a [u8]>>,
+    captures: iter::Peekable<_QueryCaptures<'a, 'a, SourceText<'a>, Cow<'a, [u8]>>>,
     config: &'a HighlightConfiguration,
     highlight_end_stack: Vec<usize>,
     scope_stack: Vec<LocalScope<'a>>,
@@ -299,9 +360,17 @@ impl Highlighter {
         cancellation_flag: Option<&'a AtomicUsize>,
         mut injection_callback: impl FnMut(&str) -> Option<&'a HighlightConfiguration> + 'a,
     ) -> Result<impl Iterator<Item = Result<HighlightEvent, Error>> + 'a, Error> {
+        let encoding = match encoding {
+            Some(encoding) if encoding == ffi::TSInputEncodingUTF16LE => Encoding::Utf16Le,
+            Some(encoding) if encoding == ffi::TSInputEncodingUTF16BE => Encoding::Utf16Be,
+            _ => Encoding::Utf8,
+        };
+        let source = SourceText {
+            bytes: source,
+            encoding,
+        };
         let layers = HighlightIterLayer::new(
             source,
-            encoding,
             None,
             self,
             cancellation_flag,
@@ -318,7 +387,6 @@ impl Highlighter {
         assert_ne!(layers.len(), 0);
         let mut result = HighlightIter {
             source,
-            encoding,
             language_name: &config.language_name,
             byte_offset: 0,
             injection_callback,
@@ -526,8 +594,7 @@ impl<'a> HighlightIterLayer<'a> {
         reason = "all parameters are required for layer initialization"
     )]
     fn new<F: FnMut(&str) -> Option<&'a HighlightConfiguration> + 'a>(
-        source: &'a [u8],
-        encoding: Option<u32>,
+        source: SourceText<'a>,
         parent_name: Option<&str>,
         highlighter: &mut Highlighter,
         cancellation_flag: Option<&'a AtomicUsize>,
@@ -555,9 +622,10 @@ impl<'a> HighlightIterLayer<'a> {
                 };
                 let parse_opts = ParseOptions::new().progress_callback(progress_callack);
 
-                let tree = match encoding {
-                    Some(encoding) if encoding == ffi::TSInputEncodingUTF16LE => {
+                let tree = match source.encoding {
+                    Encoding::Utf16Le => {
                         let source_code_utf16 = source
+                            .bytes
                             .as_chunks::<2>()
                             .0
                             .iter()
@@ -578,8 +646,9 @@ impl<'a> HighlightIterLayer<'a> {
                             )
                             .ok_or(Error::Cancelled)?
                     }
-                    Some(encoding) if encoding == ffi::TSInputEncodingUTF16BE => {
+                    Encoding::Utf16Be => {
                         let source_code_utf16 = source
+                            .bytes
                             .as_chunks::<2>()
                             .0
                             .iter()
@@ -600,11 +669,15 @@ impl<'a> HighlightIterLayer<'a> {
                             )
                             .ok_or(Error::Cancelled)?
                     }
-                    _ => highlighter
+                    Encoding::Utf8 => highlighter
                         .parser
                         .parse_with_options(
                             &mut |i, _| {
-                                if i < source.len() { &source[i..] } else { &[] }
+                                if i < source.len() {
+                                    &source.bytes[i..]
+                                } else {
+                                    &[]
+                                }
                             },
                             None,
                             Some(parse_opts),
@@ -639,7 +712,7 @@ impl<'a> HighlightIterLayer<'a> {
                     for (lang_name, content_nodes, includes_children) in injections_by_pattern_index
                     {
                         if let (Some(lang_name), false) = (lang_name, content_nodes.is_empty())
-                            && let Some(next_config) = (injection_callback)(lang_name)
+                            && let Some(next_config) = (injection_callback)(&lang_name)
                         {
                             let ranges =
                                 Self::intersect_ranges(&ranges, &content_nodes, includes_children);
@@ -969,7 +1042,7 @@ where
                 // If a language is found with the given name, then add a new language layer
                 // to the highlighted document.
                 if let (Some(language_name), Some(content_node)) = (language_name, content_node)
-                    && let Some(config) = (self.injection_callback)(language_name)
+                    && let Some(config) = (self.injection_callback)(&language_name)
                 {
                     let ranges = HighlightIterLayer::intersect_ranges(
                         &self.layers[0].ranges,
@@ -979,7 +1052,6 @@ where
                     if !ranges.is_empty() {
                         match HighlightIterLayer::new(
                             self.source,
-                            self.encoding,
                             Some(self.language_name),
                             self.highlighter,
                             self.cancellation_flag,
@@ -1033,7 +1105,6 @@ where
                 // local scope at the top of the scope stack.
                 else if Some(capture.index) == layer.config.local_def_capture_index {
                     reference_highlight = None;
-                    definition_highlight = None;
                     let scope = layer.scope_stack.last_mut().unwrap();
 
                     let mut value_range = 0..0;
@@ -1043,15 +1114,12 @@ where
                         }
                     }
 
-                    if let Ok(name) = str::from_utf8(&self.source[range.clone()]) {
-                        scope.local_defs.push(LocalDef {
-                            name,
-                            value_range,
-                            highlight: None,
-                        });
-                        definition_highlight =
-                            scope.local_defs.last_mut().map(|s| &mut s.highlight);
-                    }
+                    scope.local_defs.push(LocalDef {
+                        name: &self.source.bytes[range.clone()],
+                        value_range,
+                        highlight: None,
+                    });
+                    definition_highlight = scope.local_defs.last_mut().map(|s| &mut s.highlight);
                 }
                 // If the node represents a reference, then try to find the corresponding
                 // definition in the scope stack.
@@ -1059,21 +1127,20 @@ where
                     && definition_highlight.is_none()
                 {
                     definition_highlight = None;
-                    if let Ok(name) = str::from_utf8(&self.source[range.clone()]) {
-                        for scope in layer.scope_stack.iter().rev() {
-                            if let Some(highlight) = scope.local_defs.iter().rev().find_map(|def| {
-                                if def.name == name && range.start >= def.value_range.end {
-                                    Some(def.highlight)
-                                } else {
-                                    None
-                                }
-                            }) {
-                                reference_highlight = highlight;
-                                break;
+                    let name = &self.source.bytes[range.clone()];
+                    for scope in layer.scope_stack.iter().rev() {
+                        if let Some(highlight) = scope.local_defs.iter().rev().find_map(|def| {
+                            if def.name == name && range.start >= def.value_range.end {
+                                Some(def.highlight)
+                            } else {
+                                None
                             }
-                            if !scope.inherits {
-                                break;
-                            }
+                        }) {
+                            reference_highlight = highlight;
+                            break;
+                        }
+                        if !scope.inherits {
+                            break;
                         }
                     }
                 }
@@ -1315,8 +1382,8 @@ fn injection_for_match<'a>(
     parent_name: Option<&'a str>,
     query: &'a Query,
     query_match: &QueryMatch<'a, 'a>,
-    source: &'a [u8],
-) -> (Option<&'a str>, Option<Node<'a>>, bool) {
+    source: SourceText<'a>,
+) -> (Option<Cow<'a, str>>, Option<Node<'a>>, bool) {
     let content_capture_index = config.injection_content_capture_index;
     let language_capture_index = config.injection_language_capture_index;
 
@@ -1326,7 +1393,7 @@ fn injection_for_match<'a>(
     for capture in query_match.captures() {
         let index = Some(capture.index);
         if index == language_capture_index {
-            language_name = capture.node.utf8_text(source).ok();
+            language_name = source.utf8_text(capture.node.byte_range());
         } else if index == content_capture_index {
             content_node = Some(capture.node);
         }
@@ -1339,21 +1406,21 @@ fn injection_for_match<'a>(
             // captured node, it can also be hard-coded via a `#set!` predicate
             // that sets the injection.language key.
             "injection.language" if language_name.is_none() => {
-                language_name = prop.value.as_ref().map(std::convert::AsRef::as_ref);
+                language_name = prop.value.as_deref().map(Cow::Borrowed);
             }
 
             // Setting the `injection.self` key can be used to specify that the
             // language name should be the same as the language of the current
             // layer.
             "injection.self" if language_name.is_none() => {
-                language_name = Some(config.language_name.as_str());
+                language_name = Some(Cow::Borrowed(config.language_name.as_str()));
             }
 
             // Setting the `injection.parent` key can be used to specify that
             // the language name should be the same as the language of the
             // parent layer
             "injection.parent" if language_name.is_none() => {
-                language_name = parent_name;
+                language_name = parent_name.map(Cow::Borrowed);
             }
 
             // By default, injections do not include the *children* of an
