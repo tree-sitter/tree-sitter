@@ -534,7 +534,7 @@ fn test_highlighting_via_c_api() {
         )
     };
 
-    let source_code = c_string("<script>\nconst a = b('c');\nc.d();\n</script>");
+    let source = "<script>\nconst a = b('c');\nc.d();\n</script>";
 
     let js_scope = c_string("source.js");
     let js_injection_regex = c_string("^javascript");
@@ -584,45 +584,58 @@ fn test_highlighting_via_c_api() {
     }
 
     let buffer = c::ts_highlight_buffer_new();
+    let highlight = |source: &[u8], encoding: Encoding| {
+        let highlight = match encoding {
+            Encoding::Utf8 => c::ts_highlighter_highlight,
+            Encoding::Utf16Le => c::ts_highlighter_highlight_utf16_le,
+            Encoding::Utf16Be => c::ts_highlighter_highlight_utf16_be,
+        };
+        unsafe {
+            highlight(
+                highlighter,
+                html_scope.as_ptr(),
+                source.as_ptr().cast::<c_char>(),
+                source.len() as u32,
+                buffer,
+                ptr::null_mut(),
+            );
+        }
 
-    unsafe {
-        c::ts_highlighter_highlight(
-            highlighter,
-            html_scope.as_ptr(),
-            source_code.as_ptr(),
-            source_code.as_bytes().len() as u32,
-            buffer,
-            ptr::null_mut(),
-        );
-    }
+        let output_bytes = unsafe { c::ts_highlight_buffer_content(buffer) };
+        let output_line_offsets = unsafe { c::ts_highlight_buffer_line_offsets(buffer) };
+        let output_len = unsafe { c::ts_highlight_buffer_len(buffer) };
+        let output_line_count = unsafe { c::ts_highlight_buffer_line_count(buffer) };
 
-    let output_bytes = unsafe { c::ts_highlight_buffer_content(buffer) };
-    let output_line_offsets = unsafe { c::ts_highlight_buffer_line_offsets(buffer) };
-    let output_len = unsafe { c::ts_highlight_buffer_len(buffer) };
-    let output_line_count = unsafe { c::ts_highlight_buffer_line_count(buffer) };
+        let output_bytes = unsafe { slice::from_raw_parts(output_bytes, output_len as usize) };
+        let output_line_offsets =
+            unsafe { slice::from_raw_parts(output_line_offsets, output_line_count as usize) };
 
-    let output_bytes = unsafe { slice::from_raw_parts(output_bytes, output_len as usize) };
-    let output_line_offsets =
-        unsafe { slice::from_raw_parts(output_line_offsets, output_line_count as usize) };
+        let mut lines = Vec::with_capacity(output_line_count as usize);
+        for i in 0..(output_line_count as usize) {
+            let line_start = output_line_offsets[i] as usize;
+            let line_end = output_line_offsets
+                .get(i + 1)
+                .map_or(output_bytes.len(), |x| *x as usize);
+            lines.push(
+                str::from_utf8(&output_bytes[line_start..line_end])
+                    .unwrap()
+                    .to_string(),
+            );
+        }
+        lines
+    };
 
-    let mut lines = Vec::with_capacity(output_line_count as usize);
-    for i in 0..(output_line_count as usize) {
-        let line_start = output_line_offsets[i] as usize;
-        let line_end = output_line_offsets
-            .get(i + 1)
-            .map_or(output_bytes.len(), |x| *x as usize);
-        lines.push(str::from_utf8(&output_bytes[line_start..line_end]).unwrap());
-    }
-
-    assert_eq!(
-        lines,
-        vec![
-            "&lt;<span class=tag>script</span>&gt;\n",
-            "<span class=keyword>const</span> a = <span class=function>b</span>(<span class=string>&#39;c&#39;</span>);\n",
-            "c.<span class=function>d</span>();\n",
-            "&lt;/<span class=tag>script</span>&gt;\n",
-        ]
-    );
+    let expected = vec![
+        "&lt;<span class=tag>script</span>&gt;\n",
+        "<span class=keyword>const</span> a = <span class=function>b</span>(<span class=string>&#39;c&#39;</span>);\n",
+        "c.<span class=function>d</span>();\n",
+        "&lt;/<span class=tag>script</span>&gt;\n",
+    ];
+    let utf16_le: Vec<u8> = source.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    let utf16_be: Vec<u8> = source.encode_utf16().flat_map(u16::to_be_bytes).collect();
+    assert_eq!(highlight(source.as_bytes(), Encoding::Utf8), expected);
+    assert_eq!(highlight(&utf16_le, Encoding::Utf16Le), expected);
+    assert_eq!(highlight(&utf16_be, Encoding::Utf16Be), expected);
 
     unsafe {
         c::ts_highlighter_delete(highlighter);

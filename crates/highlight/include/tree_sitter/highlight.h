@@ -65,7 +65,7 @@ TSHighlightError ts_highlighter_highlight(
 );
 
 // Like `ts_highlighter_highlight`, but for UTF-16LE source code.
-// `source_code_len` is in bytes.
+// `source_code_len` is in bytes. The HTML output is UTF-8.
 TSHighlightError ts_highlighter_highlight_utf16_le(
   const TSHighlighter *self,
   const char *scope_name,
@@ -76,7 +76,7 @@ TSHighlightError ts_highlighter_highlight_utf16_le(
 );
 
 // Like `ts_highlighter_highlight`, but for UTF-16BE source code.
-// `source_code_len` is in bytes.
+// `source_code_len` is in bytes. The HTML output is UTF-8.
 TSHighlightError ts_highlighter_highlight_utf16_be(
   const TSHighlighter *self,
   const char *scope_name,
