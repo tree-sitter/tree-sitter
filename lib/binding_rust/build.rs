@@ -75,6 +75,7 @@ fn configure_wasm_build(config: &mut cc::Build) {
     };
     config
         .define("TREE_SITTER_WASM_STDLIB", "")
+        .flag_if_supported("-nostdlibinc")
         .include(&wasm_headers);
 }
 
