@@ -258,11 +258,8 @@ impl SymbolListId {
     }
 }
 
-/// De-duplicated storage for the symbols of parse states' terminal entries.
-///
-/// Many states have the same lookaheads, so each state's terminal entries hold the
-/// [`SymbolListId`] of their symbols here, and only their own action list ids. Each distinct list
-/// is stored once, and pool index 0 is always the empty list.
+/// Interned lists of grammar symbols. Each distinct list is stored once. The default
+/// pool reserves index 0 for the empty list
 #[derive(Clone, Debug)]
 pub struct SymbolListPool {
     symbols: Vec<Symbol>,
@@ -273,17 +270,23 @@ pub struct SymbolListPool {
 
 impl Default for SymbolListPool {
     fn default() -> Self {
-        let mut pool = Self {
-            symbols: Vec::new(),
-            ranges: Vec::new(),
-            ids: HashTable::new(),
-        };
+        let mut pool = Self::new();
         pool.intern(&[]);
         pool
     }
 }
 
 impl SymbolListPool {
+    /// Starts with no interned lists.
+    #[must_use]
+    pub(crate) const fn new() -> Self {
+        Self {
+            symbols: Vec::new(),
+            ranges: Vec::new(),
+            ids: HashTable::new(),
+        }
+    }
+
     #[must_use]
     pub const fn len(&self) -> usize {
         self.ranges.len()

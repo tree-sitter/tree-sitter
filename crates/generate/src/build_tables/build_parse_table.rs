@@ -5,12 +5,11 @@ use std::{
     num::NonZeroU32,
 };
 
-use hashbrown::{HashTable, hash_table};
 use indexmap::{
     IndexMap,
     map::{RawEntryApiV1, raw_entry_v1::RawEntryMut},
 };
-use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet, FxHasher};
+use rustc_hash::{FxHashMap, FxHashSet, FxHasher};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -30,7 +29,7 @@ use crate::{
     tables::{
         ActionList, ActionListId, ActionListPool, FieldLocation, GotoAction, NonterminalEntries,
         ParseAction, ParseState, ParseStateId, ParseTable, ParseTableEntry, ProductionInfo,
-        ProductionInfoId, SymbolListPool, TerminalEntries,
+        ProductionInfoId, SymbolListId, SymbolListPool, TerminalEntries,
     },
 };
 
@@ -55,8 +54,7 @@ impl AuxiliaryContextId {
 }
 
 /// Index into [`AuxiliarySymbolContexts::parent_sets`].
-#[derive(Clone, Copy)]
-struct AuxiliaryParentSetId(u32);
+type AuxiliaryParentSetId = SymbolListId;
 
 /// For conflict reporting, each parse state is associated with the auxiliary (repeat)
 /// symbols in progress along the path to that state, and their parents: the non-auxiliary
@@ -67,18 +65,13 @@ struct AuxiliaryParentSetId(u32);
 /// to its predecessor: the context of the state that first led to it. Successor states
 /// share a context, and a lookup follows the predecessors back to the most recent state
 /// that used the symbol.
-#[derive(Default)]
 struct AuxiliarySymbolContexts {
     /// Indexed by [`AuxiliaryContextId::index`].
     contexts: Vec<AuxiliaryContext>,
     /// Every context's (auxiliary symbol, parent set) pairs.
     entries: Vec<(NonTerminalIndex, AuxiliaryParentSetId)>,
-    /// Symbols of every distinct parent set, concatenated in intern order.
-    parent_symbols: Vec<Symbol>,
-    /// Each parent set's slice of `parent_symbols`, indexed by [`AuxiliaryParentSetId`].
-    parent_sets: Vec<AuxiliaryParentSet>,
-    /// [`AuxiliaryParentSetId`]s of every distinct parent set.
-    parent_set_ids: HashTable<AuxiliaryParentSetId>,
+    /// The parent lists referenced by the context entries.
+    parent_sets: SymbolListPool,
 }
 
 /// One state's slice of [`AuxiliarySymbolContexts::entries`], and its predecessor.
@@ -88,11 +81,14 @@ struct AuxiliaryContext {
     len: u32,
 }
 
-/// One parent set's slice of [`AuxiliarySymbolContexts::parent_symbols`].
-#[derive(Clone, Copy)]
-struct AuxiliaryParentSet {
-    start: u32,
-    len: u32,
+impl Default for AuxiliarySymbolContexts {
+    fn default() -> Self {
+        Self {
+            contexts: Vec::new(),
+            entries: Vec::new(),
+            parent_sets: SymbolListPool::new(),
+        }
+    }
 }
 
 impl AuxiliarySymbolContexts {
@@ -121,7 +117,7 @@ impl AuxiliarySymbolContexts {
                     .filter(|(_, parent)| !grammar.variables[usize::from(*parent)].is_auxiliary())
                     .map(|&(_, parent)| Symbol::from(parent)),
             );
-            let parent_set = self.intern(&parents);
+            let parent_set = self.parent_sets.intern(&parents);
             let symbol = group[0].0;
             self.entries.push((symbol, parent_set));
         }
@@ -149,52 +145,11 @@ impl AuxiliarySymbolContexts {
             } = self.contexts[id.index()];
             let entries = &self.entries[start as usize..(start + len) as usize];
             if let Some(&(_, parent_set)) = entries.iter().find(|(s, _)| *s == symbol) {
-                return Some(Self::parent_set(
-                    &self.parent_symbols,
-                    &self.parent_sets,
-                    parent_set,
-                ));
+                return Some(self.parent_sets.get(parent_set));
             }
             context = predecessor;
         }
         None
-    }
-
-    /// Returns the id of the parent set `parents`, interning it if it's new.
-    fn intern(&mut self, parents: &[Symbol]) -> AuxiliaryParentSetId {
-        let Self {
-            parent_symbols,
-            parent_sets,
-            parent_set_ids,
-            ..
-        } = self;
-        let hash = FxBuildHasher.hash_one(parents);
-        match parent_set_ids.entry(
-            hash,
-            |&id| Self::parent_set(parent_symbols, parent_sets, id) == parents,
-            |&id| FxBuildHasher.hash_one(Self::parent_set(parent_symbols, parent_sets, id)),
-        ) {
-            hash_table::Entry::Occupied(entry) => *entry.get(),
-            hash_table::Entry::Vacant(entry) => {
-                let id = AuxiliaryParentSetId(parent_sets.len() as u32);
-                parent_sets.push(AuxiliaryParentSet {
-                    start: parent_symbols.len() as u32,
-                    len: parents.len() as u32,
-                });
-                parent_symbols.extend_from_slice(parents);
-                entry.insert(id);
-                id
-            }
-        }
-    }
-
-    fn parent_set<'a>(
-        parent_symbols: &'a [Symbol],
-        parent_sets: &[AuxiliaryParentSet],
-        id: AuxiliaryParentSetId,
-    ) -> &'a [Symbol] {
-        let AuxiliaryParentSet { start, len } = parent_sets[id.0 as usize];
-        &parent_symbols[start as usize..(start + len) as usize]
     }
 }
 
