@@ -68,7 +68,6 @@ impl<'a> CoincidentTokenIndex {
                         _ => None,
                     }),
             );
-            terminal_indices.sort_unstable();
             let has_word = word_token
                 .is_some_and(|w| state.terminal_entries.contains_key(&table.symbol_lists, w));
             let recorded = if has_word {

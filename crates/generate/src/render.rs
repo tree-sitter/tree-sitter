@@ -1354,7 +1354,6 @@ impl Generator {
         indent!(self);
 
         let mut terminal_entries = Vec::new();
-        let mut nonterminal_entries = Vec::new();
 
         for (i, state) in self
             .parse_table
@@ -1366,16 +1365,12 @@ impl Generator {
             add_line!(self, "[STATE({i})] = {{");
             indent!(self);
 
-            // Ensure the entries are in a deterministic order, since they are
-            // internally represented as a hash map.
+            // Emit terminals in generated symbol order.
             terminal_entries.clear();
-            nonterminal_entries.clear();
             terminal_entries.extend(state.terminal_entries.iter(&self.parse_table.symbol_lists));
-            nonterminal_entries.extend(state.nonterminal_entries.iter());
             terminal_entries.sort_unstable_by_key(|e| self.symbol_order.get(e.0));
-            nonterminal_entries.sort_unstable_by_key(|k| k.0);
 
-            for (symbol, action) in &nonterminal_entries {
+            for (symbol, action) in state.nonterminal_entries.iter() {
                 add_line!(
                     self,
                     "[{}] = STATE({}),",
