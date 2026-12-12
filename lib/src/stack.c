@@ -1,4 +1,5 @@
 #include "./alloc.h"
+#include "./attributes.h"
 #include "./language.h"
 #include "./subtree.h"
 #include "./array.h"
@@ -11,12 +12,6 @@
 #define MAX_LINK_COUNT 8
 #define MAX_NODE_POOL_SIZE 50
 #define MAX_ITERATOR_COUNT 64
-
-#if defined _WIN32 && !defined __GNUC__
-#define forceinline __forceinline
-#else
-#define forceinline static inline __attribute__((always_inline))
-#endif
 
 typedef struct StackNode StackNode;
 
@@ -552,7 +547,7 @@ void ts_stack_push(
   head->node = new_node;
 }
 
-forceinline StackAction pop_count_callback(void *payload, const StackIterator *iterator) {
+static inline TS_ALWAYS_INLINE StackAction pop_count_callback(void *payload, const StackIterator *iterator) {
   uint32_t *goal_subtree_count = payload;
   if (iterator->subtree_count == *goal_subtree_count) {
     return StackActionPop | StackActionStop;
@@ -607,7 +602,7 @@ StackSliceArray ts_stack_pop_count(
   return stack__iter(self, version, pop_count_callback, &count, (int32_t)count);
 }
 
-forceinline StackAction pop_one_callback(void *payload, const StackIterator *iterator) {
+static inline TS_ALWAYS_INLINE StackAction pop_one_callback(void *payload, const StackIterator *iterator) {
   bool *found = payload;
   if (*found) return StackActionStop;
   if (iterator->subtree_count == 0) return StackActionNone;
@@ -626,7 +621,7 @@ bool ts_stack_pop_one(Stack *self, StackVersion version, SubtreeArray *subtrees)
   return true;
 }
 
-forceinline StackAction pop_pending_callback(void *payload, const StackIterator *iterator) {
+static inline TS_ALWAYS_INLINE StackAction pop_pending_callback(void *payload, const StackIterator *iterator) {
   (void)payload;
   if (iterator->subtree_count >= 1) {
     if (iterator->is_pending) {
@@ -648,7 +643,7 @@ StackSliceArray ts_stack_pop_pending(Stack *self, StackVersion version) {
   return pop;
 }
 
-forceinline StackAction pop_error_callback(void *payload, const StackIterator *iterator) {
+static inline TS_ALWAYS_INLINE StackAction pop_error_callback(void *payload, const StackIterator *iterator) {
   if (iterator->subtrees.size > 0) {
     bool *found_error = payload;
     if (!*found_error && ts_subtree_is_error(*array_get(&iterator->subtrees, 0))) {
@@ -679,7 +674,7 @@ SubtreeArray ts_stack_pop_error(Stack *self, StackVersion version) {
   return (SubtreeArray) {.size = 0};
 }
 
-forceinline StackAction pop_all_callback(void *payload, const StackIterator *iterator) {
+static inline TS_ALWAYS_INLINE StackAction pop_all_callback(void *payload, const StackIterator *iterator) {
   (void)payload;
   return iterator->node->link_count == 0 ? StackActionPop : StackActionNone;
 }
@@ -693,7 +688,7 @@ typedef struct {
   uint32_t max_depth;
 } SummarizeStackSession;
 
-forceinline StackAction summarize_stack_callback(void *payload, const StackIterator *iterator) {
+static inline TS_ALWAYS_INLINE StackAction summarize_stack_callback(void *payload, const StackIterator *iterator) {
   SummarizeStackSession *session = payload;
   TSStateId state = iterator->node->state;
   uint32_t depth = iterator->subtree_count;
@@ -998,5 +993,3 @@ bool ts_stack_print_dot_graph(Stack *self, const TSLanguage *language, FILE *f) 
   array_delete(&visited_nodes);
   return true;
 }
-
-#undef forceinline
