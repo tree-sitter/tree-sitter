@@ -5,12 +5,11 @@ use std::{
     num::NonZeroU32,
 };
 
-use hashbrown::{HashTable, hash_table};
 use indexmap::{
     IndexMap,
-    map::{Entry, RawEntryApiV1, raw_entry_v1::RawEntryMut},
+    map::{RawEntryApiV1, raw_entry_v1::RawEntryMut},
 };
-use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet, FxHasher};
+use rustc_hash::{FxHashMap, FxHashSet, FxHasher};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -21,6 +20,7 @@ use super::{
 };
 use crate::{
     Diagnostic,
+    bitvec::{BitVec, SetBitsIter},
     build_tables::item::{LookaheadSetPool, START_PRODUCTION_ID, prec_display},
     grammars::{LexicalGrammar, PrecedenceEntry, ReservedWordSetId, SyntaxGrammar, VariableType},
     node_types::VariableInfo,
@@ -29,7 +29,7 @@ use crate::{
     tables::{
         ActionList, ActionListId, ActionListPool, FieldLocation, GotoAction, NonterminalEntries,
         ParseAction, ParseState, ParseStateId, ParseTable, ParseTableEntry, ProductionInfo,
-        ProductionInfoId, TerminalEntries,
+        ProductionInfoId, SymbolListId, SymbolListPool, TerminalEntries,
     },
 };
 
@@ -54,8 +54,7 @@ impl AuxiliaryContextId {
 }
 
 /// Index into [`AuxiliarySymbolContexts::parent_sets`].
-#[derive(Clone, Copy)]
-struct AuxiliaryParentSetId(u32);
+type AuxiliaryParentSetId = SymbolListId;
 
 /// For conflict reporting, each parse state is associated with the auxiliary (repeat)
 /// symbols in progress along the path to that state, and their parents: the non-auxiliary
@@ -66,18 +65,13 @@ struct AuxiliaryParentSetId(u32);
 /// to its predecessor: the context of the state that first led to it. Successor states
 /// share a context, and a lookup follows the predecessors back to the most recent state
 /// that used the symbol.
-#[derive(Default)]
 struct AuxiliarySymbolContexts {
     /// Indexed by [`AuxiliaryContextId::index`].
     contexts: Vec<AuxiliaryContext>,
     /// Every context's (auxiliary symbol, parent set) pairs.
     entries: Vec<(NonTerminalIndex, AuxiliaryParentSetId)>,
-    /// Symbols of every distinct parent set, concatenated in intern order.
-    parent_symbols: Vec<Symbol>,
-    /// Each parent set's slice of `parent_symbols`, indexed by [`AuxiliaryParentSetId`].
-    parent_sets: Vec<AuxiliaryParentSet>,
-    /// [`AuxiliaryParentSetId`]s of every distinct parent set.
-    parent_set_ids: HashTable<AuxiliaryParentSetId>,
+    /// The parent lists referenced by the context entries.
+    parent_sets: SymbolListPool,
 }
 
 /// One state's slice of [`AuxiliarySymbolContexts::entries`], and its predecessor.
@@ -87,11 +81,14 @@ struct AuxiliaryContext {
     len: u32,
 }
 
-/// One parent set's slice of [`AuxiliarySymbolContexts::parent_symbols`].
-#[derive(Clone, Copy)]
-struct AuxiliaryParentSet {
-    start: u32,
-    len: u32,
+impl Default for AuxiliarySymbolContexts {
+    fn default() -> Self {
+        Self {
+            contexts: Vec::new(),
+            entries: Vec::new(),
+            parent_sets: SymbolListPool::new(),
+        }
+    }
 }
 
 impl AuxiliarySymbolContexts {
@@ -120,7 +117,7 @@ impl AuxiliarySymbolContexts {
                     .filter(|(_, parent)| !grammar.variables[usize::from(*parent)].is_auxiliary())
                     .map(|&(_, parent)| Symbol::from(parent)),
             );
-            let parent_set = self.intern(&parents);
+            let parent_set = self.parent_sets.intern(&parents);
             let symbol = group[0].0;
             self.entries.push((symbol, parent_set));
         }
@@ -148,52 +145,11 @@ impl AuxiliarySymbolContexts {
             } = self.contexts[id.index()];
             let entries = &self.entries[start as usize..(start + len) as usize];
             if let Some(&(_, parent_set)) = entries.iter().find(|(s, _)| *s == symbol) {
-                return Some(Self::parent_set(
-                    &self.parent_symbols,
-                    &self.parent_sets,
-                    parent_set,
-                ));
+                return Some(self.parent_sets.get(parent_set));
             }
             context = predecessor;
         }
         None
-    }
-
-    /// Returns the id of the parent set `parents`, interning it if it's new.
-    fn intern(&mut self, parents: &[Symbol]) -> AuxiliaryParentSetId {
-        let Self {
-            parent_symbols,
-            parent_sets,
-            parent_set_ids,
-            ..
-        } = self;
-        let hash = FxBuildHasher.hash_one(parents);
-        match parent_set_ids.entry(
-            hash,
-            |&id| Self::parent_set(parent_symbols, parent_sets, id) == parents,
-            |&id| FxBuildHasher.hash_one(Self::parent_set(parent_symbols, parent_sets, id)),
-        ) {
-            hash_table::Entry::Occupied(entry) => *entry.get(),
-            hash_table::Entry::Vacant(entry) => {
-                let id = AuxiliaryParentSetId(parent_sets.len() as u32);
-                parent_sets.push(AuxiliaryParentSet {
-                    start: parent_symbols.len() as u32,
-                    len: parents.len() as u32,
-                });
-                parent_symbols.extend_from_slice(parents);
-                entry.insert(id);
-                id
-            }
-        }
-    }
-
-    fn parent_set<'a>(
-        parent_symbols: &'a [Symbol],
-        parent_sets: &[AuxiliaryParentSet],
-        id: AuxiliaryParentSetId,
-    ) -> &'a [Symbol] {
-        let AuxiliaryParentSet { start, len } = parent_sets[id.0 as usize];
-        &parent_symbols[start as usize..(start + len) as usize]
     }
 }
 
@@ -256,6 +212,67 @@ impl ReductionInfos {
     /// The reductions on `lookahead`, to update.
     fn get_mut(&mut self, lookahead: Symbol) -> &mut ReductionInfo {
         &mut self.infos[self.indexer.index(lookahead)]
+    }
+}
+
+/// The terminal entries of the state that `add_actions` is working on.
+struct TerminalEntryScratch {
+    /// Gives each token its slot in `entries`.
+    indexer: SymbolIndexer,
+    /// Each token's entry, by [`SymbolIndexer::index`].
+    entries: Vec<Option<ParseTableEntry>>,
+    /// The positions in `entries` that have an entry.
+    occupied: BitVec,
+    /// The number of entries.
+    len: usize,
+}
+
+impl TerminalEntryScratch {
+    fn new(indexer: SymbolIndexer) -> Self {
+        let mut occupied = BitVec::new();
+        occupied.resize(indexer.token_count() as usize, false);
+        Self {
+            indexer,
+            entries: vec![None; indexer.token_count() as usize],
+            occupied,
+            len: 0,
+        }
+    }
+
+    /// The entry for `symbol`, with `entry` inserted first if it has none.
+    fn get_or_insert(&mut self, symbol: Symbol, entry: ParseTableEntry) -> &mut ParseTableEntry {
+        let position = self.indexer.index(symbol);
+        let slot = &mut self.entries[position];
+        if slot.is_none() {
+            self.occupied.set(position, true);
+            self.len += 1;
+        }
+        slot.get_or_insert(entry)
+    }
+
+    fn get_mut(&mut self, symbol: Symbol) -> Option<&mut ParseTableEntry> {
+        self.entries[self.indexer.index(symbol)].as_mut()
+    }
+
+    fn contains_key(&self, symbol: Symbol) -> bool {
+        self.entries[self.indexer.index(symbol)].is_some()
+    }
+
+    const fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Takes the entries out in symbol order, leaving this empty for the next state.
+    fn drain(&mut self, mut f: impl FnMut(Symbol, ParseTableEntry)) {
+        for position in SetBitsIter::new(self.occupied.as_slice()) {
+            // INVARIANT: occupied positions have entries
+            f(
+                self.indexer.symbol(position),
+                self.entries[position].take().unwrap(),
+            );
+        }
+        self.occupied.unset_all();
+        self.len = 0;
     }
 }
 
@@ -341,7 +358,9 @@ struct ParseTableBuilder<'a> {
     str_pool: &'a StrPool,
     /// Scratch for `add_actions`: The terminal entries of the state it's working on. They are
     /// interned into the table once the state is complete.
-    terminal_entries: IndexMap<Symbol, ParseTableEntry, BuildHasherDefault<FxHasher>>,
+    terminal_entries: TerminalEntryScratch,
+    /// Scratch for `add_actions`: the current state's terminal symbols.
+    symbol_scratch: Vec<Symbol>,
     /// Scratch for `add_actions`: The successor item sets of the state currently being built.
     successor_sets: SuccessorSets<'a>,
     /// Scratch for `add_actions`: The reductions on each lookahead of the state currently being
@@ -560,13 +579,15 @@ impl<'a> ParseTableBuilder<'a> {
                 states: Vec::new(),
                 action_lists: ActionListPool::default(),
                 symbols: Vec::new(),
+                symbol_lists: SymbolListPool::default(),
                 external_lex_states: Vec::new(),
                 production_infos: Vec::new(),
                 max_aliased_production_length: 1,
             },
             action_list_ids: FxHashMap::default(),
             str_pool,
-            terminal_entries: IndexMap::default(),
+            terminal_entries: TerminalEntryScratch::new(symbol_indexer),
+            symbol_scratch: Vec::new(),
             successor_sets: SuccessorSets::new(symbol_indexer),
             reduction_infos: ReductionInfos::new(symbol_indexer),
         }
@@ -836,8 +857,7 @@ impl<'a> ParseTableBuilder<'a> {
                     }
                     let table_entry = self
                         .terminal_entries
-                        .entry(lookahead)
-                        .or_insert_with(ParseTableEntry::new);
+                        .get_or_insert(lookahead, ParseTableEntry::new());
                     let reduction_info = self.reduction_infos.get_mut(lookahead);
 
                     // While inserting Reduce actions, eagerly resolve conflicts related
@@ -911,20 +931,17 @@ impl<'a> ParseTableBuilder<'a> {
                 self.add_parse_state(&preceding_symbols, auxiliary_context, next_item_set);
             preceding_symbols.pop();
 
-            let entry = self.terminal_entries.entry(symbol);
-            if let Entry::Occupied(e) = &entry
-                && !e.get().actions.is_empty()
-            {
+            let entry = self
+                .terminal_entries
+                .get_or_insert(symbol, ParseTableEntry::new());
+            if !entry.actions.is_empty() {
                 lookaheads_with_conflicts.insert(symbol);
             }
 
-            entry
-                .or_insert_with(ParseTableEntry::new)
-                .actions
-                .push(ParseAction::Shift {
-                    state: next_state_id,
-                    is_repetition: false,
-                });
+            entry.actions.push(ParseAction::Shift {
+                state: next_state_id,
+                is_repetition: false,
+            });
         }
 
         for &(symbol, ref next_item_set) in non_terminal_successors {
@@ -961,7 +978,7 @@ impl<'a> ParseTableBuilder<'a> {
         // Same check as `ParseState::is_end_of_non_terminal_extra` for entries not in the table yet
         let is_end_of_non_terminal_extra = self
             .terminal_entries
-            .contains_key(&Symbol::EndOfNonTerminalExtra);
+            .contains_key(Symbol::EndOfNonTerminalExtra);
 
         // If this state represents the end of a non-terminal extra rule, then make sure that
         // it doesn't have other successor states. Non-terminal extra rules must have
@@ -996,15 +1013,16 @@ impl<'a> ParseTableBuilder<'a> {
         // Add actions for the start tokens of each non-terminal extra rule.
         else {
             for (terminal, state_id) in &self.non_terminal_extra_states {
-                self.terminal_entries
-                    .entry(*terminal)
-                    .or_insert(ParseTableEntry {
+                self.terminal_entries.get_or_insert(
+                    *terminal,
+                    ParseTableEntry {
                         reusable: true,
                         actions: ActionList::One(ParseAction::Shift {
                             state: *state_id,
                             is_repetition: false,
                         }),
-                    });
+                    },
+                );
             }
 
             // Add ShiftExtra actions for the terminal extra tokens. These actions
@@ -1018,12 +1036,13 @@ impl<'a> ParseTableBuilder<'a> {
                             .insert(*extra_token, GotoAction::ShiftExtra);
                     }
                     SymbolView::Terminal(_) | SymbolView::External(_) => {
-                        self.terminal_entries
-                            .entry(*extra_token)
-                            .or_insert(ParseTableEntry {
+                        self.terminal_entries.get_or_insert(
+                            *extra_token,
+                            ParseTableEntry {
                                 reusable: true,
                                 actions: ActionList::One(ParseAction::ShiftExtra),
-                            });
+                            },
+                        );
                     }
                     SymbolView::End | SymbolView::EndOfNonTerminalExtra => unreachable!(),
                 }
@@ -1059,21 +1078,21 @@ impl<'a> ParseTableBuilder<'a> {
             }
         }
 
-        // Every state stays in the table until minimization, so store its terminal entries as
-        // interned action lists, with no spare capacity, and give back the capacity its
-        // non-terminal map grew into.
-        state
-            .terminal_entries
-            .reserve_exact(self.terminal_entries.len());
-        for (symbol, entry) in self.terminal_entries.drain(..) {
-            let index = self
-                .parse_table
-                .action_lists
-                .intern(&mut self.action_list_ids, entry.actions);
-            state
-                .terminal_entries
-                .push(symbol, ActionListId::new(index, entry.reusable));
-        }
+        // Each state stores its action IDs and shares its symbol list with other states.
+        let mut ids = Vec::with_capacity(self.terminal_entries.len());
+        self.symbol_scratch.clear();
+        let (action_lists, action_list_ids, symbol_scratch) = (
+            &mut self.parse_table.action_lists,
+            &mut self.action_list_ids,
+            &mut self.symbol_scratch,
+        );
+        self.terminal_entries.drain(|symbol, entry| {
+            let index = action_lists.intern(action_list_ids, entry.actions);
+            symbol_scratch.push(symbol);
+            ids.push(ActionListId::new(index, entry.reusable));
+        });
+        let symbols = self.parse_table.symbol_lists.intern(&self.symbol_scratch);
+        state.terminal_entries = TerminalEntries::new(symbols, ids);
         state.nonterminal_entries.shrink_to_fit();
 
         Ok(())
@@ -1088,7 +1107,7 @@ impl<'a> ParseTableBuilder<'a> {
     ) -> BuildTableResult<()> {
         let entry = self
             .terminal_entries
-            .get_mut(&conflicting_lookahead)
+            .get_mut(conflicting_lookahead)
             .unwrap();
         let reduction_info = self.reduction_infos.get(conflicting_lookahead);
 
@@ -1222,7 +1241,7 @@ impl<'a> ParseTableBuilder<'a> {
         // If all of the actions but one have been eliminated, then there's no problem.
         let entry = self
             .terminal_entries
-            .get_mut(&conflicting_lookahead)
+            .get_mut(conflicting_lookahead)
             .unwrap();
         if entry.actions.len() == 1 {
             return Ok(());

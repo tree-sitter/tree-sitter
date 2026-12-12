@@ -48,7 +48,8 @@ pub fn build_lex_table(
     for (i, state) in parse_table.states.iter().enumerate() {
         let tokens = state
             .terminal_entries
-            .keys()
+            .keys(&parse_table.symbol_lists)
+            .iter()
             .copied()
             .chain(state.reserved_words.iter())
             .filter_map(|token| match token.view() {

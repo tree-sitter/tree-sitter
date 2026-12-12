@@ -282,6 +282,16 @@ fn populate_error_state(
         false,
     );
     let state = &mut parse_table.states[0];
+    let symbol_lists = &mut parse_table.symbol_lists;
+
+    // The tokens to recover on, in symbol order: external tokens, then terminals.
+    let mut recover_entries = syntax_grammar
+        .external_tokens
+        .iter()
+        .enumerate()
+        .filter(|(_, external_token)| external_token.corresponding_internal_token.is_none())
+        .map(|(i, _)| (Symbol::external(i), recover_entry))
+        .collect::<Vec<_>>();
 
     // Exclude from the error-recovery state any token that conflicts with one of
     // the *conflict-free tokens* identified above.
@@ -306,20 +316,18 @@ fn populate_error_state(
             "error recovery - include token {}",
             str_pool.resolve(lexical_grammar.variables[i].name)
         );
-        state
-            .terminal_entries
-            .insert_if_missing(symbol, recover_entry);
+        recover_entries.push((symbol, recover_entry));
     }
 
-    for (i, external_token) in syntax_grammar.external_tokens.iter().enumerate() {
-        if external_token.corresponding_internal_token.is_none() {
-            state
-                .terminal_entries
-                .insert_if_missing(Symbol::external(i), recover_entry);
-        }
-    }
-
-    state.terminal_entries.insert(Symbol::End, recover_entry);
+    // An entry that the state already has stays.
+    recover_entries
+        .retain(|&(symbol, _)| !state.terminal_entries.contains_key(symbol_lists, symbol));
+    state
+        .terminal_entries
+        .insert_sorted(symbol_lists, &recover_entries);
+    state
+        .terminal_entries
+        .insert(symbol_lists, Symbol::End, recover_entry);
 }
 
 fn populate_used_symbols(
@@ -331,7 +339,7 @@ fn populate_used_symbols(
     let mut non_terminal_usages = vec![false; syntax_grammar.variables.len()];
     let mut external_usages = vec![false; syntax_grammar.external_tokens.len()];
     for state in &parse_table.states {
-        for symbol in state.terminal_entries.keys() {
+        for symbol in state.terminal_entries.keys(&parse_table.symbol_lists) {
             match symbol.view() {
                 SymbolView::Terminal(index) => terminal_usages[usize::from(index)] = true,
                 SymbolView::External(index) => external_usages[usize::from(index)] = true,
@@ -391,7 +399,10 @@ fn populate_external_lex_states(parse_table: &mut ParseTable, syntax_grammar: &S
 
     for i in 0..parse_table.states.len() {
         let mut external_tokens = TokenSet::new();
-        for token in parse_table.states[i].terminal_entries.keys() {
+        for token in parse_table.states[i]
+            .terminal_entries
+            .keys(&parse_table.symbol_lists)
+        {
             match token.view() {
                 SymbolView::External(_) => external_tokens.insert(*token),
                 SymbolView::Terminal(token_index) => {
@@ -549,14 +560,15 @@ fn mark_fragile_tokens(
     tokens_lexed_with_separators: &TokenSet,
 ) {
     let mut valid_terminal_indices = Vec::new();
+    let symbol_lists = &parse_table.symbol_lists;
     for state in &mut parse_table.states {
         valid_terminal_indices.clear();
-        for token in state.terminal_entries.keys() {
+        for token in state.terminal_entries.keys(symbol_lists) {
             if let SymbolView::Terminal(index) = token.view() {
                 valid_terminal_indices.push(index);
             }
         }
-        for (token, id) in state.terminal_entries.iter_mut() {
+        for (token, id) in state.terminal_entries.iter_mut(symbol_lists) {
             if let SymbolView::Terminal(index) = token.view() {
                 // Some lex state keeps separators before such a token as its content, and others
                 // skip them. So the token may not start where lexing it here would.

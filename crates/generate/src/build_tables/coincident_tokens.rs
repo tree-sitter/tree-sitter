@@ -8,9 +8,6 @@ use crate::{
 };
 
 pub struct CoincidentTokenIndex {
-    /// Flat bitset for fast [`contains()`](Self::contains) checks. Indexed as `a * n + b`
-    /// (both `(a,b)` and `(b,a)` bits are set, so no min/max normalization needed).
-    contains_bits: Vec<u64>,
     /// Flat biset for fast [`Self::all_coincident_states_have_word`] checks.
     /// Bit `(a, b)` is set iff tokens `a` and `b` are coincident in some parse state
     /// where the grammar's word token is _not_ a valid lookahead. Allows for fast
@@ -20,6 +17,7 @@ pub struct CoincidentTokenIndex {
     /// Row `a` spans `[a * row_words .. (a+1) * row_words]`.
     /// Bit `b` is set iff tokens `a` and `b` are coincident in some parse state.
     pub(crate) row_bits: Vec<u64>,
+    row_words: usize,
     n: usize,
 }
 
@@ -34,7 +32,7 @@ impl<'a> CoincidentTokenIndex {
         let row_words = n.div_ceil(64);
         let mut result = Self {
             n,
-            contains_bits: vec![0u64; (n * n).div_ceil(64)],
+            row_words,
             without_word_bits: vec![0u64; (n * n).div_ceil(64)],
             row_bits: vec![0u64; n * row_words],
         };
@@ -45,19 +43,31 @@ impl<'a> CoincidentTokenIndex {
         // state with the same terminals was already recorded, with/without the word token.
         let mut recorded_with_word = FxHashSet::default();
         let mut recorded_without_word = FxHashSet::default();
+        let mut seen_lists = vec![0_u64; table.symbol_lists.len().div_ceil(64)];
         for state in &table.states {
+            {
+                let index = state.terminal_entries.symbols().index();
+                let word = &mut seen_lists[index / 64];
+                let mask = 1 << (index % 64);
+                let was_seen = *word & mask != 0;
+                *word |= mask;
+                if was_seen {
+                    continue;
+                }
+            }
             terminal_indices.clear();
             terminal_indices.extend(
                 state
                     .terminal_entries
-                    .keys()
+                    .keys(&table.symbol_lists)
+                    .iter()
                     .filter_map(|s| match s.view() {
                         SymbolView::Terminal(index) => Some(u32::from(index)),
                         _ => None,
                     }),
             );
-            terminal_indices.sort_unstable();
-            let has_word = word_token.is_some_and(|w| state.terminal_entries.contains_key(w));
+            let has_word = word_token
+                .is_some_and(|w| state.terminal_entries.contains_key(&table.symbol_lists, w));
             let recorded = if has_word {
                 &mut recorded_with_word
             } else {
@@ -70,17 +80,12 @@ impl<'a> CoincidentTokenIndex {
             for (i, &a) in terminal_indices.iter().enumerate() {
                 for &b in &terminal_indices[i..] {
                     let (a, b) = (a as usize, b as usize);
-                    // Set both (a,b) and (b,a) bits so `contains()` needs
-                    // no min/max normalization.
-                    let ab = a * n + b;
-                    let ba = b * n + a;
-                    result.contains_bits[ab / 64] |= 1u64 << (ab % 64);
-                    result.contains_bits[ba / 64] |= 1u64 << (ba % 64);
                     if !has_word {
+                        let ab = a * n + b;
+                        let ba = b * n + a;
                         result.without_word_bits[ab / 64] |= 1u64 << (ab % 64);
                         result.without_word_bits[ba / 64] |= 1u64 << (ba % 64);
                     }
-                    // Also populate the word-aligned row bitsets.
                     result.row_bits[a * row_words + b / 64] |= 1u64 << (b % 64);
                     result.row_bits[b * row_words + a / 64] |= 1u64 << (a % 64);
                 }
@@ -97,8 +102,9 @@ impl<'a> CoincidentTokenIndex {
 
     #[must_use]
     pub fn contains(&self, a: TerminalIndex, b: TerminalIndex) -> bool {
-        let bit_index = usize::from(a) * self.n + usize::from(b);
-        self.contains_bits[bit_index / 64] & (1u64 << (bit_index % 64)) != 0
+        let b = usize::from(b);
+        let word = usize::from(a) * self.row_words + b / 64;
+        self.row_bits[word] & (1u64 << (b % 64)) != 0
     }
 }
 
