@@ -1221,7 +1221,7 @@ impl Generator {
         for (i, state) in self.parse_table.states.iter().enumerate() {
             add_whitespace!(self);
             add!(self, "[{i}] = {{");
-            if state.is_end_of_non_terminal_extra() {
+            if state.is_end_of_non_terminal_extra(&self.parse_table.symbol_lists) {
                 add!(self, "(TSStateId)(-1),");
             } else {
                 add!(self, ".lex_state = {}", state.lex_state_id);
@@ -1370,7 +1370,7 @@ impl Generator {
             // internally represented as a hash map.
             terminal_entries.clear();
             nonterminal_entries.clear();
-            terminal_entries.extend(state.terminal_entries.iter());
+            terminal_entries.extend(state.terminal_entries.iter(&self.parse_table.symbol_lists));
             nonterminal_entries.extend(state.nonterminal_entries.iter());
             terminal_entries.sort_unstable_by_key(|e| self.symbol_order.get(e.0));
             nonterminal_entries.sort_unstable_by_key(|k| k.0);
@@ -1422,7 +1422,8 @@ impl Generator {
                 symbols_by_value.clear();
 
                 terminal_entries.clear();
-                terminal_entries.extend(state.terminal_entries.iter());
+                terminal_entries
+                    .extend(state.terminal_entries.iter(&self.parse_table.symbol_lists));
                 terminal_entries.sort_unstable_by_key(|e| self.symbol_order.get(e.0));
 
                 // In a given parse state, many lookahead symbols have the same actions.

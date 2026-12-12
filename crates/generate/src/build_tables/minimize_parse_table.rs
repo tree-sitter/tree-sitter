@@ -16,7 +16,7 @@ use crate::{
     strpool::StrPool,
     tables::{
         ActionList, ActionListId, GotoAction, ParseAction, ParseState, ParseStateEntries,
-        ParseStateId, ParseTable,
+        ParseStateId, ParseTable, SymbolListPool, TerminalEntries,
     },
 };
 
@@ -232,15 +232,22 @@ impl TakeableTokens {
     }
 
     /// Writes the tokens that can be added to `state`, or that it has, to `set`.
-    fn compute(&self, minimizer: &Minimizer, state: &ParseState, set: &mut [u64]) {
+    fn compute(
+        &self,
+        minimizer: &Minimizer,
+        symbol_lists: &SymbolListPool,
+        state: &ParseState,
+        set: &mut [u64],
+    ) {
         let indexer = minimizer.indexer;
         let words = self.words as usize;
         // Collect the tokens that can't be added, then flip.
         set.copy_from_slice(&self.unconditional);
         for index in state
             .terminal_entries
+            .keys(symbol_lists)
             .iter()
-            .filter_map(|(sym, _)| sym.terminal_index().map(usize::from))
+            .filter_map(|sym| sym.terminal_index().map(usize::from))
         {
             let start = index * words;
             let row = &self.blocked_by_terminal[start..start + words];
@@ -257,7 +264,7 @@ impl TakeableTokens {
         for word in set.iter_mut() {
             *word = !*word;
         }
-        for (symbol, _) in state.terminal_entries.iter() {
+        for symbol in state.terminal_entries.keys(symbol_lists) {
             TokenSets::set_bit(set, indexer.index(*symbol));
         }
         // Clear the bits past the last token.
@@ -267,13 +274,8 @@ impl TakeableTokens {
         }
     }
 
-    /// Why `token` can't be added to a group whose terminal entries are `entries`, for logging.
-    fn conflict(
-        &self,
-        minimizer: &Minimizer,
-        token: Symbol,
-        entries: &[(Symbol, ActionListId)],
-    ) -> Conflict {
+    /// Why `token` can't be added to a group with these `symbols`.
+    fn conflict(&self, minimizer: &Minimizer, token: Symbol, symbols: &[Symbol]) -> Conflict {
         let position = minimizer.indexer.index(token);
         match token.view() {
             SymbolView::EndOfNonTerminalExtra => return Conflict::EndOfNonTerminalExtra,
@@ -284,9 +286,9 @@ impl TakeableTokens {
             _ => {}
         }
         let words = self.words as usize;
-        entries
+        symbols
             .iter()
-            .filter_map(|(symbol, _)| symbol.terminal_index().map(usize::from))
+            .filter_map(|symbol| symbol.terminal_index().map(usize::from))
             .find(|&index| {
                 TokenSets::has_bit(
                     &self.blocked_by_terminal[index * words..(index + 1) * words],
@@ -322,6 +324,8 @@ struct WordSetIds {
 ///   [`StateMerger::reserved_ids`]).
 struct StateMerger<'m, 'a> {
     minimizer: &'m Minimizer<'a>,
+    /// The parse table's terminal entry symbols, taken out with the states.
+    symbol_lists: &'m mut SymbolListPool,
     /// The parse table's states, taken out of it while merging. A root's entries are its
     /// group's: the entries of all of its states, sorted by symbol. A state whose group has
     /// merged into another has no entries left.
@@ -377,7 +381,11 @@ struct StateMerger<'m, 'a> {
 }
 
 impl<'m, 'a> StateMerger<'m, 'a> {
-    fn new(minimizer: &'m Minimizer<'a>, states: &'m mut Vec<ParseState>) -> Self {
+    fn new(
+        minimizer: &'m Minimizer<'a>,
+        states: &'m mut Vec<ParseState>,
+        symbol_lists: &'m mut SymbolListPool,
+    ) -> Self {
         let takeable = TakeableTokens::new(minimizer);
         let mut sets = TokenSets::new(takeable.words);
         // States with the same tokens and reserved words can take the same tokens.
@@ -392,17 +400,12 @@ impl<'m, 'a> StateMerger<'m, 'a> {
         let all_words = sets.intern(&vec![u64::MAX; sets.words as usize]);
         let hash_tokens = |state: &ParseState| {
             let mut hasher = FxHasher::default();
-            for symbol in state.terminal_entries.keys() {
-                symbol.hash(&mut hasher);
-            }
+            state.terminal_entries.symbols().hash(&mut hasher);
             state.reserved_words.hash(&mut hasher);
             hasher.finish()
         };
         let same_tokens = |state: &ParseState, other: &ParseState| {
-            state
-                .terminal_entries
-                .keys()
-                .eq(other.terminal_entries.keys())
+            state.terminal_entries.symbols() == other.terminal_entries.symbols()
                 && state.reserved_words == other.reserved_words
         };
         let state_count = states.len();
@@ -418,10 +421,10 @@ impl<'m, 'a> StateMerger<'m, 'a> {
             }) {
                 ids
             } else {
-                takeable.compute(minimizer, state, &mut set);
+                takeable.compute(minimizer, symbol_lists, state, &mut set);
                 let takeable_id = sets.intern(&set);
                 tokens.fill(0);
-                for (symbol, _) in state.terminal_entries.iter() {
+                for symbol in state.terminal_entries.keys(symbol_lists) {
                     TokenSets::set_bit(&mut tokens, minimizer.indexer.index(*symbol));
                 }
                 let token_id = sets.intern(&tokens);
@@ -430,7 +433,10 @@ impl<'m, 'a> StateMerger<'m, 'a> {
                     for word in state.reserved_words.iter() {
                         TokenSets::set_bit(&mut set, minimizer.indexer.index(word));
                     }
-                    let allowed = if state.terminal_entries.contains_key(word_token) {
+                    let allowed = if state
+                        .terminal_entries
+                        .contains_key(symbol_lists, word_token)
+                    {
                         let allowed = set.iter().zip(&tokens).map(|(word, token)| word | token);
                         sets.intern(&allowed.collect::<Vec<_>>())
                     } else {
@@ -460,6 +466,7 @@ impl<'m, 'a> StateMerger<'m, 'a> {
 
         Self {
             minimizer,
+            symbol_lists,
             states,
             parents: (0..state_count as ParseStateId).collect(),
             takeable_ids,
@@ -601,8 +608,8 @@ impl<'m, 'a> StateMerger<'m, 'a> {
     }
 
     /// The terminal entries of the group of `root`.
-    fn terminal_entries(&self, root: ParseStateId) -> &[(Symbol, ActionListId)] {
-        self.states[root as usize].terminal_entries.as_slice()
+    fn terminal_entries(&self, root: ParseStateId) -> &TerminalEntries {
+        &self.states[root as usize].terminal_entries
     }
 
     /// The non-terminal entries of the group of `root`.
@@ -713,12 +720,11 @@ impl<'m, 'a> StateMerger<'m, 'a> {
                 reserved.copy_from_slice(self.sets.get(word_ids.reserved));
                 allowed.copy_from_slice(self.sets.get(word_ids.allowed));
             }
+            // Collect the new terminal entries from every member of the group.
+            terminal_scratch.clear();
             let mut other = self.tentative_next[root as usize];
             while other != root {
                 let other_tokens = self.sets.get(self.token_ids[other as usize]);
-                // The group's terminal entries are its tokens, so the entries the other group adds
-                // are those of the tokens only it has.
-                terminal_scratch.clear();
                 let other_entries = self.terminal_entries(other);
                 for (index, (&word, &other_word)) in tokens.iter().zip(other_tokens).enumerate() {
                     let mut bits = other_word & !word;
@@ -728,12 +734,12 @@ impl<'m, 'a> StateMerger<'m, 'a> {
                         let symbol = self.minimizer.indexer.symbol(position);
                         // INVARIANT: the other group has an entry for each of its tokens.
                         let entry = other_entries
-                            .binary_search_by_key(&symbol, |&(symbol, _)| symbol)
+                            .keys(self.symbol_lists)
+                            .binary_search(&symbol)
                             .unwrap();
-                        terminal_scratch.push(other_entries[entry]);
+                        terminal_scratch.push((symbol, other_entries.ids()[entry]));
                     }
                 }
-                terminal_entries.insert_sorted(&terminal_scratch);
                 nonterminal_entries
                     .merge_sorted(self.nonterminal_entries(other), &mut nonterminal_scratch);
                 let other_takeable = self.sets.get(self.takeable_ids[other as usize]);
@@ -755,12 +761,14 @@ impl<'m, 'a> StateMerger<'m, 'a> {
                 }
                 // Nothing reads the entries of a state whose group has merged into another.
                 let other_state = &mut self.states[other as usize];
-                other_state.terminal_entries = ParseStateEntries::default();
+                other_state.terminal_entries = TerminalEntries::default();
                 other_state.nonterminal_entries = ParseStateEntries::default();
                 self.parents[other as usize] = root;
 
                 other = self.tentative_next[other as usize];
             }
+            terminal_scratch.sort_unstable_by_key(|&(symbol, _)| symbol);
+            terminal_entries.insert_sorted(self.symbol_lists, &terminal_scratch);
             // Each tentative group is committed once, at its root.
             self.tentative_next[root as usize] = root;
             let root_state = &mut self.states[root as usize];
@@ -813,20 +821,32 @@ impl<'m, 'a> StateMerger<'m, 'a> {
         // The tokens they share must have the same actions.
         let entries1 = self.terminal_entries(root1);
         let entries2 = self.terminal_entries(root2);
-        let (mut i, mut j) = (0, 0);
-        while let (Some(&(symbol1, id1)), Some(&(symbol2, id2))) =
-            (entries1.get(i), entries2.get(j))
-        {
-            match symbol1.cmp(&symbol2) {
-                Ordering::Less => i += 1,
-                Ordering::Greater => j += 1,
-                Ordering::Equal => {
-                    if let Some(conflict) = self.action_lists_conflict(id1, id2, pending) {
-                        self.log_conflict(root1, root2, symbol1, conflict);
-                        return Compatibility::Costly;
+        let (ids1, ids2) = (entries1.ids(), entries2.ids());
+        let symbols1 = entries1.keys(self.symbol_lists);
+        if entries1.symbols() == entries2.symbols() {
+            for (i, (&id1, &id2)) in ids1.iter().zip(ids2).enumerate() {
+                if let Some(conflict) = self.action_lists_conflict(id1, id2, pending) {
+                    self.log_conflict(root1, root2, symbols1[i], conflict);
+                    return Compatibility::Costly;
+                }
+            }
+        } else {
+            let symbols2 = entries2.keys(self.symbol_lists);
+            let (mut i, mut j) = (0, 0);
+            while let (Some(&symbol1), Some(&symbol2)) = (symbols1.get(i), symbols2.get(j)) {
+                match symbol1.cmp(&symbol2) {
+                    Ordering::Less => i += 1,
+                    Ordering::Greater => j += 1,
+                    Ordering::Equal => {
+                        if let Some(conflict) =
+                            self.action_lists_conflict(ids1[i], ids2[j], pending)
+                        {
+                            self.log_conflict(root1, root2, symbol1, conflict);
+                            return Compatibility::Costly;
+                        }
+                        i += 1;
+                        j += 1;
                     }
-                    i += 1;
-                    j += 1;
                 }
             }
         }
@@ -916,13 +936,14 @@ impl<'m, 'a> StateMerger<'m, 'a> {
         let indexer = self.minimizer.indexer;
         for (root, other) in [(root1, root2), (root2, root1)] {
             let takeable = self.takeable_ids[other as usize];
-            if let Some(&(token, _)) = self
+            if let Some(&token) = self
                 .terminal_entries(root)
+                .keys(self.symbol_lists)
                 .iter()
-                .find(|(symbol, _)| !self.sets.contains(takeable, indexer.index(*symbol)))
+                .find(|symbol| !self.sets.contains(takeable, indexer.index(**symbol)))
             {
-                let entries = self.terminal_entries(other);
-                let conflict = self.takeable.conflict(self.minimizer, token, entries);
+                let symbols = self.terminal_entries(other).keys(self.symbol_lists);
+                let conflict = self.takeable.conflict(self.minimizer, token, symbols);
                 self.log_conflict_cold(root1, root2, token, conflict);
                 return;
             }
@@ -1075,7 +1096,7 @@ impl Minimizer<'_> {
             }
             let mut only_unit_reductions = true;
             let mut unit_reduction_symbol = None;
-            for (_, id) in state.terminal_entries.iter() {
+            for id in state.terminal_entries.ids() {
                 for action in self.parse_table.action_lists.get(*id) {
                     match action {
                         ParseAction::ShiftExtra => continue,
@@ -1145,9 +1166,8 @@ impl Minimizer<'_> {
                     )
                 });
 
-                for i in 0..state.terminal_entries.len() {
-                    let old_id = state.terminal_entries.get_index(i).unwrap().1;
-                    let mut actions = ActionList::from_slice(action_lists.get(*old_id));
+                for id in state.terminal_entries.ids_mut() {
+                    let mut actions = ActionList::from_slice(action_lists.get(*id));
                     let mut changed = false;
                     for action in &mut *actions {
                         // A Shift onto a unit-reduction state (one whose only action reduces a
@@ -1166,8 +1186,7 @@ impl Minimizer<'_> {
                     }
                     if changed {
                         let index = action_lists.intern(&mut action_list_ids, actions);
-                        *state.terminal_entries.get_index_mut(i).unwrap().1 =
-                            ActionListId::new(index, old_id.reusable());
+                        *id = ActionListId::new(index, id.reusable());
                     }
                 }
             }
@@ -1176,9 +1195,11 @@ impl Minimizer<'_> {
 
     fn merge_compatible_states(&mut self) {
         let mut states = mem::take(&mut self.parse_table.states);
+        let mut symbol_lists = mem::take(&mut self.parse_table.symbol_lists);
         let (state_ids_by_group_id, group_ids_by_state_id) =
-            StateMerger::new(self, &mut states).merge();
+            StateMerger::new(self, &mut states, &mut symbol_lists).merge();
         self.parse_table.states = states;
+        self.parse_table.symbol_lists = symbol_lists;
 
         // The runtime needs the error and start states to hold ids 0 and 1. `merge`
         // numbers groups by their lowest state, and neither of the two shares its core.
@@ -1198,7 +1219,10 @@ impl Minimizer<'_> {
                     .insert_all(&other_parse_state.reserved_words);
             }
             if state_ids.len() > 1 {
-                for &symbol in parse_state.terminal_entries.keys() {
+                for &symbol in parse_state
+                    .terminal_entries
+                    .keys(&self.parse_table.symbol_lists)
+                {
                     parse_state.reserved_words.remove(symbol);
                 }
             }

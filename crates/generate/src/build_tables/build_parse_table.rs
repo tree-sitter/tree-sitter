@@ -30,7 +30,7 @@ use crate::{
     tables::{
         ActionList, ActionListId, ActionListPool, FieldLocation, GotoAction, NonterminalEntries,
         ParseAction, ParseState, ParseStateId, ParseTable, ParseTableEntry, ProductionInfo,
-        ProductionInfoId, TerminalEntries,
+        ProductionInfoId, SymbolListPool, TerminalEntries,
     },
 };
 
@@ -404,6 +404,8 @@ struct ParseTableBuilder<'a> {
     /// Scratch for `add_actions`: The terminal entries of the state it's working on. They are
     /// interned into the table once the state is complete.
     terminal_entries: TerminalEntryScratch,
+    /// Scratch for `add_actions`: the current state's terminal symbols.
+    symbol_scratch: Vec<Symbol>,
     /// Scratch for `add_actions`: The successor item sets of the state currently being built.
     successor_sets: SuccessorSets<'a>,
     /// Scratch for `add_actions`: The reductions on each lookahead of the state currently being
@@ -622,6 +624,7 @@ impl<'a> ParseTableBuilder<'a> {
                 states: Vec::new(),
                 action_lists: ActionListPool::default(),
                 symbols: Vec::new(),
+                symbol_lists: SymbolListPool::default(),
                 external_lex_states: Vec::new(),
                 production_infos: Vec::new(),
                 max_aliased_production_length: 1,
@@ -629,6 +632,7 @@ impl<'a> ParseTableBuilder<'a> {
             action_list_ids: FxHashMap::default(),
             str_pool,
             terminal_entries: TerminalEntryScratch::new(symbol_indexer),
+            symbol_scratch: Vec::new(),
             successor_sets: SuccessorSets::new(symbol_indexer),
             reduction_infos: ReductionInfos::new(symbol_indexer),
         }
@@ -1119,22 +1123,21 @@ impl<'a> ParseTableBuilder<'a> {
             }
         }
 
-        // Every state stays in the table until minimization, so store its terminal entries as
-        // interned action lists, with no spare capacity, and give back the capacity its
-        // non-terminal map grew into.
-        state
-            .terminal_entries
-            .reserve_exact(self.terminal_entries.len());
-        let (action_lists, action_list_ids) = (
+        // Each state stores its action IDs and shares its symbol list with other states.
+        let mut ids = Vec::with_capacity(self.terminal_entries.len());
+        self.symbol_scratch.clear();
+        let (action_lists, action_list_ids, symbol_scratch) = (
             &mut self.parse_table.action_lists,
             &mut self.action_list_ids,
+            &mut self.symbol_scratch,
         );
         self.terminal_entries.drain(|symbol, entry| {
             let index = action_lists.intern(action_list_ids, entry.actions);
-            state
-                .terminal_entries
-                .push(symbol, ActionListId::new(index, entry.reusable));
+            symbol_scratch.push(symbol);
+            ids.push(ActionListId::new(index, entry.reusable));
         });
+        let symbols = self.parse_table.symbol_lists.intern(&self.symbol_scratch);
+        state.terminal_entries = TerminalEntries::new(symbols, ids);
         state.nonterminal_entries.shrink_to_fit();
 
         Ok(())

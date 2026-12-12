@@ -45,19 +45,32 @@ impl<'a> CoincidentTokenIndex {
         // state with the same terminals was already recorded, with/without the word token.
         let mut recorded_with_word = FxHashSet::default();
         let mut recorded_without_word = FxHashSet::default();
+        let mut seen_lists = vec![0_u64; table.symbol_lists.len().div_ceil(64)];
         for state in &table.states {
+            {
+                let index = state.terminal_entries.symbols().index();
+                let word = &mut seen_lists[index / 64];
+                let mask = 1 << (index % 64);
+                let was_seen = *word & mask != 0;
+                *word |= mask;
+                if was_seen {
+                    continue;
+                }
+            }
             terminal_indices.clear();
             terminal_indices.extend(
                 state
                     .terminal_entries
-                    .keys()
+                    .keys(&table.symbol_lists)
+                    .iter()
                     .filter_map(|s| match s.view() {
                         SymbolView::Terminal(index) => Some(u32::from(index)),
                         _ => None,
                     }),
             );
             terminal_indices.sort_unstable();
-            let has_word = word_token.is_some_and(|w| state.terminal_entries.contains_key(w));
+            let has_word = word_token
+                .is_some_and(|w| state.terminal_entries.contains_key(&table.symbol_lists, w));
             let recorded = if has_word {
                 &mut recorded_with_word
             } else {
