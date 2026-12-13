@@ -2144,7 +2144,6 @@ dependencies = [
  "bindgen",
  "cc",
  "regex",
- "serde_json",
  "streaming-iterator",
  "tree-sitter-language",
  "wasmtime-c-api-impl",
