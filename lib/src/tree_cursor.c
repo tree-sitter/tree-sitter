@@ -593,29 +593,15 @@ uint32_t ts_tree_cursor_current_depth(const TSTreeCursor *_self) {
 
 TSNode ts_tree_cursor_parent_node(const TSTreeCursor *_self) {
   const TreeCursor *self = (const TreeCursor *)_self;
-  for (int64_t i = (int64_t)self->stack.size - 2; i >= 0; i--) {
-    TreeCursorEntry *entry = array_get(&self->stack, i);
-    bool is_visible = true;
-    TSSymbol alias_symbol = 0;
-    if (i > 0) {
-      TreeCursorEntry *parent_entry = array_get(&self->stack, i - 1);
-      alias_symbol = ts_language_alias_at(
-        self->tree->language,
-        parent_entry->subtree->ptr->production_id,
-        entry->structural_child_index
-      );
-      is_visible = (alias_symbol != 0) || ts_subtree_visible(*entry->subtree);
-    }
-    if (is_visible) {
-      return ts_node_new(
-        self->tree,
-        entry->subtree,
-        entry->position,
-        alias_symbol
-      );
+  if (self->stack.size < 2) return ts_node_new(NULL, NULL, length_zero(), 0);
+  for (uint32_t i = self->stack.size - 2; i > 0; i--) {
+    const TreeCursorEntry *entry = array_get(&self->stack, i);
+    TSSymbol alias = ts_tree_cursor_entry_alias(entry);
+    if (alias || ts_subtree_visible(*entry->subtree)) {
+      return ts_node_new(self->tree, entry->subtree, entry->position, alias);
     }
   }
-  return ts_node_new(NULL, NULL, length_zero(), 0);
+  return ts_tree_cursor_node(self, 0);
 }
 
 TSFieldId ts_tree_cursor_current_field_id(const TSTreeCursor *_self) {

@@ -6517,6 +6517,57 @@ function foo() {
 }
 
 #[test]
+fn test_query_wildcard_parent_capture_of_aliased_start_node() {
+    let language = get_language("python");
+    let mut parser = Parser::new();
+    parser.set_language(&language).unwrap();
+    let source = "with f as x: pass";
+    let tree = parser.parse(source, None).unwrap();
+    let target = tree
+        .root_node()
+        .named_descendant_for_byte_range(10, 11)
+        .unwrap()
+        .parent()
+        .unwrap();
+    assert_eq!(target.kind(), "as_pattern_target");
+
+    // The wildcard matches the node the query starts from, so the capture is that node.
+    let query = Query::new(&language, "(_ (identifier)) @parent").unwrap();
+    let mut cursor = QueryCursor::new();
+    let mut matches = cursor.matches(&query, target, source.as_bytes());
+    let mut kinds = Vec::new();
+    while let Some(m) = matches.next() {
+        kinds.extend(m.captures().iter().map(|c| c.node.kind()));
+    }
+    assert_eq!(kinds, ["as_pattern_target"]);
+}
+
+#[test]
+fn test_query_wildcard_parent_capture_of_extra() {
+    let language = get_language("rust");
+    let mut parser = Parser::new();
+    parser.set_language(&language).unwrap();
+    let source = "fn f() { a. // c\n b; }";
+    let tree = parser.parse(source, None).unwrap();
+    let comment = tree
+        .root_node()
+        .named_descendant_for_byte_range(12, 16)
+        .unwrap();
+    assert_eq!(comment.kind(), "line_comment");
+    assert_eq!(comment.parent().unwrap().kind(), "field_expression");
+
+    // Extras take no alias, even right before an aliased child such as this `field_identifier`.
+    let query = Query::new(&language, r#"(_ "//") @parent"#).unwrap();
+    let mut cursor = QueryCursor::new();
+    let mut matches = cursor.matches(&query, tree.root_node(), source.as_bytes());
+    let mut kinds = Vec::new();
+    while let Some(m) = matches.next() {
+        kinds.extend(m.captures().iter().map(|c| c.node.kind()));
+    }
+    assert_eq!(kinds, ["line_comment"]);
+}
+
+#[test]
 fn test_unfinished_captures_are_not_definite_with_pending_anchors() {
     let language = get_language("javascript");
     let mut parser = Parser::new();
