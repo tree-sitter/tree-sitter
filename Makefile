@@ -1,4 +1,4 @@
-VERSION := 0.27.2
+VERSION := 0.27.3
 DESCRIPTION := An incremental parsing system for programming tools
 HOMEPAGE_URL := https://tree-sitter.github.io/tree-sitter/
 

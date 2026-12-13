@@ -17,7 +17,7 @@
       eachSystem = lib.genAttrs systems;
       pkgsFor = inputs.nixpkgs.legacyPackages;
 
-      version = "0.27.1";
+      version = "0.27.3";
 
       fs = lib.fileset;
       src = fs.toSource {
