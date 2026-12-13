@@ -2138,7 +2138,7 @@ checksum = "35ce68ad442924d0ecb5b35745e9f6c4acff2825ebb76cfccafacef9eed5315f"
 
 [[package]]
 name = "tree-sitter"
-version = "0.27.2"
+version = "0.27.3"
 dependencies = [
  "bindgen",
  "cc",
@@ -2150,7 +2150,7 @@ dependencies = [
 
 [[package]]
 name = "tree-sitter-cli"
-version = "0.27.2"
+version = "0.27.3"
 dependencies = [
  "ansi_colours",
  "anstyle",
@@ -2199,7 +2199,7 @@ dependencies = [
 
 [[package]]
 name = "tree-sitter-config"
-version = "0.27.2"
+version = "0.27.3"
 dependencies = [
  "etcetera",
  "log",
@@ -2210,7 +2210,7 @@ dependencies = [
 
 [[package]]
 name = "tree-sitter-generate"
-version = "0.27.2"
+version = "0.27.3"
 dependencies = [
  "bitflags",
  "dunce",
@@ -2232,7 +2232,7 @@ dependencies = [
 
 [[package]]
 name = "tree-sitter-highlight"
-version = "0.27.2"
+version = "0.27.3"
 dependencies = [
  "regex",
  "streaming-iterator",
@@ -2246,7 +2246,7 @@ version = "0.1.9"
 
 [[package]]
 name = "tree-sitter-loader"
-version = "0.27.2"
+version = "0.27.3"
 dependencies = [
  "cc",
  "etcetera",
@@ -2266,7 +2266,7 @@ dependencies = [
 
 [[package]]
 name = "tree-sitter-tags"
-version = "0.27.2"
+version = "0.27.3"
 dependencies = [
  "memchr",
  "regex",
