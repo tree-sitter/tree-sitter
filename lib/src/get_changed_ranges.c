@@ -137,6 +137,9 @@ void ts_range_edit(TSRange *range, const TSInputEdit *edit) {
   }
 }
 
+// Walks a tree for comparison, stopping at each visible node and, separately, at the padding before
+// it. Entries hold where their node's content starts, so in a node's padding the iterator spans
+// from the end of the previous node to that point.
 typedef struct {
   TreeCursor cursor;
   const TSLanguage *language;
@@ -151,12 +154,10 @@ static Iterator iterator_new(
   const TSLanguage *language
 ) {
   array_clear(&cursor->stack);
-  array_push(&cursor->stack, ((TreeCursorEntry) {
+  *ts_tree_cursor_push(cursor) = (TreeCursorEntry) {
     .subtree = tree,
-    .position = length_zero(),
-    .child_index = 0,
-    .structural_child_index = 0,
-  }));
+    .position = ts_subtree_padding(*tree),
+  };
   return (Iterator) {
     .cursor = *cursor,
     .language = language,
@@ -170,81 +171,36 @@ static bool iterator_done(Iterator *self) {
   return self->cursor.stack.size == 0;
 }
 
-static Length iterator_start_position(Iterator *self) {
-  TreeCursorEntry entry = *array_back(&self->cursor.stack);
-  if (self->in_padding) {
-    return entry.position;
-  } else {
-    return length_add(entry.position, ts_subtree_padding(*entry.subtree));
-  }
-}
-
 static Length iterator_end_position(Iterator *self) {
-  TreeCursorEntry entry = *array_back(&self->cursor.stack);
-  Length result = length_add(entry.position, ts_subtree_padding(*entry.subtree));
-  if (self->in_padding) {
-    return result;
-  } else {
-    return length_add(result, ts_subtree_size(*entry.subtree));
-  }
+  const TreeCursorEntry *entry = array_back(&self->cursor.stack);
+  if (self->in_padding) return entry->position;
+  return length_add(entry->position, ts_subtree_size(*entry->subtree));
 }
 
 static uint32_t iterator_start_byte(const Iterator *self) {
   const TreeCursorEntry *entry = array_back(&self->cursor.stack);
   uint32_t result = entry->position.bytes;
-  if (!self->in_padding) result += ts_subtree_padding(*entry->subtree).bytes;
+  if (self->in_padding) result -= ts_subtree_padding(*entry->subtree).bytes;
   return result;
 }
 
 static uint32_t iterator_end_byte(const Iterator *self) {
   const TreeCursorEntry *entry = array_back(&self->cursor.stack);
-  uint32_t result = entry->position.bytes + ts_subtree_padding(*entry->subtree).bytes;
+  uint32_t result = entry->position.bytes;
   if (!self->in_padding) result += ts_subtree_size(*entry->subtree).bytes;
   return result;
 }
 
 static bool iterator_tree_is_visible(const Iterator *self) {
-  TreeCursorEntry entry = *array_back(&self->cursor.stack);
-  if (ts_subtree_visible(*entry.subtree)) return true;
-  if (self->cursor.stack.size > 1) {
-    Subtree parent = *array_get(&self->cursor.stack, self->cursor.stack.size - 2)->subtree;
-    return ts_language_alias_at(
-      self->language,
-      parent.ptr->production_id,
-      entry.structural_child_index
-    ) != 0;
-  }
-  return false;
+  return ts_tree_cursor_entry_is_visible(array_back(&self->cursor.stack));
 }
 
-static void iterator_get_visible_state(
-  const Iterator *self,
-  Subtree *tree,
-  TSSymbol *alias_symbol,
-  uint32_t *start_byte
-) {
-  int64_t i = (int64_t)self->cursor.stack.size - 1;
-
+// The innermost visible entry that holds the iterator's span.
+static const TreeCursorEntry *iterator_visible_entry(const Iterator *self) {
+  uint32_t i = self->cursor.stack.size - 1;
   if (self->in_padding) i--;
-
-  for (; i >= 0; i--) {
-    TreeCursorEntry entry = *array_get(&self->cursor.stack, i);
-
-    if (i > 0) {
-      const Subtree *parent = array_get(&self->cursor.stack, i - 1)->subtree;
-      *alias_symbol = ts_language_alias_at(
-        self->language,
-        parent->ptr->production_id,
-        entry.structural_child_index
-      );
-    }
-
-    if (ts_subtree_visible(*entry.subtree) || *alias_symbol) {
-      *tree = *entry.subtree;
-      *start_byte = entry.position.bytes;
-      break;
-    }
-  }
+  while (!ts_tree_cursor_entry_is_visible(array_get(&self->cursor.stack, i))) i--;
+  return array_get(&self->cursor.stack, i);
 }
 
 static void iterator_ascend(Iterator *self) {
@@ -256,48 +212,29 @@ static void iterator_ascend(Iterator *self) {
 
 static bool iterator_descend(Iterator *self, uint32_t goal_position) {
   if (self->in_padding) return false;
-
-  bool did_descend = false;
-  do {
-    did_descend = false;
-    TreeCursorEntry entry = *array_back(&self->cursor.stack);
-    Length position = entry.position;
-    uint32_t structural_child_index = 0;
-    for (uint32_t i = 0, n = ts_subtree_child_count(*entry.subtree); i < n; i++) {
-      const Subtree *child = &ts_subtree_children(*entry.subtree)[i];
-      Length child_left = length_add(position, ts_subtree_padding(*child));
-      Length child_right = length_add(child_left, ts_subtree_size(*child));
-
-      if (child_right.bytes > goal_position) {
-        array_push(&self->cursor.stack, ((TreeCursorEntry) {
-          .subtree = child,
-          .position = position,
-          .child_index = i,
-          .structural_child_index = structural_child_index,
-        }));
-
-        if (iterator_tree_is_visible(self)) {
-          if (child_left.bytes > goal_position) {
-            self->in_padding = true;
-          } else {
-            self->visible_depth++;
-          }
-          return true;
-        }
-
-        did_descend = true;
-        break;
-      }
-
-      position = child_right;
-      if (!ts_subtree_extra(*child)) structural_child_index++;
-      if (ts_subtree_has_external_tokens(*child)) {
-        self->prev_external_subtree = *child;
+  for (;;) {
+    TreeCursorEntry *entry = ts_tree_cursor_push(&self->cursor);
+    bool has_entry = ts_tree_cursor_first_entry(self->language, entry - 1, entry);
+    for (; has_entry; has_entry = ts_tree_cursor_next_entry(entry)) {
+      if (entry->position.bytes + ts_subtree_size(*entry->subtree).bytes > goal_position) break;
+      if (ts_subtree_has_external_tokens(*entry->subtree)) {
+        self->prev_external_subtree = *entry->subtree;
       }
     }
-  } while (did_descend);
+    if (!has_entry) {
+      self->cursor.stack.size--;
+      return false;
+    }
 
-  return false;
+    if (iterator_tree_is_visible(self)) {
+      if (entry->position.bytes > goal_position) {
+        self->in_padding = true;
+      } else {
+        self->visible_depth++;
+      }
+      return true;
+    }
+  }
 }
 
 static void iterator_advance(Iterator *self) {
@@ -313,29 +250,18 @@ static void iterator_advance(Iterator *self) {
 
   for (;;) {
     if (iterator_tree_is_visible(self)) self->visible_depth--;
-    TreeCursorEntry entry = array_pop(&self->cursor.stack);
-    if (iterator_done(self)) return;
-
-    const Subtree *parent = array_back(&self->cursor.stack)->subtree;
-    uint32_t child_index = entry.child_index + 1;
-    if (ts_subtree_has_external_tokens(*entry.subtree)) {
-      self->prev_external_subtree = *entry.subtree;
+    if (self->cursor.stack.size == 1) {
+      self->cursor.stack.size = 0;
+      return;
     }
-    if (ts_subtree_child_count(*parent) > child_index) {
-      Length position = length_add(entry.position, ts_subtree_total_size(*entry.subtree));
-      uint32_t structural_child_index = entry.structural_child_index;
-      if (!ts_subtree_extra(*entry.subtree)) structural_child_index++;
-      const Subtree *next_child = &ts_subtree_children(*parent)[child_index];
 
-      array_push(&self->cursor.stack, ((TreeCursorEntry) {
-        .subtree = next_child,
-        .position = position,
-        .child_index = child_index,
-        .structural_child_index = structural_child_index,
-      }));
-
+    TreeCursorEntry *entry = array_back(&self->cursor.stack);
+    if (ts_subtree_has_external_tokens(*entry->subtree)) {
+      self->prev_external_subtree = *entry->subtree;
+    }
+    if (ts_tree_cursor_next_entry(entry)) {
       if (iterator_tree_is_visible(self)) {
-        if (ts_subtree_padding(*next_child).bytes > 0) {
+        if (ts_subtree_padding(*entry->subtree).bytes > 0) {
           self->in_padding = true;
         } else {
           self->visible_depth++;
@@ -345,6 +271,7 @@ static void iterator_advance(Iterator *self) {
       }
       break;
     }
+    self->cursor.stack.size--;
   }
 }
 
@@ -365,21 +292,20 @@ static IteratorComparison iterator_compare(
   Iterator *old_iter,
   Iterator *new_iter
 ) {
-  Subtree old_tree = NULL_SUBTREE;
-  Subtree new_tree = NULL_SUBTREE;
-  uint32_t old_start = 0;
-  uint32_t new_start = 0;
-  TSSymbol old_alias_symbol = 0;
-  TSSymbol new_alias_symbol = 0;
-  iterator_get_visible_state(old_iter, &old_tree, &old_alias_symbol, &old_start);
-  iterator_get_visible_state(new_iter, &new_tree, &new_alias_symbol, &new_start);
+  const TreeCursorEntry *old_entry = iterator_visible_entry(old_iter);
+  const TreeCursorEntry *new_entry = iterator_visible_entry(new_iter);
+  Subtree old_tree = *old_entry->subtree;
+  Subtree new_tree = *new_entry->subtree;
   TSSymbol old_symbol = ts_subtree_symbol(old_tree);
   TSSymbol new_symbol = ts_subtree_symbol(new_tree);
 
-  if (!old_tree.ptr && !new_tree.ptr) return IteratorMatches;
-  if (!old_tree.ptr || !new_tree.ptr) return IteratorDiffers;
-  if (old_alias_symbol != new_alias_symbol || old_symbol != new_symbol) return IteratorDiffers;
+  if (
+    ts_tree_cursor_entry_alias(old_entry) != ts_tree_cursor_entry_alias(new_entry) ||
+    old_symbol != new_symbol
+  ) return IteratorDiffers;
 
+  uint32_t old_start = old_entry->position.bytes - ts_subtree_padding(old_tree).bytes;
+  uint32_t new_start = new_entry->position.bytes - ts_subtree_padding(new_tree).bytes;
   uint32_t old_size = ts_subtree_size(old_tree).bytes;
   uint32_t new_size = ts_subtree_size(new_tree).bytes;
   TSStateId old_state = ts_subtree_parse_state(old_tree);
@@ -420,15 +346,13 @@ static IteratorComparison iterator_compare(
 #ifdef DEBUG_GET_CHANGED_RANGES
 static inline void iterator_print_state(Iterator *self) {
   TreeCursorEntry entry = *array_back(&self->cursor.stack);
-  TSPoint start = iterator_start_position(self).extent;
-  TSPoint end = iterator_end_position(self).extent;
   const char *name = ts_language_symbol_name(self->language, ts_subtree_symbol(*entry.subtree));
   printf(
-    "(%-25s %s\t depth:%u [%u, %u] - [%u, %u])",
+    "(%-25s %s\t depth:%u [%u - %u])",
     name, self->in_padding ? "(p)" : "   ",
     self->visible_depth,
-    start.row, start.column,
-    end.row, end.column
+    iterator_start_byte(self),
+    iterator_end_byte(self)
   );
 }
 #endif
@@ -447,8 +371,8 @@ uint32_t ts_subtree_get_changed_ranges(
 
   uint32_t included_range_difference_index = 0;
 
-  Length position = iterator_start_position(&old_iter);
-  Length next_position = iterator_start_position(&new_iter);
+  Length position = ts_subtree_padding(*old_tree);
+  Length next_position = ts_subtree_padding(*new_tree);
   if (position.bytes < next_position.bytes) {
     ts_range_array_add(&results, position, next_position);
     position = next_position;

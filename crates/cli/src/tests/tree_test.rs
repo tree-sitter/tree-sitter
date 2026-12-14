@@ -819,6 +819,40 @@ fn test_get_changed_ranges() {
     }
 }
 
+#[test]
+fn test_get_changed_ranges_with_extra_before_aliased_child() {
+    let mut parser = Parser::new();
+    parser.set_language(&get_language("javascript")).unwrap();
+    let mut source_code = b"({n'n was already und:\nr}".to_vec();
+    let mut tree = parser.parse(&source_code, None).unwrap();
+    assert_eq!(
+        tree.root_node().to_sexp(),
+        "(program (ERROR (object (ERROR (identifier) (string_fragment)) (shorthand_property_identifier))))"
+    );
+
+    // The inner ERROR is an extra, followed by an aliased child that the edit turns into a pair.
+    // An extra has no alias, so the bytes before the edit keep their nodes.
+    let edit = Edit {
+        position: index_of(&source_code, "n was"),
+        deleted_length: "n was already un".len(),
+        inserted_text: Vec::new(),
+    };
+    let ranges = get_changed_ranges(&mut parser, &mut tree, &mut source_code, &edit);
+    assert_eq!(
+        tree.root_node().to_sexp(),
+        "(program (ERROR (object (ERROR (identifier)) (pair key: (property_identifier) value: (identifier)))))"
+    );
+    assert_eq!(
+        ranges,
+        vec![Range {
+            start_byte: 4,
+            end_byte: 8,
+            start_point: Point::new(0, 4),
+            end_point: Point::new(1, 1),
+        }]
+    );
+}
+
 // NOTE: Because it involves error recovery, this test is sensitive to parse table layout and error
 // recovery mechanics. Debug carefully.
 #[test]
