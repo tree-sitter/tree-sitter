@@ -87,15 +87,21 @@ static inline uint16_t ts_language_lookup(
   if (state >= self->large_state_count) {
     uint32_t index = self->small_parse_table_map[state - self->large_state_count];
     const uint16_t *data = &self->small_parse_table[index];
-    uint16_t group_count = *(data++);
-    for (uint32_t i = 0; i < group_count; i++) {
-      uint16_t section_value = *(data++);
-      uint16_t symbol_count = *(data++);
-      for (uint32_t j = 0; j < symbol_count; j++) {
+    uint32_t groups_left = *(data++);
+    uint32_t symbols_left = 0;
+    uint16_t section_value = 0;
+    for (;;) {
+      if (symbols_left == 0) {
+        if (groups_left == 0) return 0;
+        groups_left--;
+        section_value = data[0];
+        symbols_left = data[1];
+        data += 2;
+      } else {
         if (*(data++) == symbol) return section_value;
+        symbols_left--;
       }
     }
-    return 0;
   } else {
     return self->parse_table[state * self->symbol_count + symbol];
   }
