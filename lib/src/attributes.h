@@ -22,4 +22,13 @@
 #define TS_UNLIKELY(x) (x)
 #endif
 
+#if defined(__has_attribute)
+#if __has_attribute(uninitialized)
+#define TS_UNINITIALIZED __attribute__((uninitialized))
+#endif
+#endif
+#ifndef TS_UNINITIALIZED
+#define TS_UNINITIALIZED
+#endif
+
 #endif // TREE_SITTER_ATTRIBUTES_H_
