@@ -163,28 +163,29 @@ static void ts_lexer_goto(Lexer *self, Length position) {
 
   self->current_position = position;
 
-  // Move to the first valid position at or after the given position.
-  bool found_included_range = false;
-  for (uint32_t i = 0; i < self->included_range_count; i++) {
-    TSRange *included_range = &self->included_ranges[i];
-    if (
-      included_range->end_byte > self->current_position.bytes &&
-      included_range->end_byte > included_range->start_byte
-    ) {
-      if (included_range->start_byte >= self->current_position.bytes) {
-        self->current_position = (Length) {
-          .extent = included_range->start_point,
-          .bytes = included_range->start_byte,
-        };
-      }
-
-      self->current_included_range_index = i;
-      found_included_range = true;
-      break;
-    }
+  // Move to the first valid position at or after the given position. The ranges are sorted and do
+  // not overlap, so their ends never decrease, and the first range that ends after the position is
+  // found by bisection. Empty ranges are skipped.
+  uint32_t index = 0, end = self->included_range_count;
+  while (index < end) {
+    uint32_t middle = index + (end - index) / 2;
+    if (self->included_ranges[middle].end_byte > self->current_position.bytes) end = middle;
+    else index = middle + 1;
   }
+  while (
+    index < self->included_range_count &&
+    self->included_ranges[index].end_byte == self->included_ranges[index].start_byte
+  ) index++;
 
-  if (found_included_range) {
+  if (index < self->included_range_count) {
+    TSRange *included_range = &self->included_ranges[index];
+    if (included_range->start_byte >= self->current_position.bytes) {
+      self->current_position = (Length) {
+        .extent = included_range->start_point,
+        .bytes = included_range->start_byte,
+      };
+    }
+    self->current_included_range_index = index;
     // If the current position is outside of the current chunk of text,
     // then clear out the current chunk of text.
     if (self->chunk && (
