@@ -360,6 +360,22 @@ fn test_next_sibling_of_zero_width_node() {
 }
 
 #[test]
+fn test_next_sibling_before_zero_width_node() {
+    let mut parser = Parser::new();
+    parser.set_language(&get_language("python")).unwrap();
+    let tree = parser.parse("def dupa(foo):", None).unwrap();
+
+    let function = tree.root_node().child(0).unwrap();
+    let colon = function.child(3).unwrap();
+    let block = function.child(4).unwrap();
+    assert_eq!(colon.kind(), ":");
+    assert_eq!((block.kind(), block.byte_range()), ("block", 14..14));
+
+    assert_eq!(colon.next_sibling(), Some(block));
+    assert_eq!(colon.next_named_sibling(), Some(block));
+}
+
+#[test]
 fn test_first_child_for_offset() {
     let mut parser = Parser::new();
     parser.set_language(&get_language("javascript")).unwrap();
@@ -411,6 +427,19 @@ fn test_first_named_child_for_offset_after_anonymous_children() {
     let body_node = for_node.child_by_field_name("body").unwrap();
     assert_eq!(body_node.kind(), "expression_statement");
     assert_eq!(for_node.first_named_child_for_byte(0), Some(body_node));
+}
+
+#[test]
+fn test_first_named_child_for_offset_through_nested_hidden_nodes() {
+    let mut parser = Parser::new();
+    parser.set_language(&get_language("c")).unwrap();
+    let tree = parser.parse("unsigned long long int x;", None).unwrap();
+    let specifier = tree.root_node().child(0).unwrap().child(0).unwrap();
+    assert_eq!(specifier.kind(), "sized_type_specifier");
+
+    // The modifiers sit in nested hidden repetitions, and the named child is after them.
+    let int = specifier.first_named_child_for_byte(0).unwrap();
+    assert_eq!((int.kind(), int.byte_range()), ("primitive_type", 19..22));
 }
 
 #[test]
@@ -687,6 +716,25 @@ fn test_node_named_child_with_aliases_and_extras() {
     assert_eq!(root.named_child(2).unwrap().kind(), "B");
     assert_eq!(root.named_child(3).unwrap().kind(), "comment");
     assert_eq!(root.named_child(4).unwrap().kind(), "C");
+}
+
+#[test]
+fn test_node_named_child_skips_children_of_anonymous_nodes() {
+    let mut parser = Parser::new();
+    parser.set_language(&get_language("python")).unwrap();
+    let tree = parser.parse("a not $ in b", None).unwrap();
+    let comparison = tree.root_node().child(0).unwrap().child(0).unwrap();
+    assert_eq!(comparison.kind(), "comparison_operator");
+
+    // Error recovery puts an ERROR inside the anonymous `not in` node.
+    let not_in = comparison.child(1).unwrap();
+    assert_eq!(not_in.kind(), "not in");
+    assert!(not_in.named_child(0).unwrap().is_error());
+
+    let b = comparison.child(2).unwrap();
+    assert_eq!(comparison.named_child_count(), 2);
+    assert_eq!(comparison.named_child(1), Some(b));
+    assert_eq!(comparison.first_named_child_for_byte(6), Some(b));
 }
 
 #[test]

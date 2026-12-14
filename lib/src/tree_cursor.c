@@ -69,27 +69,22 @@ static bool ts_tree_cursor__previous_entry(const TreeCursorEntry *parent, TreeCu
 }
 
 TS_COLD void ts_tree_cursor_grow(TreeCursor *self) {
-  array_reserve(&self->stack, self->stack.capacity ? 2 * self->stack.capacity : 8);
-}
-
-// The field that `parent`'s production gives `entry`, one of its children, if any.
-static TSFieldId ts_tree_cursor__own_field(
-  const TSLanguage *language,
-  const TreeCursorEntry *parent,
-  const TreeCursorEntry *entry
-) {
-  const TSFieldMapEntry *map, *map_end;
-  ts_language_field_map(language, parent->subtree->ptr->production_id, &map, &map_end);
-  for (; map < map_end; map++) {
-    if (!map->inherited && map->child_index == entry->structural_child_index) return map->field_id;
+  uint32_t capacity = self->stack.capacity ? 2 * self->stack.capacity : 8;
+  if (self->stack_is_borrowed) {
+    TreeCursorEntry *contents = ts_malloc(capacity * sizeof(TreeCursorEntry));
+    memcpy(contents, self->stack.contents, self->stack.size * sizeof(TreeCursorEntry));
+    self->stack.contents = contents;
+    self->stack_is_borrowed = false;
+  } else {
+    self->stack.contents = ts_realloc(self->stack.contents, capacity * sizeof(TreeCursorEntry));
   }
-  return 0;
+  self->stack.capacity = capacity;
 }
 
 // The field of `entry`, a child of the stack entry at `parent_index`: the innermost field that a
 // production gives it or one of its hidden ancestors. A visible ancestor or an extra ends the
 // search.
-static TSFieldId ts_tree_cursor__resolve_field(
+TSFieldId ts_tree_cursor_resolve_field(
   const TreeCursor *self,
   const TreeCursorEntry *entry,
   uint32_t parent_index
@@ -97,7 +92,7 @@ static TSFieldId ts_tree_cursor__resolve_field(
   for (;;) {
     if (ts_subtree_extra(*entry->subtree)) return 0;
     const TreeCursorEntry *parent = array_get(&self->stack, parent_index);
-    TSFieldId field_id = ts_tree_cursor__own_field(self->tree->language, parent, entry);
+    TSFieldId field_id = ts_tree_cursor_entry_field(self->tree->language, *parent->subtree, entry);
     if (field_id || ts_tree_cursor_is_visible(self, parent_index)) return field_id;
     entry = parent;
     parent_index--;
@@ -106,67 +101,7 @@ static TSFieldId ts_tree_cursor__resolve_field(
 
 TSFieldId ts_tree_cursor_field_id(const TreeCursor *self, uint32_t index) {
   if (index == 0) return 0;
-  return ts_tree_cursor__resolve_field(self, array_get(&self->stack, index), index - 1);
-}
-
-// Searching
-
-typedef enum {
-  TreeCursorSkip,
-  TreeCursorSkipRest,
-  TreeCursorDescend,
-  TreeCursorMatch,
-} TreeCursorDecision;
-
-// Copies an entry field by field, so that one held in registers is stored without a temporary.
-static inline void ts_tree_cursor__store(TreeCursorEntry *slot, const TreeCursorEntry *entry) {
-  slot->subtree = entry->subtree;
-  slot->alias_sequence = entry->alias_sequence;
-  slot->position.extent.row = entry->position.extent.row;
-  slot->position.extent.column = entry->position.extent.column;
-  slot->position.bytes = entry->position.bytes;
-  slot->child_index = entry->child_index;
-  slot->sibling_count = entry->sibling_count;
-  slot->structural_child_index = entry->structural_child_index;
-  slot->descendant_index = entry->descendant_index;
-}
-
-// Visits the descendants of the cursor's current node in order, entering the ones that `decide`
-// descends into. On a match, leaves the cursor there and returns true. Otherwise, leaves the
-// cursor unchanged.
-static inline TS_ALWAYS_INLINE bool ts_tree_cursor__find(
-  TreeCursor *self,
-  TreeCursorDecision (*decide)(const TreeCursor *, TreeCursorEntry *, void *),
-  void *payload
-) {
-  const TSLanguage *language = self->tree->language;
-  uint32_t initial_size = self->stack.size;
-  TreeCursorEntry entry;
-  bool has_entry = ts_tree_cursor_first_entry(language, array_back(&self->stack), &entry);
-  for (;;) {
-    if (has_entry) {
-      switch (decide(self, &entry, payload)) {
-        case TreeCursorMatch:
-          ts_tree_cursor__store(ts_tree_cursor_push(self), &entry);
-          return true;
-        case TreeCursorDescend: {
-          TreeCursorEntry child;
-          has_entry = ts_tree_cursor_first_entry(language, &entry, &child);
-          ts_tree_cursor__store(ts_tree_cursor_push(self), &entry);
-          entry = child;
-          continue;
-        }
-        case TreeCursorSkip:
-          has_entry = ts_tree_cursor_next_entry(&entry);
-          continue;
-        case TreeCursorSkipRest:
-          break;
-      }
-    }
-    if (self->stack.size == initial_size) return false;
-    entry = array_pop(&self->stack);
-    has_entry = ts_tree_cursor_next_entry(&entry);
-  }
+  return ts_tree_cursor_resolve_field(self, array_get(&self->stack, index), index - 1);
 }
 
 // TSTreeCursor - lifecycle
@@ -190,6 +125,10 @@ void ts_tree_cursor_init(TreeCursor *self, TSNode node) {
   ts_tree_cursor_entry_for_node(ts_tree_cursor_push(self), node);
 }
 
+void ts_tree_cursor_release(TreeCursor *self) {
+  if (!self->stack_is_borrowed) array_delete(&self->stack);
+}
+
 void ts_tree_cursor_delete(TSTreeCursor *_self) {
   TreeCursor *self = (TreeCursor *)_self;
   array_delete(&self->stack);
@@ -199,6 +138,7 @@ void ts_tree_cursor_delete(TSTreeCursor *_self) {
 
 TreeCursorStep ts_tree_cursor_goto_first_child_internal(TSTreeCursor *_self) {
   TreeCursor *self = (TreeCursor *)_self;
+  if (ts_subtree_child_count(*array_back(&self->stack)->subtree) == 0) return TreeCursorStepNone;
   uint32_t descendant_index =
     array_back(&self->stack)->descendant_index + ts_tree_cursor_is_visible(self, self->stack.size - 1);
   TreeCursorEntry *entry = ts_tree_cursor_push(self);
@@ -307,8 +247,12 @@ static inline int64_t ts_tree_cursor_goto_first_child_for_byte_and_point(
     .descendant_index =
       array_back(&self->stack)->descendant_index + ts_tree_cursor_is_visible(self, self->stack.size - 1),
   };
-  bool found = ts_tree_cursor__find(self, ts_tree_cursor__decide_child_for_byte_and_point, &search);
-  return found ? (int64_t)search.visible_child_index : -1;
+  TreeCursorEntry match;
+  if (!ts_tree_cursor_find(
+    self, array_back(&self->stack), ts_tree_cursor__decide_child_for_byte_and_point, &search, &match
+  )) return -1;
+  ts_tree_cursor_store(ts_tree_cursor_push(self), &match);
+  return search.visible_child_index;
 }
 
 int64_t ts_tree_cursor_goto_first_child_for_byte(TSTreeCursor *self, uint32_t goal_byte) {
