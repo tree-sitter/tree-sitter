@@ -275,10 +275,17 @@ pub fn test_language_corpus(
                 let actual_output =
                     render_test_output(&input, &tree3, test.cst, test.has_fields).unwrap();
 
-                if actual_output != test.output {
-                    println!("Incorrect parse for {test_name} - seed {seed}");
-                    DiffKey::print();
-                    println!("{}", TestDiff::new(&actual_output, &test.output));
+                let matched = actual_output == test.output;
+                if matched == test.fails {
+                    if test.fails {
+                        // The output matched, but the test is marked `:fails`.
+                        println!("Unexpected parse for {test_name} - seed {seed}");
+                        println!("{actual_output}");
+                    } else {
+                        println!("Incorrect parse for {test_name} - seed {seed}");
+                        DiffKey::print();
+                        println!("{}", TestDiff::new(&actual_output, &test.output));
+                    }
                     println!();
                     return false;
                 }

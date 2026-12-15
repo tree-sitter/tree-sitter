@@ -251,10 +251,17 @@ pub fn fuzz_language_corpus(
                 // Verify that the final tree matches the expectation from the corpus.
                 let actual_output = render_test_output(&input, &tree3, test.cst, test.has_fields).unwrap();
 
-                if actual_output != test.output && !test.error() {
-                    println!("Incorrect parse for {test_name} - seed {seed}");
-                    DiffKey::print();
-                    println!("{}", TestDiff::new(&actual_output, &test.output));
+                let matched = actual_output == test.output;
+                if matched == test.fails && !test.error() {
+                    if test.fails {
+                        // The output matched, but the test is marked `:fails`.
+                        println!("Unexpected parse for {test_name} - seed {seed}");
+                        println!("{actual_output}");
+                    } else {
+                        println!("Incorrect parse for {test_name} - seed {seed}");
+                        DiffKey::print();
+                        println!("{}", TestDiff::new(&actual_output, &test.output));
+                    }
                     println!();
                     return false;
                 }
@@ -300,6 +307,7 @@ pub struct FlattenedTest {
     pub output: String,
     pub languages: Vec<Box<str>>,
     pub expectation: TestExpectation,
+    pub fails: bool,
     pub has_fields: bool,
     pub cst: bool,
     pub template_delimiters: Option<(&'static str, &'static str)>,
@@ -337,8 +345,17 @@ impl FlattenedTest {
         let actual_output =
             render_test_output(&self.input, &tree, self.cst, self.has_fields).unwrap();
 
-        if actual_output == self.output {
+        let matched = actual_output == self.output;
+        if matched != self.fails {
+            // A passing test matched its expected output, or a `:fails` test did not,
+            // as expected.
             true
+        } else if self.fails {
+            // The output matched, but the test is marked `:fails`.
+            println!("Unexpected pass for initial parse of {display_name}");
+            println!("{actual_output}");
+            println!();
+            false
         } else {
             println!("Incorrect initial parse for {display_name}");
             DiffKey::print();
@@ -393,6 +410,7 @@ pub fn flatten_tests(
                     output,
                     languages: attributes.languages,
                     expectation: attributes.expectation,
+                    fails: attributes.fails,
                     has_fields,
                     cst: attributes.cst,
                     template_delimiters: None,

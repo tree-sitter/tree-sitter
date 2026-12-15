@@ -105,6 +105,9 @@ pub struct TestAttributes {
     pub platform: bool,
     pub fail_fast: bool,
     pub expectation: TestExpectation,
+    /// Whether the `:fails` attribute is set, inverting the test's outcome: it passes
+    /// if the actual output does *not* match the expected output, and fails if it does.
+    pub fails: bool,
     pub cst: bool,
     pub languages: Vec<Box<str>>,
 }
@@ -145,6 +148,7 @@ impl Default for TestAttributes {
             platform: true,
             fail_fast: false,
             expectation: TestExpectation::Pass,
+            fails: false,
             cst: false,
             languages: vec!["".into()],
         }
@@ -220,6 +224,16 @@ impl TestSummary {
             test_num: 1,
             ..Default::default()
         }
+    }
+
+    /// Parse rates vary from test run to test run. Provide a means to clear them so
+    /// equality assertions can be reliable.
+    #[cfg(test)]
+    fn clear_parse_rates(&mut self) {
+        for result in &mut self.parse_results.root_group {
+            result.clear_parse_rate();
+        }
+        self.parse_stats.total_duration = Duration::from_secs(0);
     }
 }
 
@@ -325,6 +339,31 @@ pub struct TestResult {
     pub info: TestInfo,
 }
 
+impl TestResult {
+    /// Parse rates vary from test run to test run. Provide a means to clear them so
+    /// equality assertions can be reliable.
+    #[cfg(test)]
+    fn clear_parse_rate(&mut self) {
+        match &mut self.info {
+            TestInfo::Group { children } => {
+                for child in children {
+                    child.clear_parse_rate();
+                }
+            }
+            TestInfo::ParseTest {
+                outcome: TestOutcome::Skipped | TestOutcome::Platform,
+                parse_rate,
+                ..
+            } => assert!(parse_rate.is_none()),
+            TestInfo::ParseTest { parse_rate, .. } => {
+                assert!(parse_rate.is_some());
+                *parse_rate = None;
+            }
+            TestInfo::AssertionTest { .. } => panic!("Unexpected test result"),
+        }
+    }
+}
+
 #[derive(Debug, Serialize)]
 #[cfg_attr(json_schema, derive(schemars::JsonSchema))]
 #[serde(untagged)]
@@ -376,6 +415,8 @@ pub enum TestOutcome {
     Failed,
     Updated,
     Skipped,
+    // A `:fails` test whose output did not match, as expected.
+    Xfail,
     Platform,
 
     // Highlight/Tag/Query outcomes
@@ -427,6 +468,7 @@ impl TestSummary {
                         TestOutcome::Failed => (AnsiColor::Red, "✗"),
                         TestOutcome::Updated => (AnsiColor::Blue, "✓"),
                         TestOutcome::Skipped => (AnsiColor::Yellow, "⌀"),
+                        TestOutcome::Xfail => (AnsiColor::Cyan, "✓"),
                         TestOutcome::Platform => (AnsiColor::Magenta, "⌀"),
                         _ => unreachable!(),
                     };
@@ -462,6 +504,28 @@ impl TestSummary {
                 }
                 TestInfo::AssertionTest { .. } => unreachable!(),
             }
+        }
+
+        // Expected failure count
+        let expected_failures = self
+            .parse_results
+            .iter()
+            .filter(|(_, result)| {
+                matches!(
+                    result.info,
+                    TestInfo::ParseTest {
+                        outcome: TestOutcome::Xfail,
+                        ..
+                    }
+                )
+            })
+            .count();
+        if expected_failures > 0 {
+            writeln!(
+                f,
+                "\n{expected_failures} expected failure{}",
+                if expected_failures == 1 { "" } else { "s" }
+            )?;
         }
 
         // Parse failure info
@@ -504,10 +568,20 @@ impl TestSummary {
                     actual,
                     expected,
                     is_cst,
+                    xfail,
                 },
             ) in self.parse_failures.iter().enumerate()
             {
-                if expected == "NO ERROR" {
+                if *xfail {
+                    writeln!(f, "\n  {}. {name}:\n", i + 1)?;
+                    if expected == "NO ERROR" {
+                        writeln!(f, "  Expected no ERROR node, but got:")?;
+                    } else {
+                        writeln!(f, "  Expected the test to fail, but it passed:")?;
+                    }
+                    let actual = format_output(actual, *is_cst, 2);
+                    writeln!(f, "  {}", paint(Some(AnsiColor::Red), actual))?;
+                } else if expected == "NO ERROR" {
                     writeln!(f, "\n  {}. {name}:\n", i + 1)?;
                     writeln!(f, "  Expected an ERROR node, but got:")?;
                     let actual = format_output(actual, *is_cst, 2);
@@ -718,6 +792,7 @@ pub struct TestFailure {
     actual: String,
     expected: String,
     is_cst: bool,
+    xfail: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -873,8 +948,18 @@ impl<'a> TestRunner<'a> {
         for language in &attributes.languages {
             let (tree, parse_rate) = self.parse(language, input)?;
             if attributes.error() {
-                if tree.root_node().has_error() {
-                    self.record(name, TestOutcome::Passed, parse_rate);
+                // `:fails` inverts the error assertion: the test passes when the tree
+                // contains no error.
+                if tree.root_node().has_error() != attributes.fails {
+                    self.record(
+                        name,
+                        if attributes.fails {
+                            TestOutcome::Xfail
+                        } else {
+                            TestOutcome::Passed
+                        },
+                        parse_rate,
+                    );
                     continue;
                 }
                 self.record(name, TestOutcome::Failed, parse_rate);
@@ -884,6 +969,7 @@ impl<'a> TestRunner<'a> {
                     actual,
                     expected: "NO ERROR".to_string(),
                     is_cst: attributes.cst,
+                    xfail: attributes.fails,
                 });
             } else {
                 let actual = render_test_output(
@@ -892,11 +978,25 @@ impl<'a> TestRunner<'a> {
                     attributes.cst,
                     self.opts.show_fields || has_fields,
                 )?;
-                if actual == output {
-                    self.record(name, TestOutcome::Passed, parse_rate);
+                if (actual == output) != attributes.fails {
+                    // The output agrees with the test's expectation: it matched for a
+                    // passing test, or did not match for a `:fails` test.
+                    self.record(
+                        name,
+                        if attributes.fails {
+                            TestOutcome::Xfail
+                        } else {
+                            TestOutcome::Passed
+                        },
+                        parse_rate,
+                    );
                     continue;
                 }
-                if !self.opts.update {
+                if attributes.fails {
+                    // An unexpected pass. The expected output already matches the
+                    // actual output, so `--update` has nothing to rewrite.
+                    self.record(name, TestOutcome::Failed, parse_rate);
+                } else if !self.opts.update {
                     self.record(name, TestOutcome::Failed, parse_rate);
                 } else if tree.root_node().has_error() {
                     // Keep the expected output: a tree with an error is not written back.
@@ -910,6 +1010,7 @@ impl<'a> TestRunner<'a> {
                     actual,
                     expected: output.to_string(),
                     is_cst: attributes.cst,
+                    xfail: attributes.fails,
                 });
             }
             if attributes.fail_fast {
@@ -960,7 +1061,7 @@ impl<'a> TestRunner<'a> {
     }
 
     fn record(&mut self, name: &str, outcome: TestOutcome, parse_rate: Option<(f64, f64)>) {
-        if outcome == TestOutcome::Passed {
+        if matches!(outcome, TestOutcome::Passed | TestOutcome::Xfail) {
             self.summary.parse_stats.successful_parses += 1;
         }
         self.summary.parse_results.add_case(TestResult {
@@ -1215,7 +1316,7 @@ fn known_attribute(token: &str) -> Option<&str> {
     let head = token.split('(').next().unwrap_or(token);
     matches!(
         head,
-        ":skip" | ":error" | ":fail-fast" | ":cst" | ":platform" | ":language"
+        ":skip" | ":error" | ":fails" | ":fail-fast" | ":cst" | ":platform" | ":language"
     )
     .then_some(head)
 }
@@ -1270,6 +1371,7 @@ fn parse_header(
     let mut seen_marker = false;
     let mut seen_skip = false;
     let mut seen_error = false;
+    let mut seen_fails = false;
     let (mut platform, mut fail_fast, mut cst, mut languages) = (None, false, false, vec![]);
     let mut attribute_error = None;
 
@@ -1299,7 +1401,7 @@ fn parse_header(
         seen_marker |= is_attribute;
         let attribute = trimmed.split('(').next().unwrap();
         match attribute {
-            ":skip" | ":fail-fast" | ":error" | ":cst" if attribute != trimmed => {
+            ":skip" | ":fail-fast" | ":error" | ":fails" | ":cst" if attribute != trimmed => {
                 attribute_error = Some(TestFileError::UnexpectedParameter {
                     line: line_num + 1,
                     attribute: attribute.to_string(),
@@ -1318,6 +1420,7 @@ fn parse_header(
             }
             ":fail-fast" => fail_fast = true,
             ":error" => seen_error = true,
+            ":fails" => seen_fails = true,
             ":language" => {
                 if let Some(lang) = attribute_parameter(trimmed, ":language") {
                     languages.push(lang.into());
@@ -1385,6 +1488,17 @@ fn parse_header(
         (false, true) => TestExpectation::Error,
     };
 
+    // `:skip` takes precedence over `:fails`.
+    let fails = if seen_skip && seen_fails {
+        warn!(
+            "Test '{}' specifies both `:skip` and `:fails`. The `:fails` attribute will be dropped.",
+            test_name.trim_end()
+        );
+        false
+    } else {
+        seen_fails
+    };
+
     // Build attributes string from the content between test name and closing delimiter.
     let name_and_markers: String = lines[start_line + 1..line_num].iter().copied().collect();
     let attributes_str = name_and_markers
@@ -1405,6 +1519,7 @@ fn parse_header(
             platform: platform.unwrap_or(true),
             fail_fast,
             expectation,
+            fails,
             cst,
             languages,
         },
@@ -2363,6 +2478,7 @@ a
                         platform: true,
                         fail_fast: false,
                         expectation: TestExpectation::Skip,
+                        fails: false,
                         cst: false,
                         languages: vec!["".into()]
                     },
@@ -2433,6 +2549,7 @@ Test with cst marker
                             platform: true,
                             fail_fast: true,
                             expectation: TestExpectation::Pass,
+                            fails: false,
                             cst: false,
                             languages: vec!["".into()]
                         },
@@ -2453,6 +2570,7 @@ Test with cst marker
                             platform: false,
                             fail_fast: false,
                             expectation: TestExpectation::Pass,
+                            fails: false,
                             cst: false,
                             languages: vec!["foo".into()]
                         },
@@ -2472,6 +2590,7 @@ Test with cst marker
                             platform: true,
                             fail_fast: false,
                             expectation: TestExpectation::Pass,
+                            fails: false,
                             cst: true,
                             languages: vec!["".into()]
                         },
@@ -2489,6 +2608,13 @@ Test with cst marker
                 TestFileError::UnexpectedParameter {
                     line: 3,
                     attribute: ":skip".to_string(),
+                },
+            ),
+            (
+                ":fails(linux)",
+                TestFileError::UnexpectedParameter {
+                    line: 3,
+                    attribute: ":fails".to_string(),
                 },
             ),
             (
@@ -2554,19 +2680,6 @@ Test with cst marker
         );
     }
 
-    fn clear_parse_rate(result: &mut TestResult) {
-        let test_case_info = &mut result.info;
-        match test_case_info {
-            TestInfo::ParseTest { parse_rate, .. } => {
-                assert!(parse_rate.is_some());
-                *parse_rate = None;
-            }
-            TestInfo::Group { .. } | TestInfo::AssertionTest { .. } => {
-                panic!("Unexpected test result")
-            }
-        }
-    }
-
     fn c_parser_and_language() -> (Parser, Language) {
         let mut parser = Parser::new();
         let language = get_language("c");
@@ -2619,10 +2732,7 @@ Test with cst marker
             .run(test_entry)
             .expect("Failed to run tests");
 
-        // parse rates will always be different, so we need to clear out these
-        // fields to reliably assert equality below
-        clear_parse_rate(&mut test_summary.parse_results.root_group[0]);
-        test_summary.parse_stats.total_duration = Duration::from_secs(0);
+        test_summary.clear_parse_rates();
 
         let json_results = serde_json::to_string(&test_summary).unwrap();
 
@@ -2744,26 +2854,7 @@ Test with cst marker
 
         // parse rates will always be different, so we need to clear out these
         // fields to reliably assert equality below
-        {
-            let test_group_1_info = &mut test_summary.parse_results.root_group[0].info;
-            match test_group_1_info {
-                TestInfo::Group { children, .. } => clear_parse_rate(&mut children[0]),
-                TestInfo::ParseTest { .. } | TestInfo::AssertionTest { .. } => {
-                    panic!("Unexpected test result");
-                }
-            }
-            let test_group_2_info = &mut test_summary.parse_results.root_group[1].info;
-            match test_group_2_info {
-                TestInfo::Group { children, .. } => {
-                    clear_parse_rate(&mut children[0]);
-                    clear_parse_rate(&mut children[1]);
-                }
-                TestInfo::ParseTest { .. } | TestInfo::AssertionTest { .. } => {
-                    panic!("Unexpected test result");
-                }
-            }
-            test_summary.parse_stats.total_duration = Duration::from_secs(0);
-        }
+        test_summary.clear_parse_rates();
 
         let json_results = serde_json::to_string(&test_summary).unwrap();
 
@@ -2806,6 +2897,7 @@ Test with cst marker
                   "actual": "(translation_unit (expression_statement (number_literal)))",
                   "expected": "(translation_unit (expression_statement (string_literal)))",
                   "is_cst": false,
+                  "xfail": false,
                 }
               ],
               "parse_stats": {
@@ -2882,12 +2974,7 @@ Test with cst marker
             .run(test_entry)
             .expect("Failed to run tests");
 
-        // parse rates will always be different, so we need to clear out these
-        // fields to reliably assert equality below
-        for result in &mut test_summary.parse_results.root_group {
-            clear_parse_rate(result);
-        }
-        test_summary.parse_stats.total_duration = Duration::from_secs(0);
+        test_summary.clear_parse_rates();
 
         let json_results = serde_json::to_string(&test_summary).unwrap();
 
@@ -2914,6 +3001,7 @@ Test with cst marker
                   "actual": "(translation_unit (expression_statement (number_literal)))",
                   "expected": "NO ERROR",
                   "is_cst": false,
+                  "xfail": false,
                 }
               ],
               "parse_stats": {
@@ -3029,12 +3117,7 @@ Test with cst marker
             .run(test_entry)
             .expect("Failed to run tests");
 
-        // parse rates will always be different, so we need to clear out these
-        // fields to reliably assert equality below
-        for result in &mut test_summary.parse_results.root_group {
-            clear_parse_rate(result);
-        }
-        test_summary.parse_stats.total_duration = Duration::from_secs(0);
+        test_summary.clear_parse_rates();
 
         let json_results = serde_json::to_string(&test_summary).unwrap();
 
@@ -3070,6 +3153,318 @@ Test with cst marker
               "query_results": []
             })
             .to_string()
+        );
+    }
+
+    #[test]
+    fn test_parse_test_content_with_fails_attribute() {
+        let entry = parse_test_content(
+            "the-filename".to_string(),
+            r"
+==================
+Expected failure
+:fails
+==================
+a
+---
+(b)
+
+==================
+Expected no error
+:error
+:fails
+==================
+a
+---
+(b)
+
+==================
+Skipped and fails
+:skip
+:fails
+==================
+a
+---
+(b)
+",
+            None,
+        )
+        .unwrap();
+
+        let TestEntry::Group { children, .. } = entry else {
+            unreachable!()
+        };
+        let attributes_of = |index: usize| match &children[index] {
+            TestEntry::Example { attributes, .. } => attributes.clone(),
+            TestEntry::Group { .. } => unreachable!(),
+        };
+
+        let attributes = attributes_of(0);
+        assert!(attributes.fails);
+        assert_eq!(attributes.expectation, TestExpectation::Pass);
+
+        let attributes = attributes_of(1);
+        assert!(attributes.fails);
+        assert_eq!(attributes.expectation, TestExpectation::Error);
+
+        // `:skip` takes precedence over `:fails`.
+        let attributes = attributes_of(2);
+        assert!(!attributes.fails);
+        assert_eq!(attributes.expectation, TestExpectation::Skip);
+    }
+
+    #[test]
+    fn run_tests_fails_attribute() {
+        let (mut parser, language) = c_parser_and_language();
+        let opts = c_test_options(&language);
+
+        let fails_test = |name: &str, output: &str| TestEntry::Example {
+            name: name.to_string(),
+            input: b"1;\n".to_vec(),
+            output: output.to_string(),
+            header_delim_len: 25,
+            divider_delim_len: 3,
+            has_fields: false,
+            attributes_str: ":fails".to_string(),
+            attributes: TestAttributes {
+                fails: true,
+                ..Default::default()
+            },
+        };
+
+        let test_entry = TestEntry::Group {
+            name: "corpus".to_string(),
+            file_path: None,
+            suffix: None,
+            children: vec![
+                // The output does not match, so the `:fails` test passes.
+                fails_test(
+                    "C Test 1",
+                    "(translation_unit (expression_statement (string_literal)))",
+                ),
+                // The output matches, so the `:fails` test fails unexpectedly.
+                fails_test(
+                    "C Test 2",
+                    "(translation_unit (expression_statement (number_literal)))",
+                ),
+            ],
+        };
+
+        let mut test_summary = TestSummary::new(TestStats::All, false, false);
+        TestRunner::new(&mut parser, &opts, &mut test_summary)
+            .run(test_entry)
+            .expect("Failed to run tests");
+
+        test_summary.clear_parse_rates();
+
+        let json_results = serde_json::to_string(&test_summary).unwrap();
+
+        assert_eq!(
+            json_results,
+            json!({
+              "parse_results": [
+                {
+                  "name": "C Test 1",
+                  "outcome": "Xfail",
+                  "parse_rate": null,
+                  "test_num": 1
+                },
+                {
+                  "name": "C Test 2",
+                  "outcome": "Failed",
+                  "parse_rate": null,
+                  "test_num": 2
+                }
+              ],
+              "parse_failures": [
+                {
+                  "name": "C Test 2",
+                  "actual": "(translation_unit (expression_statement (number_literal)))",
+                  "expected": "(translation_unit (expression_statement (number_literal)))",
+                  "is_cst": false,
+                  "xfail": true,
+                }
+              ],
+              "parse_stats": {
+                "successful_parses": 1,
+                "total_parses": 2,
+                "total_bytes": 6,
+                "total_duration": {
+                  "secs": 0,
+                  "nanos": 0,
+                }
+              },
+              "highlight_results": [],
+              "tag_results": [],
+              "query_results": []
+            })
+            .to_string()
+        );
+    }
+
+    #[test]
+    fn run_tests_fails_with_error_attribute() {
+        let (mut parser, language) = c_parser_and_language();
+        let opts = c_test_options(&language);
+
+        let error_fails = TestAttributes {
+            expectation: TestExpectation::Error,
+            fails: true,
+            ..Default::default()
+        };
+        let test_entry = TestEntry::Group {
+            name: "corpus".to_string(),
+            file_path: None,
+            suffix: None,
+            children: vec![
+                // The tree has an error, so the inverted assertion fails.
+                TestEntry::Example {
+                    name: "C Test 1".to_string(),
+                    input: b"1\n".to_vec(),
+                    output: String::new(),
+                    header_delim_len: 25,
+                    divider_delim_len: 3,
+                    has_fields: false,
+                    attributes_str: String::new(),
+                    attributes: error_fails.clone(),
+                },
+                // The tree has no error, so the test passes.
+                TestEntry::Example {
+                    name: "C Test 2".to_string(),
+                    input: b"1;\n".to_vec(),
+                    output: String::new(),
+                    header_delim_len: 25,
+                    divider_delim_len: 3,
+                    has_fields: false,
+                    attributes_str: String::new(),
+                    attributes: error_fails,
+                },
+            ],
+        };
+
+        let mut test_summary = TestSummary::new(TestStats::All, false, false);
+        TestRunner::new(&mut parser, &opts, &mut test_summary)
+            .run(test_entry)
+            .expect("Failed to run tests");
+
+        test_summary.clear_parse_rates();
+
+        let json_results = serde_json::to_string(&test_summary).unwrap();
+
+        assert_eq!(
+            json_results,
+            json!({
+              "parse_results": [
+                {
+                  "name": "C Test 1",
+                  "outcome": "Failed",
+                  "parse_rate": null,
+                  "test_num": 1
+                },
+                {
+                  "name": "C Test 2",
+                  "outcome": "Xfail",
+                  "parse_rate": null,
+                  "test_num": 2
+                }
+              ],
+              "parse_failures": [
+                {
+                  "name": "C Test 1",
+                  "actual": "(translation_unit (expression_statement (number_literal) (MISSING \";\")))",
+                  "expected": "NO ERROR",
+                  "is_cst": false,
+                  "xfail": true,
+                }
+              ],
+              "parse_stats": {
+                "successful_parses": 1,
+                "total_parses": 2,
+                "total_bytes": 5,
+                "total_duration": {
+                  "secs": 0,
+                  "nanos": 0,
+                }
+              },
+              "highlight_results": [],
+              "tag_results": [],
+              "query_results": []
+            })
+            .to_string()
+        );
+    }
+
+    #[test]
+    fn run_tests_update_keeps_fails_output() {
+        let (mut parser, language) = c_parser_and_language();
+        let mut opts = c_test_options(&language);
+        opts.update = true;
+
+        let mut test_summary = TestSummary::new(TestStats::All, false, false);
+        let mut runner = TestRunner::new(&mut parser, &opts, &mut test_summary);
+
+        let fails_test = |name: &str, output: &str| TestEntry::Example {
+            name: name.to_string(),
+            input: b"1;\n".to_vec(),
+            output: output.to_string(),
+            header_delim_len: 25,
+            divider_delim_len: 3,
+            has_fields: false,
+            attributes_str: ":fails".to_string(),
+            attributes: TestAttributes {
+                fails: true,
+                ..Default::default()
+            },
+        };
+
+        // The expected output is kept even though the actual output differs.
+        assert_eq!(
+            runner
+                .run_entry(
+                    fails_test(
+                        "Expected failure",
+                        "(translation_unit (expression_statement (string_literal)))",
+                    ),
+                    None,
+                )
+                .unwrap(),
+            (
+                ControlFlow::Continue(()),
+                Some(TestCorrection {
+                    name: "Expected failure".to_string(),
+                    input: "1;\n".to_string(),
+                    output: "(translation_unit\n  (expression_statement\n    (string_literal)))"
+                        .to_string(),
+                    attributes_str: ":fails".to_string(),
+                    header_delim_len: 25,
+                    divider_delim_len: 3,
+                })
+            )
+        );
+
+        // The expected output is kept even though the test unexpectedly passed.
+        assert_eq!(
+            runner
+                .run_entry(
+                    fails_test(
+                        "Unexpected pass",
+                        "(translation_unit (expression_statement (number_literal)))",
+                    ),
+                    None,
+                )
+                .unwrap(),
+            (
+                ControlFlow::Continue(()),
+                Some(TestCorrection {
+                    name: "Unexpected pass".to_string(),
+                    input: "1;\n".to_string(),
+                    output: "(translation_unit\n  (expression_statement\n    (number_literal)))"
+                        .to_string(),
+                    attributes_str: ":fails".to_string(),
+                    header_delim_len: 25,
+                    divider_delim_len: 3,
+                })
+            )
         );
     }
 }
