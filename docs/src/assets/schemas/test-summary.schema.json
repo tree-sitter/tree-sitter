@@ -125,6 +125,7 @@
             "Failed",
             "Updated",
             "Skipped",
+            "Xfail",
             "Platform"
           ]
         },
@@ -186,13 +187,17 @@
         },
         "is_cst": {
           "type": "boolean"
+        },
+        "xfail": {
+          "type": "boolean"
         }
       },
       "required": [
         "name",
         "actual",
         "expected",
-        "is_cst"
+        "is_cst",
+        "xfail"
       ]
     },
     "Stats": {

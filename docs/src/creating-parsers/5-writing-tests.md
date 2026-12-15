@@ -128,6 +128,9 @@ The following attributes are available:
 This CST matches the format given by `parse --cst`.
 * `:error` — This attribute will assert that the parse tree contains an error. It's useful to just validate that a certain
 input is invalid without displaying the whole parse tree, as such you should omit the parse tree below the `---` line.
+* `:fails` — This attribute marks the test as an expected failure, inverting its result: the test passes if the actual
+output does *not* match the expected output, and fails if it does. When combined with `:error`, the test passes if the parse
+tree contains no error. The `--update` flag will not rewrite the expected output of a test marked with `:fails`.
 * `:fail-fast` — This attribute will stop the testing of additional cases if the test marked with this attribute fails.
 * `:language(LANG)` — This attribute will run the tests using the parser for the specified language. This is useful for
 multi-parser repos, such as XML and DTD, or Typescript and TSX. The default parser used will always be the first entry in
@@ -169,6 +172,21 @@ Test that expects an error, and will fail fast if there's no parse error
 int main ( {}
 
 ------------------------------------------------------------------------
+
+=======================================
+Test that is expected to fail
+:fails
+=======================================
+
+int main ( {}
+
+---------------------------------------
+
+(source_file
+  (function_declaration
+    (identifier)
+    (parameter_list)
+    (compound_statement)))
 
 =================================================
 Test that will parse with both Typescript and TSX
