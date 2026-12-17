@@ -2208,6 +2208,54 @@ fn test_parsing_error_starting_at_an_included_range_start() {
 }
 
 #[test]
+fn test_parsing_with_reused_parser_after_included_ranges_change() {
+    let mut parser = Parser::new();
+    parser.set_language(&get_language("javascript")).unwrap();
+
+    // First parse leaves the lexer at byte 3 with row 3, column 0.
+    parser
+        .set_included_ranges(&[Range {
+            start_byte: 3,
+            end_byte: 7,
+            start_point: Point::new(3, 0),
+            end_point: Point::new(3, 4),
+        }])
+        .unwrap();
+    let _ = parser.parse("\n\n\nabc;", None).unwrap();
+
+    // Build an old tree on a different text where byte 3 is at row 0, column 3.
+    let mut other_parser = Parser::new();
+    other_parser
+        .set_language(&get_language("javascript"))
+        .unwrap();
+    let mut old_tree = other_parser.parse("abc + 1;", None).unwrap();
+    old_tree.edit(&InputEdit {
+        start_byte: 4,
+        old_end_byte: 7,
+        new_end_byte: 7,
+        start_position: Point::new(0, 4),
+        old_end_position: Point::new(0, 7),
+        new_end_position: Point::new(0, 7),
+    });
+
+    // Clear the included ranges and reparse with the reused parser. Reusing `abc` leaves the
+    // parser at byte 3, where the lexer must not keep row 3 from the previous parse.
+    parser.set_included_ranges(&[]).unwrap();
+    let tree = parser.parse("abc * 2;", Some(&old_tree)).unwrap();
+    assert_eq!(
+        tree.root_node().to_sexp(),
+        "(program (expression_statement (binary_expression left: (identifier) right: (number))))"
+    );
+    let expr = tree.root_node().child(0).unwrap().child(0).unwrap();
+    let op = expr.child(1).unwrap();
+    let right = expr.child(2).unwrap();
+    assert_eq!(op.start_position(), Point::new(0, 4));
+    assert_eq!(op.end_position(), Point::new(0, 5));
+    assert_eq!(right.start_position(), Point::new(0, 6));
+    assert_eq!(right.end_position(), Point::new(0, 7));
+}
+
+#[test]
 fn test_parsing_with_a_newly_excluded_range() {
     let mut source_code = String::from("<div><span><%= something %></span></div>");
 
