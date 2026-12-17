@@ -588,6 +588,7 @@ static Subtree ts_parser__lex(
   int32_t first_error_character = 0;
   Length error_start_position = length_zero();
   Length error_end_position = length_zero();
+  Length error_token_end_position = length_zero();
   uint32_t lookahead_end_byte = 0;
   uint32_t external_scanner_state_len = 0;
   bool external_scanner_state_changed = false;
@@ -610,7 +611,7 @@ static Subtree ts_parser__lex(
       found_token = ts_parser__external_scanner_scan(self, lex_mode.external_lex_state);
       called_get_column |= self->lexer.did_get_column;
       if (self->has_scanner_error) return NULL_SUBTREE;
-      ts_lexer_finish(&self->lexer, start_position, &lookahead_end_byte);
+      ts_lexer_finish(&self->lexer, &lookahead_end_byte);
 
       if (found_token) {
         external_scanner_state_len = ts_parser__external_scanner_serialize(self);
@@ -663,7 +664,7 @@ static Subtree ts_parser__lex(
     );
     ts_lexer_start(&self->lexer);
     found_token = ts_parser__call_main_lex_fn(self, lex_mode);
-    ts_lexer_finish(&self->lexer, start_position, &lookahead_end_byte);
+    ts_lexer_finish(&self->lexer, &lookahead_end_byte);
 
     // Avoid infinite loops caused by internal tokens that can match the empty string. When
     // recovering from an error, the parser skips tokens that it cannot use, and skipping an empty
@@ -691,6 +692,7 @@ static Subtree ts_parser__lex(
       skipped_error = true;
       error_start_position = self->lexer.token_start_position;
       error_end_position = self->lexer.token_start_position;
+      error_token_end_position = error_end_position;
       first_error_character = self->lexer.data.lookahead;
     }
 
@@ -703,13 +705,15 @@ static Subtree ts_parser__lex(
     }
 
     error_end_position = self->lexer.current_position;
+    ts_lexer_mark_end(&self->lexer);
+    error_token_end_position = self->lexer.token_end_position;
   }
 
   Subtree result;
   if (skipped_error) {
     Length padding = length_sub(error_start_position, start_position);
-    Length size = length_sub(error_end_position, error_start_position);
-    uint32_t lookahead_bytes = lookahead_end_byte - error_end_position.bytes;
+    Length size = length_sub(error_token_end_position, error_start_position);
+    uint32_t lookahead_bytes = lookahead_end_byte - error_token_end_position.bytes;
     result = ts_subtree_new_error(
       &self->tree_pool,
       first_error_character,
@@ -720,6 +724,11 @@ static Subtree ts_parser__lex(
       self->language
     );
   } else {
+    // If an empty token ended at an included range boundary, then its end position
+    // was reset to the end of the preceding range. Reset its start position to match.
+    if (self->lexer.token_end_position.bytes < self->lexer.token_start_position.bytes) {
+      self->lexer.token_start_position = self->lexer.token_end_position;
+    }
     bool is_keyword = false;
     TSSymbol symbol = self->lexer.data.result_symbol;
     Length padding = length_sub(self->lexer.token_start_position, start_position);

@@ -2132,8 +2132,8 @@ fn test_parsing_empty_external_token_at_an_included_range_start_after_an_error()
         ))
         .unwrap();
 
-    // The error on `x` runs to the start of the second range, where the scanner returns an empty
-    // `_start_list` token.
+    // The error on `x` ends at the first range end, before the excluded newline.
+    // The empty `_start_list` token at the second range start then sits at that same end.
     parser
         .set_included_ranges(&[
             Range {
@@ -2155,9 +2155,56 @@ fn test_parsing_empty_external_token_at_an_included_range_start_after_an_error()
         tree.root_node().to_sexp(),
         "(expression (ERROR (UNEXPECTED 'x')) (list (list_item)))"
     );
+    let error = tree.root_node().child(0).unwrap();
+    assert_eq!(error.start_byte(), 0);
+    assert_eq!(error.end_byte(), 1);
+    assert_eq!(error.start_position(), Point::new(0, 0));
+    assert_eq!(error.end_position(), Point::new(0, 1));
     let list = tree.root_node().child(1).unwrap();
-    assert_eq!(list.start_position(), Point::new(1, 0));
+    assert_eq!(list.start_position(), Point::new(0, 1));
     assert_eq!(list.end_position(), Point::new(1, 1));
+}
+
+#[test]
+fn test_parsing_error_starting_at_an_included_range_start() {
+    let mut parser = Parser::new();
+    parser.set_language(&get_language("json")).unwrap();
+
+    // Whitespace fills the first range and the first unrecognized character sits at the start of
+    // the second range. The error starts at that character instead of the first range end.
+    let source_code = " \n/* gap */\n@1";
+    parser
+        .set_included_ranges(&[
+            Range {
+                start_byte: 0,
+                end_byte: 1,
+                start_point: Point::new(0, 0),
+                end_point: Point::new(0, 1),
+            },
+            Range {
+                start_byte: 12,
+                end_byte: 14,
+                start_point: Point::new(2, 0),
+                end_point: Point::new(2, 2),
+            },
+        ])
+        .unwrap();
+
+    let tree = parser.parse(source_code, None).unwrap();
+    assert_eq!(
+        tree.root_node().to_sexp(),
+        "(document (ERROR (UNEXPECTED '@')) (number))"
+    );
+    let error = tree.root_node().child(0).unwrap();
+    assert_eq!(error.start_byte(), 12);
+    assert_eq!(error.end_byte(), 13);
+    assert_eq!(error.start_position(), Point::new(2, 0));
+    assert_eq!(error.end_position(), Point::new(2, 1));
+    let number = tree.root_node().child(1).unwrap();
+    assert_eq!(number.start_byte(), 13);
+    assert_eq!(number.end_byte(), 14);
+    assert_eq!(number.start_position(), Point::new(2, 1));
+    assert_eq!(number.end_position(), Point::new(2, 2));
 }
 
 #[test]

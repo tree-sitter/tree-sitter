@@ -464,19 +464,9 @@ void ts_lexer_start(Lexer *self) {
   }
 }
 
-void ts_lexer_finish(Lexer *self, Length start_position, uint32_t *lookahead_end_byte) {
+void ts_lexer_finish(Lexer *self, uint32_t *lookahead_end_byte) {
   if (length_is_undefined(self->token_end_position)) {
     ts_lexer__mark_end(&self->data);
-  }
-
-  // If the token ended at an included range boundary, then its end position
-  // will have been reset to the end of the preceding range. Reset the start
-  // position to match, but not to before the position the parser lexes from.
-  if (self->token_end_position.bytes < self->token_start_position.bytes) {
-    if (self->token_end_position.bytes < start_position.bytes) {
-      self->token_end_position = start_position;
-    }
-    self->token_start_position = self->token_end_position;
   }
 
   uint32_t current_lookahead_end_byte = self->current_position.bytes + 1;
