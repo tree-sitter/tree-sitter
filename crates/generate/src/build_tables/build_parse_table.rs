@@ -1031,9 +1031,16 @@ impl<'a> ParseTableBuilder<'a> {
             for extra_token in &self.syntax_grammar.extra_symbols {
                 match extra_token.view() {
                     SymbolView::NonTerminal(_) => {
-                        state
-                            .nonterminal_entries
-                            .insert(*extra_token, GotoAction::ShiftExtra);
+                        // `ShiftExtra` is a goto back to this state, so that a finished extra
+                        // leaves the parse state as it was. A goto already here is for a rule that
+                        // expects the extra as a symbol, and the loop above kept that rule's shift
+                        // for the extra's first token. So here the extra is parsed as the rule's
+                        // symbol, and must finish with the rule's goto, not return to this state.
+                        if state.nonterminal_entries.get(*extra_token).is_none() {
+                            state
+                                .nonterminal_entries
+                                .insert(*extra_token, GotoAction::ShiftExtra);
+                        }
                     }
                     SymbolView::Terminal(_) | SymbolView::External(_) => {
                         self.terminal_entries.get_or_insert(

@@ -1,0 +1,24 @@
+=====================
+Comment between words
+=====================
+
+a (* b *) c
+
+---
+
+(module
+  (word)
+  (comment (comment_text))
+  (word))
+
+==================
+Comment at the end
+==================
+
+a (* b *)
+
+---
+
+(module
+  (word)
+  (comment (comment_text)))
