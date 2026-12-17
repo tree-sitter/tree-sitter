@@ -610,7 +610,7 @@ static Subtree ts_parser__lex(
       found_token = ts_parser__external_scanner_scan(self, lex_mode.external_lex_state);
       called_get_column |= self->lexer.did_get_column;
       if (self->has_scanner_error) return NULL_SUBTREE;
-      ts_lexer_finish(&self->lexer, &lookahead_end_byte);
+      ts_lexer_finish(&self->lexer, start_position, &lookahead_end_byte);
 
       if (found_token) {
         external_scanner_state_len = ts_parser__external_scanner_serialize(self);
@@ -663,7 +663,7 @@ static Subtree ts_parser__lex(
     );
     ts_lexer_start(&self->lexer);
     found_token = ts_parser__call_main_lex_fn(self, lex_mode);
-    ts_lexer_finish(&self->lexer, &lookahead_end_byte);
+    ts_lexer_finish(&self->lexer, start_position, &lookahead_end_byte);
 
     // Avoid infinite loops caused by internal tokens that can match the empty string. When
     // recovering from an error, the parser skips tokens that it cannot use, and skipping an empty
