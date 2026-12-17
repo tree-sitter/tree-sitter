@@ -172,6 +172,18 @@ typedef struct {
   MutableSubtreeArray tree_stack;
 } SubtreePool;
 
+// The text of a parse's included ranges.
+typedef struct {
+  const TSRange *ranges;
+  // For each range, the length of the excluded text before it.
+  const Length *excluded_before;
+  uint32_t range_count;
+  // The range the lexer is currently inside of.
+  uint32_t hint;
+  // Whether the ranges leave out any text. If not, sizes need no comparison.
+  bool excludes_text;
+} IncludedText;
+
 void ts_external_scanner_state_init(ExternalScannerState *self, const char *data, uint32_t length);
 const char *ts_external_scanner_state_data(const ExternalScannerState *self);
 bool ts_external_scanner_state_eq(const ExternalScannerState *self, const char *buffer, uint32_t length);
@@ -185,6 +197,8 @@ void ts_subtree_array_reverse(SubtreeArray *self);
 
 SubtreePool ts_subtree_pool_new(uint32_t capacity);
 void ts_subtree_pool_delete(SubtreePool *self);
+
+uint32_t ts_included_text_find_range(const IncludedText *self, uint32_t byte);
 
 Subtree ts_subtree_new_leaf(
   SubtreePool *pool, TSSymbol symbol, Length padding, Length size,
@@ -202,10 +216,20 @@ MutableSubtree ts_subtree_new_node(
   uint16_t production_id,
   const TSLanguage *language
 );
+MutableSubtree ts_subtree_new_node_at(
+  TSSymbol symbol,
+  SubtreeArray *children,
+  uint16_t production_id,
+  const TSLanguage *language,
+  const IncludedText *included,
+  Length position
+);
 Subtree ts_subtree_new_error_node(
   SubtreeArray *children,
   bool extra,
-  const TSLanguage * language
+  const TSLanguage *language,
+  const IncludedText *included,
+  Length position
 );
 Subtree ts_subtree_new_missing_leaf(
   SubtreePool *pool,
@@ -220,14 +244,58 @@ void ts_subtree_retain(Subtree self);
 void ts_subtree_release(SubtreePool *pool, Subtree self);
 int32_t ts_subtree_compare(Subtree left, Subtree right, SubtreePool *pool);
 void ts_subtree_set_symbol(MutableSubtree *self, TSSymbol symbol, const TSLanguage *language);
-void ts_subtree_compress(MutableSubtree self, uint32_t count, const TSLanguage *language, MutableSubtreeArray *stack);
-void ts_subtree_summarize_children(MutableSubtree self, const TSLanguage *language);
+void ts_subtree_compress(
+  MutableSubtree self,
+  uint32_t count,
+  const TSLanguage *language,
+  MutableSubtreeArray *stack,
+  const IncludedText *included,
+  Length position
+);
+void ts_subtree_summarize_children(
+  MutableSubtree self,
+  const TSLanguage *language,
+  const IncludedText *included,
+  Length position
+);
 Subtree ts_subtree_edit(Subtree self, const TSInputEdit *edit, SubtreePool *pool);
 char *ts_subtree_string(Subtree self, TSSymbol alias_symbol, bool alias_is_named, const TSLanguage *language, bool include_all);
 void ts_subtree_print_dot_graph(Subtree self, const TSLanguage *language, FILE *f);
 Subtree ts_subtree_last_external_token(Subtree tree);
 const ExternalScannerState *ts_subtree_external_scanner_state(Subtree self);
 bool ts_subtree_external_scanner_state_eq(Subtree self, Subtree other);
+
+// Converts a document position to a position in the included text, with all excluded text
+// removed. A position in excluded text converts to the start of the next range, or to the end of
+// the last range.
+static inline Length ts_included_text_position(const IncludedText *self, Length position) {
+  // Use the first range that ends after the position, or the last range. Check `hint` first, since
+  // most positions are in the lexer's range.
+  uint32_t index = self->hint;
+  const TSRange *range = &self->ranges[index];
+  if (
+    (position.bytes >= range->end_byte && index + 1 < self->range_count) ||
+    (index > 0 && self->ranges[index - 1].end_byte > position.bytes)
+  ) {
+    index = ts_included_text_find_range(self, position.bytes);
+    range = &self->ranges[index];
+  }
+  if (position.bytes < range->start_byte) {
+    position = (Length) {.extent = range->start_point, .bytes = range->start_byte};
+  } else if (position.bytes >= range->end_byte) {
+    position = (Length) {.extent = range->end_point, .bytes = range->end_byte};
+  }
+  return length_sub(position, self->excluded_before[index]);
+}
+
+// The size of the included text between two document positions.
+static inline Length ts_included_text_size(const IncludedText *self, Length start, Length end) {
+  if (!self->excludes_text) return length_sub(end, start);
+  return length_sub(
+    ts_included_text_position(self, end),
+    ts_included_text_position(self, start)
+  );
+}
 
 #define SUBTREE_GET(self, name) ((self).data.is_inline ? (self).data.name : (self).ptr->name)
 

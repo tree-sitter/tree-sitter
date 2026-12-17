@@ -22,6 +22,7 @@ typedef struct {
   Length token_end_position;
 
   TSRange *included_ranges;
+  Length *excluded_before;
   const char *chunk;
   TSInput input;
   TSLogger logger;
@@ -48,6 +49,7 @@ void ts_lexer_finish(Lexer *self, uint32_t *lookahead_end_byte);
 void ts_lexer_mark_end(Lexer *self);
 bool ts_lexer_set_included_ranges(Lexer *self, const TSRange *ranges, uint32_t count);
 TSRange *ts_lexer_included_ranges(const Lexer *self, uint32_t *count);
+IncludedText ts_lexer_included_text(const Lexer *self);
 
 #ifdef __cplusplus
 }

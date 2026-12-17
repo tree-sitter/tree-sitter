@@ -429,6 +429,7 @@ void ts_lexer_init(Lexer *self) {
 
 void ts_lexer_delete(Lexer *self) {
   ts_free(self->included_ranges);
+  ts_free(self->excluded_before);
 }
 
 void ts_lexer_set_logger(Lexer *self, TSLogger logger) {
@@ -519,6 +520,17 @@ bool ts_lexer_set_included_ranges(
   self->included_ranges = ts_realloc(self->included_ranges, size);
   memcpy(self->included_ranges, ranges, size);
   self->included_range_count = count;
+
+  // For each range, the length of the text before it that no range includes.
+  self->excluded_before = ts_realloc(self->excluded_before, count * sizeof(Length));
+  Length excluded = length_zero(), previous_end = length_zero();
+  for (uint32_t i = 0; i < count; i++) {
+    Length start = {.extent = ranges[i].start_point, .bytes = ranges[i].start_byte};
+    excluded = length_add(excluded, length_sub(start, previous_end));
+    self->excluded_before[i] = excluded;
+    previous_end = (Length) {.extent = ranges[i].end_point, .bytes = ranges[i].end_byte};
+  }
+
   ts_lexer__invalidate_column_data(self);
   ts_lexer_goto(self, length_zero());
   return true;
@@ -527,6 +539,18 @@ bool ts_lexer_set_included_ranges(
 TSRange *ts_lexer_included_ranges(const Lexer *self, uint32_t *count) {
   *count = self->included_range_count;
   return self->included_ranges;
+}
+
+IncludedText ts_lexer_included_text(const Lexer *self) {
+  uint32_t last = self->included_range_count - 1;
+  uint32_t hint = self->current_included_range_index;
+  return (IncludedText) {
+    .ranges = self->included_ranges,
+    .excluded_before = self->excluded_before,
+    .range_count = self->included_range_count,
+    .hint = hint < last ? hint : last,
+    .excludes_text = self->excluded_before[last].bytes > 0,
+  };
 }
 
 #undef LOG
