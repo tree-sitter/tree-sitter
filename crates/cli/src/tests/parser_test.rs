@@ -2124,6 +2124,43 @@ fn test_parsing_with_external_scanner_that_uses_included_range_boundaries() {
 }
 
 #[test]
+fn test_parsing_empty_external_token_at_an_included_range_start_after_an_error() {
+    let mut parser = Parser::new();
+    parser
+        .set_language(&get_test_fixture_language(
+            "external_unicode_column_alignment",
+        ))
+        .unwrap();
+
+    // The error on `x` runs to the start of the second range, where the scanner returns an empty
+    // `_start_list` token.
+    parser
+        .set_included_ranges(&[
+            Range {
+                start_byte: 0,
+                end_byte: 1,
+                start_point: Point::new(0, 0),
+                end_point: Point::new(0, 1),
+            },
+            Range {
+                start_byte: 2,
+                end_byte: 3,
+                start_point: Point::new(1, 0),
+                end_point: Point::new(1, 1),
+            },
+        ])
+        .unwrap();
+    let tree = parser.parse("x\n-", None).unwrap();
+    assert_eq!(
+        tree.root_node().to_sexp(),
+        "(expression (ERROR (UNEXPECTED 'x')) (list (list_item)))"
+    );
+    let list = tree.root_node().child(1).unwrap();
+    assert_eq!(list.start_position(), Point::new(1, 0));
+    assert_eq!(list.end_position(), Point::new(1, 1));
+}
+
+#[test]
 fn test_parsing_with_a_newly_excluded_range() {
     let mut source_code = String::from("<div><span><%= something %></span></div>");
 
