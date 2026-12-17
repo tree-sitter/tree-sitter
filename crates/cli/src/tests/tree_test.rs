@@ -1,3 +1,5 @@
+use std::io::Write as _;
+
 use tree_sitter::{InputEdit, Node, Parser, Point, Range, Tree};
 
 use super::helpers::fixtures::get_language;
@@ -899,6 +901,27 @@ fn test_get_changed_ranges_inside_rebuilt_subtree_with_error() {
             },
         ]
     );
+}
+
+#[test]
+fn test_get_changed_ranges_in_long_list() {
+    let mut source_code = Vec::new();
+    for i in 0..200 {
+        write!(source_code, "const A{i}:u8={i};").unwrap();
+    }
+
+    let mut parser = Parser::new();
+    parser.set_language(&get_language("rust")).unwrap();
+    let mut tree = parser.parse(&source_code, None).unwrap();
+
+    // The reparse shares the items around the edited one with the old tree.
+    let edit = Edit {
+        position: index_of(&source_code, "100;"),
+        deleted_length: 1,
+        inserted_text: b"x".to_vec(),
+    };
+    let ranges = get_changed_ranges(&mut parser, &mut tree, &mut source_code, &edit);
+    assert_eq!(ranges, vec![range_of(&source_code, "x00")]);
 }
 
 #[test]
