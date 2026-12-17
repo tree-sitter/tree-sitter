@@ -1,6 +1,7 @@
 #include "tree_sitter/alloc.h"
 #include "tree_sitter/parser.h"
 
+#include <assert.h>
 #include <stdlib.h>
 #include <wctype.h>
 
@@ -75,6 +76,10 @@ bool tree_sitter_uses_current_column_external_scanner_scan(
     return true;
   }
 
+  if (valid_symbols[INDENT] && valid_symbols[NEWLINE]) {
+    return false;
+  }
+
   // If an indent is valid, then add an entry to the indent stack
   // for the current column, and return an indent.
   if (valid_symbols[INDENT]) {
@@ -83,6 +88,7 @@ bool tree_sitter_uses_current_column_external_scanner_scan(
     }
     uint32_t column = lexer->get_column(lexer);
     if (column > self->indents[self->indent_count - 1]) {
+      assert(self->indent_count < sizeof(self->indents));
       self->indents[self->indent_count++] = column - 2;
       lexer->result_symbol = INDENT;
       return true;

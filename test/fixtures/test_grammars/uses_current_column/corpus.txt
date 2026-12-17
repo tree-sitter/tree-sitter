@@ -74,3 +74,12 @@ do
 ---
 
 (ERROR)
+
+==============================
+Unexpected character after do
+==============================
+
+do@
+---
+
+(ERROR (UNEXPECTED '@'))
