@@ -151,6 +151,38 @@ static void ts_subtree_pool_free(SubtreePool *self, SubtreeHeapData *tree) {
   }
 }
 
+// IncludedText
+
+// Finds the first range that ends after `byte`, or the last range if none does. The search starts
+// at `hint`, moves outward in doubling steps, then bisects.
+uint32_t ts_included_text_find_range(const IncludedText *self, uint32_t byte) {
+  uint32_t hint = self->hint, last = self->range_count - 1;
+  uint32_t lo, hi, step = 1;
+  if (byte < self->ranges[hint].end_byte) {
+    // The range is at or before `hint`.
+    hi = hint;
+    while (step < hint && self->ranges[hint - step].end_byte > byte) {
+      hi = hint - step;
+      step *= 2;
+    }
+    lo = step < hint ? hint - step + 1 : 0;
+  } else {
+    // The range is after `hint`, or it is the last range.
+    lo = hint < last ? hint + 1 : last;
+    while (step < last - hint && self->ranges[hint + step].end_byte <= byte) {
+      lo = hint + step + 1;
+      step *= 2;
+    }
+    hi = step < last - hint ? hint + step : last;
+  }
+  while (lo < hi) {
+    uint32_t middle = lo + (hi - lo) / 2;
+    if (self->ranges[middle].end_byte > byte) hi = middle;
+    else lo = middle + 1;
+  }
+  return lo;
+}
+
 // Subtree
 
 static inline bool ts_subtree_can_inline(Length padding, Length size, uint32_t lookahead_bytes) {
@@ -297,7 +329,9 @@ void ts_subtree_compress(
   MutableSubtree self,
   uint32_t count,
   const TSLanguage *language,
-  MutableSubtreeArray *stack
+  MutableSubtreeArray *stack,
+  const IncludedText *included,
+  Length position
 ) {
   uint32_t initial_stack_size = stack->size;
 
@@ -339,7 +373,16 @@ void ts_subtree_compress(
     tree = array_pop(stack);
     MutableSubtree child = ts_subtree_to_mut_unsafe(ts_subtree_children(tree)[0]);
     MutableSubtree grandchild = ts_subtree_to_mut_unsafe(ts_subtree_children(child)[child.ptr->child_count - 1]);
-    ts_subtree_summarize_children(grandchild, language);
+    // `tree` and `child` start at `position`, since they are on the leftmost path from `self`.
+    // `grandchild` is the last child of `child`, so it starts after the other children.
+    Length grandchild_position = position;
+    if (included) {
+      const Subtree *siblings = ts_subtree_children(child);
+      for (uint32_t j = 0; j + 1 < child.ptr->child_count; j++) {
+        grandchild_position = length_add(grandchild_position, ts_subtree_total_size(siblings[j]));
+      }
+    }
+    ts_subtree_summarize_children(grandchild, language, included, grandchild_position);
     // `grandchild` now starts at its new first child, so its parse state is the state before that
     // child, unless it has none. A node's parse state is the state before it. A leaf's is the state
     // it was lexed in, which can come from another parse when the leaf was reused, so then
@@ -350,28 +393,97 @@ void ts_subtree_compress(
         ? ts_subtree_parse_state(first_child)
         : TS_TREE_STATE_NONE;
     }
-    ts_subtree_summarize_children(child, language);
+    ts_subtree_summarize_children(child, language, included, position);
     // Before the last step, `tree` is the next step's `child`, which that step summarizes after
     // its last child.
     if (stack->size == initial_stack_size) {
-      ts_subtree_summarize_children(tree, language);
+      ts_subtree_summarize_children(tree, language, included, position);
     }
   }
 }
 
-// The part of an error node's cost that penalizes the extent it spans, as
-// opposed to the cost of its contents.
-static inline uint32_t ts_subtree__error_extent_cost(Length size) {
+// The cost of skipping the text from `start` to `end`, counting only included text.
+static inline uint32_t ts_subtree__error_span_cost(
+  const IncludedText *included,
+  Length start,
+  Length end
+) {
+  if (end.bytes == start.bytes && end.extent.row == start.extent.row) return 0;
+  Length size = ts_included_text_size(included, start, end);
   return
-    ERROR_COST_PER_RECOVERY +
     ERROR_COST_PER_SKIPPED_CHAR * size.bytes +
     ERROR_COST_PER_SKIPPED_LINE * size.extent.row;
 }
 
+// Adds the costs an error node has beyond its children's costs, when no text is excluded. These
+// are one recovery penalty, a penalty for each child it skips, and the cost of the text its
+// `_ERROR` children have not paid for. That text is the node's size minus theirs.
+static TS_NOINLINE void ts_subtree__add_error_costs(MutableSubtree self) {
+  const Subtree *children = ts_subtree_children(self);
+  // The node's recovery penalty replaces those of its `_ERROR` children, so regrouping errors
+  // keeps their total cost.
+  uint32_t cost = self.ptr->error_cost + ERROR_COST_PER_RECOVERY;
+  Length paid = length_zero();
+  for (uint32_t i = 0; i < self.ptr->child_count; i++) {
+    Subtree child = children[i];
+    if (ts_subtree_symbol(child) == ts_builtin_sym_error_repeat) {
+      cost -= ERROR_COST_PER_RECOVERY;
+      paid = length_add(paid, ts_subtree_size(child));
+    } else if (!ts_subtree_extra(child)) {
+      if (ts_subtree_visible(child)) {
+        cost += ERROR_COST_PER_SKIPPED_TREE;
+      } else if (ts_subtree_child_count(child) > 0) {
+        cost += ERROR_COST_PER_SKIPPED_TREE * child.ptr->visible_child_count;
+      }
+    }
+  }
+  Length unpaid = length_sub(self.ptr->size, paid);
+  self.ptr->error_cost =
+    cost +
+    ERROR_COST_PER_SKIPPED_CHAR * unpaid.bytes +
+    ERROR_COST_PER_SKIPPED_LINE * unpaid.extent.row;
+}
+
+// Like `ts_subtree__add_error_costs`, but counting only included text. The text that the
+// `_ERROR` children have not paid for is measured in the runs between them. `position` is where
+// the node's padding starts.
+static TS_NOINLINE void ts_subtree__add_included_error_costs(
+  MutableSubtree self,
+  const IncludedText *included,
+  Length position
+) {
+  const Subtree *children = ts_subtree_children(self);
+  uint32_t cost = self.ptr->error_cost + ERROR_COST_PER_RECOVERY;
+  Length end = position;
+  Length run_start = length_add(position, self.ptr->padding);
+  for (uint32_t i = 0; i < self.ptr->child_count; i++) {
+    Subtree child = children[i];
+    Length start = length_add(end, ts_subtree_padding(child));
+    end = length_add(start, ts_subtree_size(child));
+    if (ts_subtree_symbol(child) == ts_builtin_sym_error_repeat) {
+      cost += ts_subtree__error_span_cost(included, run_start, start);
+      cost -= ERROR_COST_PER_RECOVERY;
+      run_start = end;
+    } else if (!ts_subtree_extra(child)) {
+      if (ts_subtree_visible(child)) {
+        cost += ERROR_COST_PER_SKIPPED_TREE;
+      } else if (ts_subtree_child_count(child) > 0) {
+        cost += ERROR_COST_PER_SKIPPED_TREE * child.ptr->visible_child_count;
+      }
+    }
+  }
+  self.ptr->error_cost = cost + ts_subtree__error_span_cost(included, run_start, end);
+}
+
 // Assign all of the node's properties that depend on its children.
+//
+// An error node's cost needs `position`, where the node's padding starts. With `included`, the
+// cost counts only included text.
 void ts_subtree_summarize_children(
   MutableSubtree self,
-  const TSLanguage *language
+  const TSLanguage *language,
+  const IncludedText *included,
+  Length position
 ) {
   ts_assert(!self.data.is_inline);
 
@@ -420,27 +532,7 @@ void ts_subtree_summarize_children(
     }
 
     uint32_t grandchild_count = ts_subtree_child_count(child);
-    if (ts_subtree_symbol(child) == ts_builtin_sym_error_repeat) {
-      // Refund an `_ERROR` child's extent penalty, which this node re-charges
-      // as part of its own extent below, so that the grouping is cost-neutral.
-      uint32_t extent_cost = ts_subtree__error_extent_cost(ts_subtree_size(child));
-      ts_assert(ts_subtree_error_cost(child) >= extent_cost);
-      self.ptr->error_cost += ts_subtree_error_cost(child) - extent_cost;
-    } else {
-      self.ptr->error_cost += ts_subtree_error_cost(child);
-      if (
-        self.ptr->symbol == ts_builtin_sym_error ||
-        self.ptr->symbol == ts_builtin_sym_error_repeat
-      ) {
-        if (!ts_subtree_extra(child)) {
-          if (ts_subtree_visible(child)) {
-            self.ptr->error_cost += ERROR_COST_PER_SKIPPED_TREE;
-          } else if (grandchild_count > 0) {
-            self.ptr->error_cost += ERROR_COST_PER_SKIPPED_TREE * child.ptr->visible_child_count;
-          }
-        }
-      }
-    }
+    self.ptr->error_cost += ts_subtree_error_cost(child);
 
     self.ptr->dynamic_precedence += ts_subtree_dynamic_precedence(child);
     self.ptr->visible_descendant_count += ts_subtree_visible_descendant_count(child);
@@ -481,7 +573,11 @@ void ts_subtree_summarize_children(
     self.ptr->symbol == ts_builtin_sym_error ||
     self.ptr->symbol == ts_builtin_sym_error_repeat
   ) {
-    self.ptr->error_cost += ts_subtree__error_extent_cost(self.ptr->size);
+    if (included && included->excludes_text) {
+      ts_subtree__add_included_error_costs(self, included, position);
+    } else {
+      ts_subtree__add_error_costs(self);
+    }
   }
 
   if (self.ptr->child_count > 0) {
@@ -509,10 +605,10 @@ void ts_subtree_summarize_children(
   }
 }
 
-// Create a new parent node with the given children.
+// Create a new parent node with the given children. The caller summarizes it.
 //
 // This takes ownership of the children array.
-MutableSubtree ts_subtree_new_node(
+static inline MutableSubtree ts_subtree__new_node(
   TSSymbol symbol,
   SubtreeArray *children,
   uint16_t production_id,
@@ -546,8 +642,37 @@ MutableSubtree ts_subtree_new_node(
       .first_leaf = {.symbol = 0, .parse_state = 0},
     }}
   };
-  MutableSubtree result = {.ptr = data};
-  ts_subtree_summarize_children(result, language);
+  return (MutableSubtree) {.ptr = data};
+}
+
+// Create a new parent node with the given children.
+//
+// This takes ownership of the children array.
+MutableSubtree ts_subtree_new_node(
+  TSSymbol symbol,
+  SubtreeArray *children,
+  uint16_t production_id,
+  const TSLanguage *language
+) {
+  MutableSubtree result = ts_subtree__new_node(symbol, children, production_id, language);
+  ts_subtree_summarize_children(result, language, NULL, length_zero());
+  return result;
+}
+
+// Create a new parent node with the given children. Its padding starts at `position`. An error
+// node uses the position to count only included text.
+//
+// This takes ownership of the children array.
+MutableSubtree ts_subtree_new_node_at(
+  TSSymbol symbol,
+  SubtreeArray *children,
+  uint16_t production_id,
+  const TSLanguage *language,
+  const IncludedText *included,
+  Length position
+) {
+  MutableSubtree result = ts_subtree__new_node(symbol, children, production_id, language);
+  ts_subtree_summarize_children(result, language, included, position);
   return result;
 }
 
@@ -558,10 +683,12 @@ MutableSubtree ts_subtree_new_node(
 Subtree ts_subtree_new_error_node(
   SubtreeArray *children,
   bool extra,
-  const TSLanguage *language
+  const TSLanguage *language,
+  const IncludedText *included,
+  Length position
 ) {
-  MutableSubtree result = ts_subtree_new_node(
-    ts_builtin_sym_error, children, 0, language
+  MutableSubtree result = ts_subtree_new_node_at(
+    ts_builtin_sym_error, children, 0, language, included, position
   );
   result.ptr->extra = extra;
   return ts_subtree_from_mut(result);

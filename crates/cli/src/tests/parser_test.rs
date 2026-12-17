@@ -2222,6 +2222,50 @@ fn test_parsing_error_starting_at_an_included_range_start() {
 }
 
 #[test]
+fn test_parsing_error_cost_ignores_excluded_ranges() {
+    let mut parser = Parser::new();
+    parser.set_language(&get_language("javascript")).unwrap();
+
+    // An excluded gap of 200 lines sits inside a broken construct. Counting the excluded lines in
+    // error costs would make wrapping the construct more expensive than inserting missing tokens.
+    let part1 = "if (a";
+    let gap = "\n".repeat(200);
+    let part2 = " b) { c(); }";
+    let source_code = format!("{part1}{gap}{part2}");
+    let standalone_code = format!("{part1}{part2}");
+
+    let standalone_tree = parser.parse(&standalone_code, None).unwrap();
+
+    let range2_start = part1.len() + gap.len();
+    parser
+        .set_included_ranges(&[
+            Range {
+                start_byte: 0,
+                end_byte: part1.len(),
+                start_point: Point::new(0, 0),
+                end_point: Point::new(0, part1.len()),
+            },
+            Range {
+                start_byte: range2_start,
+                end_byte: source_code.len(),
+                start_point: Point::new(200, 0),
+                end_point: Point::new(200, part2.len()),
+            },
+        ])
+        .unwrap();
+    let ranged_tree = parser.parse(&source_code, None).unwrap();
+
+    assert_eq!(
+        ranged_tree.root_node().to_sexp(),
+        standalone_tree.root_node().to_sexp()
+    );
+    assert_eq!(
+        ranged_tree.root_node().to_sexp(),
+        "(program (if_statement condition: (parenthesized_expression (identifier) (ERROR (identifier))) consequence: (statement_block (expression_statement (call_expression function: (identifier) arguments: (arguments))))))"
+    );
+}
+
+#[test]
 fn test_parsing_with_reused_parser_after_included_ranges_change() {
     let mut parser = Parser::new();
     parser.set_language(&get_language("javascript")).unwrap();

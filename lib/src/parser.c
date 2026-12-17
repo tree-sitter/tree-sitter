@@ -83,6 +83,7 @@ struct TSParser {
   uint32_t operation_count;
   Subtree old_tree;
   TSRangeArray included_range_differences;
+  Array(Length) balance_positions;
   TSParseOptions parse_options;
   TSParseState parse_state;
   uint32_t included_range_difference_index;
@@ -1195,11 +1196,16 @@ static void ts_parser__accept(
           ts_subtree_retain(children[k]);
         }
         array_splice(&trees, j, 1, child_count, children);
-        root = ts_subtree_from_mut(ts_subtree_new_node(
+        // After recovering at the end of input, the root is an error node, and its cost needs its
+        // position.
+        IncludedText included = ts_lexer_included_text(&self->lexer);
+        root = ts_subtree_from_mut(ts_subtree_new_node_at(
           ts_subtree_symbol(tree),
           &trees,
           tree.ptr->production_id,
-          self->language
+          self->language,
+          &included,
+          length_zero()
         ));
         ts_subtree_release(&self->tree_pool, tree);
         break;
@@ -1356,6 +1362,7 @@ static bool ts_parser__recover_to_state(
 ) {
   StackSliceArray pop = ts_stack_pop_count(self->stack, version, depth, false);
   StackVersion previous_version = STACK_VERSION_NONE;
+  IncludedText included = ts_lexer_included_text(&self->lexer);
 
   for (uint32_t i = 0; i < pop.size; i++) {
     StackSlice slice = *array_get(&pop, i);
@@ -1374,6 +1381,8 @@ static bool ts_parser__recover_to_state(
     }
 
     SubtreeArray error_trees = ts_stack_pop_error(self->stack, slice.version);
+    // Both the nested `_ERROR` and the new error start here.
+    Length position = ts_stack_position(self->stack, slice.version);
     if (error_trees.size > 0) {
       ts_assert(error_trees.size == 1);
       Subtree error_tree = *array_get(&error_trees, 0);
@@ -1386,8 +1395,8 @@ static bool ts_parser__recover_to_state(
           ts_subtree_retain(child);
           array_push(&nested, child);
         }
-        Subtree nested_error = ts_subtree_from_mut(ts_subtree_new_node(
-          ts_builtin_sym_error_repeat, &nested, 0, self->language
+        Subtree nested_error = ts_subtree_from_mut(ts_subtree_new_node_at(
+          ts_builtin_sym_error_repeat, &nested, 0, self->language, &included, position
         ));
         array_insert(&slice.subtrees, 0, nested_error);
       }
@@ -1397,7 +1406,9 @@ static bool ts_parser__recover_to_state(
     ts_subtree_array_remove_trailing_extras(&slice.subtrees, &self->trailing_extras);
 
     if (slice.subtrees.size > 0) {
-      Subtree error = ts_subtree_new_error_node(&slice.subtrees, true, self->language);
+      Subtree error = ts_subtree_new_error_node(
+        &slice.subtrees, true, self->language, &included, position
+      );
       ts_stack_push(self->stack, slice.version, error, false, goal_state);
     } else {
       array_delete(&slice.subtrees);
@@ -1422,6 +1433,7 @@ static void ts_parser__recover(
   bool did_recover = false;
   uint32_t previous_version_count = ts_stack_version_count(self->stack);
   Length position = ts_stack_position(self->stack, version);
+  IncludedText included = ts_lexer_included_text(&self->lexer);
   StackSummary *summary = ts_stack_get_summary(self->stack, version);
   uint32_t node_count_since_error = ts_stack_node_count_since_error(self->stack, version);
   uint32_t current_error_cost = ts_stack_error_cost(self->stack, version);
@@ -1463,11 +1475,12 @@ static void ts_parser__recover(
 
       // Do not recover if the result would clearly be worse than some existing stack version.
       if (has_other_version) {
+        Length skipped_size = ts_included_text_size(&included, entry.position, position);
         uint32_t new_cost =
           current_error_cost +
           entry.depth * ERROR_COST_PER_SKIPPED_TREE +
-          (position.bytes - entry.position.bytes) * ERROR_COST_PER_SKIPPED_CHAR +
-          (position.extent.row - entry.position.extent.row) * ERROR_COST_PER_SKIPPED_LINE;
+          skipped_size.bytes * ERROR_COST_PER_SKIPPED_CHAR +
+          skipped_size.extent.row * ERROR_COST_PER_SKIPPED_LINE;
         if (ts_parser__better_version_exists(self, version, false, new_cost)) break;
       }
 
@@ -1499,7 +1512,9 @@ static void ts_parser__recover(
   if (ts_subtree_is_eof(lookahead)) {
     LOG("recover_eof");
     SubtreeArray children = array_new();
-    Subtree parent = ts_subtree_new_error_node(&children, false, self->language);
+    Subtree parent = ts_subtree_new_error_node(
+      &children, false, self->language, &included, position
+    );
     ts_stack_push(self->stack, version, parent, false, 1);
     ts_parser__accept(self, version, lookahead);
     return;
@@ -1527,10 +1542,13 @@ static void ts_parser__recover(
 
   // Do not recover if the result would clearly be worse than some existing stack version.
   if (ts_stack_version_count(self->stack) > 1 || self->finished_tree.ptr) {
+    Length lookahead_size = ts_included_text_size(
+      &included, position, length_add(position, ts_subtree_total_size(lookahead))
+    );
     uint32_t new_cost =
       current_error_cost + ERROR_COST_PER_SKIPPED_TREE +
-      ts_subtree_total_bytes(lookahead) * ERROR_COST_PER_SKIPPED_CHAR +
-      ts_subtree_total_size(lookahead).extent.row * ERROR_COST_PER_SKIPPED_LINE;
+      lookahead_size.bytes * ERROR_COST_PER_SKIPPED_CHAR +
+      lookahead_size.extent.row * ERROR_COST_PER_SKIPPED_LINE;
     if (ts_parser__better_version_exists(self, version, false, new_cost)) {
       ts_stack_halt(self->stack, version);
       ts_subtree_release(&self->tree_pool, lookahead);
@@ -1553,11 +1571,13 @@ static void ts_parser__recover(
   SubtreeArray children = array_new();
   array_reserve(&children, 1);
   array_push(&children, lookahead);
-  MutableSubtree error_repeat = ts_subtree_new_node(
+  MutableSubtree error_repeat = ts_subtree_new_node_at(
     ts_builtin_sym_error_repeat,
     &children,
     0,
-    self->language
+    self->language,
+    &included,
+    position
   );
 
   // Extend the skipped region. An extra shifted in the error state can sit above
@@ -1565,11 +1585,13 @@ static void ts_parser__recover(
   SubtreeArray skipped;
   if (node_count_since_error > 0 && ts_stack_pop_one(self->stack, version, &skipped)) {
     array_push(&skipped, ts_subtree_from_mut(error_repeat));
-    error_repeat = ts_subtree_new_node(
+    error_repeat = ts_subtree_new_node_at(
       ts_builtin_sym_error_repeat,
       &skipped,
       0,
-      self->language
+      self->language,
+      &included,
+      ts_stack_position(self->stack, version)
     );
   }
 
@@ -2095,16 +2117,24 @@ static uint32_t ts_parser__condense_stack(TSParser *self) {
 
 static bool ts_parser__balance_subtree(TSParser *self) {
   Subtree finished_tree = self->finished_tree;
+  IncludedText included = ts_lexer_included_text(&self->lexer);
 
   // If we haven't canceled balancing in progress before, then we want to clear the tree stack and
   // push the initial finished tree onto it. Otherwise, if we're resuming balancing after a
   // cancellation, we don't want to clear the tree stack.
   if (!self->canceled_balancing) {
     array_clear(&self->tree_pool.tree_stack);
+    array_clear(&self->balance_positions);
     if (ts_subtree_child_count(finished_tree) > 0 && finished_tree.ptr->ref_count == 1) {
       array_push(&self->tree_pool.tree_stack, ts_subtree_to_mut_unsafe(finished_tree));
+      // Compressing an `_ERROR` repetition measures its cost again, which needs its position.
+      // `balance_positions` holds the position of each tree on the tree stack that has errors.
+      if (included.excludes_text && ts_subtree_error_cost(finished_tree) > 0) {
+        array_push(&self->balance_positions, length_zero());
+      }
     }
   }
+  bool has_positions = self->balance_positions.size > 0;
 
   while (self->tree_pool.tree_stack.size > 0) {
     if (!ts_parser__check_progress(self, NULL, NULL, 1)) {
@@ -2121,8 +2151,15 @@ static bool ts_parser__balance_subtree(TSParser *self) {
       uint32_t depth1 = ts_subtree_repeat_depth(child1);
       uint32_t depth2 = ts_subtree_repeat_depth(child2);
       if (depth1 > depth2) {
+        // Only error nodes use positions when summarized, and only `_ERROR` nodes form repetitions.
+        const IncludedText *compress_included =
+          (has_positions && tree.ptr->symbol == ts_builtin_sym_error_repeat) ? &included : NULL;
+        Length position = compress_included ? *array_back(&self->balance_positions) : length_zero();
         for (uint32_t i = (depth1 - depth2) / 2; i > 0; i /= 2) {
-          ts_subtree_compress(tree, i, self->language, &self->tree_pool.tree_stack);
+          ts_subtree_compress(
+            tree, i, self->language, &self->tree_pool.tree_stack,
+            compress_included, position
+          );
 
           // We scale the operation count increment in `ts_parser__check_progress` proportionately to the compression
           // size since larger values of i take longer to process. Shifting by 4 empirically provides good check
@@ -2136,6 +2173,22 @@ static bool ts_parser__balance_subtree(TSParser *self) {
     }
 
     (void)array_pop(&self->tree_pool.tree_stack);
+    // The loop below pushes children onto the tree stack. Push the positions of those with errors
+    // in the same order, so that each one's position is on top when it is popped.
+    if (has_positions && tree.ptr->error_cost > 0) {
+      Length position = array_pop(&self->balance_positions);
+      for (uint32_t i = 0; i < tree.ptr->child_count; i++) {
+        Subtree child = ts_subtree_children(tree)[i];
+        if (
+          ts_subtree_child_count(child) > 0 &&
+          child.ptr->ref_count == 1 &&
+          child.ptr->error_cost > 0
+        ) {
+          array_push(&self->balance_positions, position);
+        }
+        position = length_add(position, ts_subtree_total_size(child));
+      }
+    }
 
     for (uint32_t i = 0; i < tree.ptr->child_count; i++) {
       Subtree child = ts_subtree_children(tree)[i];
@@ -2206,6 +2259,7 @@ void ts_parser_delete(TSParser *self) {
   array_delete(&self->trailing_extras2);
   array_delete(&self->scratch_trees);
   array_delete(&self->missing_token_candidates);
+  array_delete(&self->balance_positions);
   ts_free(self);
 }
 
