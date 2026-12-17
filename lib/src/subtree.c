@@ -903,24 +903,27 @@ Subtree ts_subtree_edit(Subtree self, const TSInputEdit *input_edit, SubtreePool
         result.data.size_bytes = size.bytes;
       } else {
         SubtreeHeapData *data = ts_subtree_pool_allocate(pool);
-        data->ref_count = 1;
-        data->padding = padding;
-        data->size = size;
-        data->lookahead_bytes = lookahead_bytes;
-        data->error_cost = 0;
-        data->child_count = 0;
-        data->symbol = result.data.symbol;
-        data->parse_state = result.data.parse_state;
-        data->visible = result.data.visible;
-        data->named = result.data.named;
-        data->extra = result.data.extra;
-        data->fragile_left = false;
-        data->fragile_right = false;
-        data->has_changes = false;
-        data->has_external_tokens = false;
-        data->depends_on_column = result.data.depends_on_column;
-        data->is_missing = result.data.is_missing;
-        data->is_keyword = result.data.is_keyword;
+        *data = (SubtreeHeapData) {
+          .ref_count = 1,
+          .padding = padding,
+          .size = size,
+          .lookahead_bytes = lookahead_bytes,
+          .error_cost = 0,
+          .child_count = 0,
+          .symbol = result.data.symbol,
+          .parse_state = result.data.parse_state,
+          .visible = result.data.visible,
+          .named = result.data.named,
+          .extra = result.data.extra,
+          .fragile_left = false,
+          .fragile_right = false,
+          .has_changes = false,
+          .has_external_tokens = false,
+          .has_external_scanner_state_change = false,
+          .depends_on_column = result.data.depends_on_column,
+          .is_missing = result.data.is_missing,
+          .is_keyword = result.data.is_keyword,
+        };
         result.ptr = data;
       }
     } else {
