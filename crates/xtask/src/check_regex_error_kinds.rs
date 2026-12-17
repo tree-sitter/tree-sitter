@@ -9,7 +9,7 @@ use crate::bail_on_err;
 const FORMAT_VERSION: u64 = 61;
 
 /// The toolchain that emits [`FORMAT_VERSION`].
-const TOOLCHAIN: &str = "nightly-2026-09-03";
+const TOOLCHAIN: &str = "nightly-2026-12-12";
 
 /// The enums [`RegexErrorKind`] mirrors, by their public path upstream.
 const UPSTREAM_ENUMS: [&[&str]; 2] = [
