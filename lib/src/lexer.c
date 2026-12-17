@@ -157,7 +157,10 @@ static void ts_lexer__get_lookahead(Lexer *self) {
 }
 
 static void ts_lexer_goto(Lexer *self, Length position) {
-  if (position.bytes != self->current_position.bytes) {
+  if (
+    position.bytes != self->current_position.bytes ||
+    !point_eq(position.extent, self->current_position.extent)
+  ) {
     ts_lexer__invalidate_column_data(self);
   }
 
@@ -436,13 +439,17 @@ void ts_lexer_set_logger(Lexer *self, TSLogger logger) {
 void ts_lexer_set_input(Lexer *self, TSInput input) {
   self->input = input;
   ts_lexer__clear_chunk(self);
+  ts_lexer__invalidate_column_data(self);
   ts_lexer_goto(self, self->current_position);
 }
 
 // Move the lexer to the given position. This doesn't do any work
 // if the parser is already at the given position.
 void ts_lexer_reset(Lexer *self, Length position) {
-  if (position.bytes != self->current_position.bytes) {
+  if (
+    position.bytes != self->current_position.bytes ||
+    !point_eq(position.extent, self->current_position.extent)
+  ) {
     ts_lexer_goto(self, position);
   }
 }
@@ -512,7 +519,8 @@ bool ts_lexer_set_included_ranges(
   self->included_ranges = ts_realloc(self->included_ranges, size);
   memcpy(self->included_ranges, ranges, size);
   self->included_range_count = count;
-  ts_lexer_goto(self, self->current_position);
+  ts_lexer__invalidate_column_data(self);
+  ts_lexer_goto(self, length_zero());
   return true;
 }
 
