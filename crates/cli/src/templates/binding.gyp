@@ -19,6 +19,11 @@
         ["has_scanner=='true'", {
           "sources+": ["src/scanner.c"],
         }],
+        ["OS=='linux'", {
+          "ldflags": [
+            "-Wl,-z,relro,-z,now",
+          ],
+        }],
         ["OS!='win'", {
           "cflags_c": [
             "-std=c11",
