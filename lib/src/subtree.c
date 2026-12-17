@@ -351,7 +351,11 @@ void ts_subtree_compress(
         : TS_TREE_STATE_NONE;
     }
     ts_subtree_summarize_children(child, language);
-    ts_subtree_summarize_children(tree, language);
+    // Before the last step, `tree` is the next step's `child`, which that step summarizes after
+    // its last child.
+    if (stack->size == initial_stack_size) {
+      ts_subtree_summarize_children(tree, language);
+    }
   }
 }
 
