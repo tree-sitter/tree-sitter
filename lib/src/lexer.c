@@ -221,6 +221,7 @@ static void ts_lexer_goto(Lexer *self, Length position) {
  * @param skip Whether to mark the consumed codepoint as whitespace.
  */
 static void ts_lexer__do_advance(Lexer *self, bool skip) {
+  if (ts_lexer__eof(&self->data)) return;
   if (self->lookahead_size) {
     if (self->data.lookahead == '\n') {
       self->current_position.extent.row++;

@@ -2526,6 +2526,31 @@ fn test_parsing_get_column_at_eof() {
 }
 
 #[test]
+fn test_parsing_get_column_past_the_included_ranges() {
+    let mut parser = Parser::new();
+    parser
+        .set_language(&get_test_fixture_language("depends_on_column"))
+        .unwrap();
+
+    // The only included range is empty and at the start of a line, so the lexer starts past the
+    // included ranges, and the scanner asks for the column there with more text after it.
+    parser
+        .set_included_ranges(&[Range {
+            start_byte: 1,
+            end_byte: 1,
+            start_point: Point::new(1, 0),
+            end_point: Point::new(1, 0),
+        }])
+        .unwrap();
+    let tree = parser.parse("\nx", None).unwrap();
+    assert_eq!(
+        tree.root_node().to_sexp(),
+        "(x_is_at (even_column) (MISSING \"x\"))"
+    );
+    assert_eq!(tree.root_node().end_byte(), 1);
+}
+
+#[test]
 fn test_parsing_by_halting_at_offset() {
     let mut parser = Parser::new();
     parser.set_language(&get_language("javascript")).unwrap();
