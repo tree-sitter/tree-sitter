@@ -28,16 +28,13 @@ jobs:
           components: clippy, rustfmt
 
       - name: Set up pinned nightly Rust toolchain
-        run: rustup toolchain install nightly-2026-09-03 --profile minimal --component rustfmt,clippy
+        run: rustup toolchain install nightly-2026-12-12 --profile minimal --component rustfmt,clippy
 
       - name: Lint Rust files
-        run: make lint RUSTFMT_TOOLCHAIN=nightly-2026-09-03
-
-      - name: Check formatting with nightly rustfmt
-        run: cargo +nightly-2026-09-03 fmt --all --check
+        run: make lint RUSTFMT_TOOLCHAIN=nightly-2026-12-12
 
       - name: Lint Rust files with nightly clippy
-        run: cargo +nightly-2026-09-03 clippy --workspace --all-targets -- -D warnings
+        run: cargo +nightly-2026-12-12 clippy --workspace --all-targets -- -D warnings
 
       - name: Install Taplo
         uses: taiki-e/install-action@v2
@@ -63,7 +60,7 @@ jobs:
 
       # rustdoc's JSON output is nightly-only and unstable
       - name: Set up pinned nightly Rust toolchain
-        run: rustup toolchain install nightly-2026-09-03 --profile minimal
+        run: rustup toolchain install nightly-2026-12-12 --profile minimal
 
       - name: Check regex error kinds
         run: cargo xtask check-regex-error-kinds
