@@ -814,41 +814,36 @@ fn child_type_to_node_type(
             kind: alias.value,
             named: alias.is_named,
         },
-        ChildType::Normal(symbol) => {
-            if let Some(alias) = default_aliases.get(symbol) {
+        ChildType::Normal(symbol) if let Some(alias) = default_aliases.get(symbol) => NodeTypeRef {
+            kind: alias.value,
+            named: alias.is_named,
+        },
+        ChildType::Normal(symbol) => match symbol.view() {
+            SymbolView::NonTerminal(index) => {
+                let variable = &syntax_grammar.variables[usize::from(index)];
                 NodeTypeRef {
-                    kind: alias.value,
-                    named: alias.is_named,
-                }
-            } else {
-                match symbol.view() {
-                    SymbolView::NonTerminal(index) => {
-                        let variable = &syntax_grammar.variables[usize::from(index)];
-                        NodeTypeRef {
-                            kind: variable.name,
-                            named: variable.kind != VariableType::Anonymous,
-                        }
-                    }
-                    SymbolView::Terminal(index) => {
-                        let variable = &lexical_grammar.variables[usize::from(index)];
-                        NodeTypeRef {
-                            kind: variable.name,
-                            named: variable.kind != VariableType::Anonymous,
-                        }
-                    }
-                    SymbolView::External(index) => {
-                        let variable = &syntax_grammar.external_tokens[usize::from(index)];
-                        NodeTypeRef {
-                            kind: variable.name,
-                            named: variable.kind != VariableType::Anonymous,
-                        }
-                    }
-                    SymbolView::End | SymbolView::EndOfNonTerminalExtra => {
-                        panic!("Unexpected symbol type")
-                    }
+                    kind: variable.name,
+                    named: variable.kind != VariableType::Anonymous,
                 }
             }
-        }
+            SymbolView::Terminal(index) => {
+                let variable = &lexical_grammar.variables[usize::from(index)];
+                NodeTypeRef {
+                    kind: variable.name,
+                    named: variable.kind != VariableType::Anonymous,
+                }
+            }
+            SymbolView::External(index) => {
+                let variable = &syntax_grammar.external_tokens[usize::from(index)];
+                NodeTypeRef {
+                    kind: variable.name,
+                    named: variable.kind != VariableType::Anonymous,
+                }
+            }
+            SymbolView::End | SymbolView::EndOfNonTerminalExtra => {
+                panic!("Unexpected symbol type")
+            }
+        },
     }
 }
 

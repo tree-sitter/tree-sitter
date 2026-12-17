@@ -14,21 +14,16 @@ use super::{util, wasm};
 
 macro_rules! optional_resource {
     ($name:tt, $path:tt) => {
-        #[cfg(TREE_SITTER_EMBED_WASM_BINDING)]
         fn $name(tree_sitter_dir: Option<&Path>) -> Cow<'static, [u8]> {
             if let Some(tree_sitter_dir) = tree_sitter_dir {
                 Cow::Owned(fs::read(tree_sitter_dir.join($path)).unwrap())
             } else {
-                Cow::Borrowed(include_bytes!(concat!("../../../", $path)))
-            }
-        }
-
-        #[cfg(not(TREE_SITTER_EMBED_WASM_BINDING))]
-        fn $name(tree_sitter_dir: Option<&Path>) -> Cow<'static, [u8]> {
-            if let Some(tree_sitter_dir) = tree_sitter_dir {
-                Cow::Owned(fs::read(tree_sitter_dir.join($path)).unwrap())
-            } else {
-                Cow::Borrowed(&[])
+                Cow::Borrowed(cfg_select! {
+                    TREE_SITTER_EMBED_WASM_BINDING => {
+                        include_bytes!(concat!("../../../", $path))
+                    }
+                    _ => &[],
+                })
             }
         }
     };

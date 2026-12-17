@@ -168,18 +168,16 @@ fn get_test_language_internal(
     config.name = name.to_string();
 
     if wasm {
-        #[cfg(feature = "wasm")]
-        {
-            let mut loader = Loader::with_parser_lib_path(SCRATCH_DIR.clone());
-            loader.use_wasm(&ENGINE);
-            if env::var("TREE_SITTER_GRAMMAR_DEBUG").is_ok() {
-                loader.debug_build(true);
+        cfg_select! {
+            feature = "wasm" => {
+                let mut loader = Loader::with_parser_lib_path(SCRATCH_DIR.clone());
+                loader.use_wasm(&ENGINE);
+                if env::var("TREE_SITTER_GRAMMAR_DEBUG").is_ok() {
+                    loader.debug_build(true);
+                }
+                return loader.load_language_at_path_with_name(config).unwrap();
             }
-            return loader.load_language_at_path_with_name(config).unwrap();
-        }
-        #[cfg(not(feature = "wasm"))]
-        {
-            unimplemented!("Wasm feature is not enabled")
+            _ => unimplemented!("Wasm feature is not enabled"),
         }
     }
 

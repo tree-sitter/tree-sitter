@@ -88,38 +88,15 @@ const WASI_LIBC_FILES: &[&str] = &[
     "string/wcslen.c",
 ];
 
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-const ARCH_OS: Result<&str, LoaderError> = Ok("arm64-macos");
-#[cfg(all(target_os = "macos", target_arch = "x86_64"))]
-const ARCH_OS: Result<&str, LoaderError> = Ok("x86_64-macos");
-#[cfg(all(
-    target_os = "macos",
-    not(any(target_arch = "aarch64", target_arch = "x86_64"))
-))]
-const ARCH_OS: Result<&str, LoaderError> = Err(LoaderError::WasiSDKPlatform);
-
-#[cfg(all(target_os = "windows", target_arch = "aarch64"))]
-const ARCH_OS: Result<&str, LoaderError> = Ok("arm64-windows");
-#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
-const ARCH_OS: Result<&str, LoaderError> = Ok("x86_64-windows");
-#[cfg(all(
-    target_os = "windows",
-    not(any(target_arch = "aarch64", target_arch = "x86_64"))
-))]
-const ARCH_OS: Result<&str, LoaderError> = Err(LoaderError::WasiSDKPlatform);
-
-#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-const ARCH_OS: Result<&str, LoaderError> = Ok("arm64-linux");
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-const ARCH_OS: Result<&str, LoaderError> = Ok("x86_64-linux");
-#[cfg(all(
-    target_os = "linux",
-    not(any(target_arch = "aarch64", target_arch = "x86_64"))
-))]
-const ARCH_OS: Result<&str, LoaderError> = Err(LoaderError::WasiSDKPlatform);
-
-#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
-const ARCH_OS: Result<&str, LoaderError> = Err(LoaderError::WasiSDKPlatform);
+const ARCH_OS: Result<&str, LoaderError> = cfg_select! {
+    all(target_os = "macos", target_arch = "aarch64") => Ok("arm64-macos"),
+    all(target_os = "macos", target_arch = "x86_64") => Ok("x86_64-macos"),
+    all(target_os = "windows", target_arch = "aarch64") => Ok("arm64-windows"),
+    all(target_os = "windows", target_arch = "x86_64") => Ok("x86_64-windows"),
+    all(target_os = "linux", target_arch = "aarch64") => Ok("arm64-linux"),
+    all(target_os = "linux", target_arch = "x86_64") => Ok("x86_64-linux"),
+    _ => Err(LoaderError::WasiSDKPlatform),
+};
 
 pub fn run_wasm(args: &BuildWasm) -> Result<()> {
     let mut emscripten_flags = if args.debug {
