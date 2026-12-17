@@ -813,6 +813,20 @@ fn test_parsing_extras_before_eof_with_only_immediate_tokens() {
 }
 
 #[test]
+fn test_parsing_unterminated_non_terminal_extra_at_eof() {
+    let mut parser = Parser::new();
+    parser.set_language(&get_language("rust")).unwrap();
+
+    // A block comment is a non-terminal extra. A missing `*/` ends it at the end of input, and the
+    // parser is then back in the state it was in before the comment.
+    let tree = parser.parse("fn main() {}\n/*", None).unwrap();
+    assert_eq!(
+        tree.root_node().to_sexp(),
+        "(source_file (function_item name: (identifier) parameters: (parameters) body: (block)) (block_comment (MISSING \"*/\")))"
+    );
+}
+
+#[test]
 fn test_parsing_after_editing_text_after_a_non_terminal_extra() {
     let mut parser = Parser::new();
     parser

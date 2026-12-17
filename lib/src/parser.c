@@ -1051,12 +1051,12 @@ static StackVersion ts_parser__reduce(
   uint32_t count,
   int32_t dynamic_precedence,
   uint16_t production_id,
-  bool is_fragile,
-  bool end_of_non_terminal_extra
+  bool is_fragile
 ) {
   uint32_t initial_version_count = ts_stack_version_count(self->stack);
   // A tree that a version already finished competes with the versions left until they finish.
   bool has_competitors = initial_version_count > 1 || self->finished_tree.ptr;
+  TSStateId top_state = ts_stack_state(self->stack, version);
 
   // Pop the given number of nodes from the given version of the parse stack.
   // If stack versions have previously merged, then there may be more than one
@@ -1133,7 +1133,12 @@ static StackVersion ts_parser__reduce(
 
     TSStateId state = ts_stack_state(self->stack, slice_version);
     TSStateId next_state = ts_language_next_state(self->language, state, symbol);
-    if (end_of_non_terminal_extra && next_state == state) {
+    // The reduction that ends a non-terminal extra returns to the state before it, and is made
+    // from a state with no lexer, as the states at the end of a non-terminal extra are.
+    if (
+      next_state == state &&
+      ts_language_lex_mode_for_state(self->language, top_state).lex_state == (uint16_t)-1
+    ) {
       parent.ptr->extra = true;
     }
     if (is_fragile || pop.size > 1 || has_competitors) {
@@ -1317,7 +1322,7 @@ static bool ts_parser__do_all_potential_reductions(
       reduction_version = ts_parser__reduce(
         self, version, action.symbol, action.count,
         action.dynamic_precedence, action.production_id,
-        true, false
+        true
       );
     }
 
@@ -1846,12 +1851,11 @@ static bool ts_parser__advance(
           uint32_t action_count = table_entry.action_count;
           if (last_action->type == TSParseActionTypeShift && last_action->shift.repetition) action_count--;
           bool is_fragile = action_count > 1;
-          bool end_of_non_terminal_extra = lookahead.ptr == NULL;
           LOG("reduce sym:%s, child_count:%u", SYM_NAME(action.reduce.symbol), action.reduce.child_count);
           StackVersion reduction_version = ts_parser__reduce(
             self, version, action.reduce.symbol, action.reduce.child_count,
             action.reduce.dynamic_precedence, action.reduce.production_id,
-            is_fragile, end_of_non_terminal_extra
+            is_fragile
           );
           did_reduce = true;
           if (reduction_version != STACK_VERSION_NONE) {
