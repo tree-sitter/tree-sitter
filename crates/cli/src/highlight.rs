@@ -201,10 +201,8 @@ fn parse_style(style: &mut Style, json: Value) {
                 "underline" if value == Value::Bool(true) => {
                     style.ansi = style.ansi.underline();
                 }
-                "color" => {
-                    if let Some(color) = parse_color(value) {
-                        style.ansi = style.ansi.fg_color(Some(color));
-                    }
+                "color" if let Some(color) = parse_color(value) => {
+                    style.ansi = style.ansi.fg_color(Some(color));
                 }
                 _ => {}
             }

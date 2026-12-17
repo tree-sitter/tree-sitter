@@ -1408,28 +1408,20 @@ fn parse_header(
                 });
             }
             ":skip" => seen_skip = true,
-            ":platform" => {
-                if let Some(platforms) = attribute_parameter(trimmed, ":platform") {
-                    platform = Some(platform.unwrap_or(false) || platforms == std::env::consts::OS);
-                } else {
-                    attribute_error = Some(TestFileError::MissingParameter {
-                        line: line_num + 1,
-                        attribute: attribute.to_string(),
-                    });
-                }
+            ":platform" if let Some(platforms) = attribute_parameter(trimmed, ":platform") => {
+                platform = Some(platform.unwrap_or(false) || platforms == std::env::consts::OS);
             }
             ":fail-fast" => fail_fast = true,
             ":error" => seen_error = true,
             ":fails" => seen_fails = true,
-            ":language" => {
-                if let Some(lang) = attribute_parameter(trimmed, ":language") {
-                    languages.push(lang.into());
-                } else {
-                    attribute_error = Some(TestFileError::MissingParameter {
-                        line: line_num + 1,
-                        attribute: attribute.to_string(),
-                    });
-                }
+            ":language" if let Some(lang) = attribute_parameter(trimmed, ":language") => {
+                languages.push(lang.into());
+            }
+            ":platform" | ":language" => {
+                attribute_error = Some(TestFileError::MissingParameter {
+                    line: line_num + 1,
+                    attribute: attribute.to_string(),
+                });
             }
             ":cst" => cst = true,
             _ if is_attribute => {

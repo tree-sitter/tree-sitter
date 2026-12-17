@@ -45,38 +45,15 @@ static WASM_TOOL_LOCK: Mutex<()> = Mutex::new(());
 const WASI_SDK_VERSION: &str = include_str!("../wasi-sdk-version").trim_ascii();
 const BINARYEN_VERSION: &str = include_str!("../binaryen-version").trim_ascii();
 
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-const ARCH_OS: Result<&str, LoaderError> = Ok("arm64-macos");
-#[cfg(all(target_os = "macos", target_arch = "x86_64"))]
-const ARCH_OS: Result<&str, LoaderError> = Ok("x86_64-macos");
-#[cfg(all(
-    target_os = "macos",
-    not(any(target_arch = "aarch64", target_arch = "x86_64"))
-))]
-const ARCH_OS: Result<&str, LoaderError> = Err(LoaderError::WasiSDKPlatform);
-
-#[cfg(all(target_os = "windows", target_arch = "aarch64"))]
-const ARCH_OS: Result<&str, LoaderError> = Ok("arm64-windows");
-#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
-const ARCH_OS: Result<&str, LoaderError> = Ok("x86_64-windows");
-#[cfg(all(
-    target_os = "windows",
-    not(any(target_arch = "aarch64", target_arch = "x86_64"))
-))]
-const ARCH_OS: Result<&str, LoaderError> = Err(LoaderError::WasiSDKPlatform);
-
-#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-const ARCH_OS: Result<&str, LoaderError> = Ok("arm64-linux");
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-const ARCH_OS: Result<&str, LoaderError> = Ok("x86_64-linux");
-#[cfg(all(
-    target_os = "linux",
-    not(any(target_arch = "aarch64", target_arch = "x86_64"))
-))]
-const ARCH_OS: Result<&str, LoaderError> = Err(LoaderError::WasiSDKPlatform);
-
-#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
-const ARCH_OS: Result<&str, LoaderError> = Err(LoaderError::WasiSDKPlatform);
+const ARCH_OS: Result<&str, LoaderError> = cfg_select! {
+    all(target_os = "macos", target_arch = "aarch64") => Ok("arm64-macos"),
+    all(target_os = "macos", target_arch = "x86_64") => Ok("x86_64-macos"),
+    all(target_os = "windows", target_arch = "aarch64") => Ok("arm64-windows"),
+    all(target_os = "windows", target_arch = "x86_64") => Ok("x86_64-windows"),
+    all(target_os = "linux", target_arch = "aarch64") => Ok("arm64-linux"),
+    all(target_os = "linux", target_arch = "x86_64") => Ok("x86_64-linux"),
+    _ => Err(LoaderError::WasiSDKPlatform),
+};
 
 pub type LoaderResult<T> = Result<T, LoaderError>;
 
@@ -1173,16 +1150,10 @@ impl Loader {
             };
 
             if compile {
-                let compile_wasm;
-                #[cfg(feature = "wasm")]
-                {
-                    compile_wasm = self.wasm_store.lock().unwrap().is_some();
-                }
-                #[cfg(not(feature = "wasm"))]
-                {
-                    compile_wasm = false;
+                let compile_wasm = cfg_select! {
+                    feature = "wasm" => self.wasm_store.lock().unwrap().is_some(),
+                    _ => false,
                 };
-                #[cfg(feature = "wasm")]
                 if compile_wasm {
                     self.compile_parser_to_wasm(
                         &config.name,
@@ -1193,8 +1164,7 @@ impl Loader {
                             .and_then(|p| p.strip_prefix(config.src_path).ok()),
                         &output_path,
                     )?;
-                }
-                if !compile_wasm {
+                } else {
                     self.compile_parser_to_dylib(&config)?;
                     if config.scanner_path.is_some() {
                         Self::check_external_scanner(&output_path);

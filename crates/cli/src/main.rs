@@ -618,13 +618,11 @@ pub enum Shell {
 /// Complete `action` if the wasm feature is enabled, otherwise return an error
 macro_rules! checked_wasm {
     ($action:block) => {
-        #[cfg(feature = "wasm")]
-        {
-            $action
-        }
-        #[cfg(not(feature = "wasm"))]
-        {
-            Err(anyhow!("--wasm flag specified, but this build of tree-sitter-cli does not include the wasm feature"))?;
+        cfg_select! {
+            feature = "wasm" => $action
+            _ => {
+                Err(anyhow!("--wasm flag specified, but this build of tree-sitter-cli does not include the wasm feature"))?;
+            }
         }
     };
 }
