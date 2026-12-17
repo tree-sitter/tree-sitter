@@ -487,9 +487,12 @@ fn generate_node_bindings(
             generate_file(path, JS_BINDING_CC_TEMPLATE, ctx.language_name, opts)
         })?;
 
-        missing_path(ctx.repo_path.join("binding.gyp"), |path| {
-            generate_file(path, BINDING_GYP_TEMPLATE, ctx.language_name, opts)
-        })?;
+        missing_path_else(
+            ctx.repo_path.join("binding.gyp"),
+            ctx.allow_update,
+            |path| generate_file(path, BINDING_GYP_TEMPLATE, ctx.language_name, opts),
+            |path| update_binding_gyp(path, ctx.language_name, opts),
+        )?;
 
         Ok(())
     })?;
@@ -813,6 +816,34 @@ fn update_node_binding_test_js(path: &Path) -> Result<()> {
             .replace(", () =>", ", async () =>")
             .replace("  assert", "  await assert");
         write_file(path, contents)?;
+    }
+    Ok(())
+}
+
+fn update_binding_gyp(path: &Path, language_name: &str, opts: &GenerateOpts) -> Result<()> {
+    let mut contents = fs::read_to_string(path)?;
+    if contents.contains("-Wl,-z,relro,-z,now") {
+        return Ok(());
+    }
+    if contents.contains("\"conditions\": [") {
+        info!("Adding full RELRO linker flags to binding.gyp");
+        contents = contents.replace(
+            "\"conditions\": [",
+            concat!(
+                "\"conditions\": [\n",
+                "        [\"OS=='linux'\", {\n",
+                "          \"ldflags\": [\n",
+                "            \"-Wl,-z,relro,-z,now\",\n",
+                "          ],\n",
+                "        }],",
+            ),
+        );
+        write_file(path, contents)?;
+    } else {
+        // Older `binding.gyp` files predate the `conditions` key, so replace
+        // the whole file with the current template instead
+        info!("Updating binding.gyp");
+        generate_file(path, BINDING_GYP_TEMPLATE, language_name, opts)?;
     }
     Ok(())
 }
