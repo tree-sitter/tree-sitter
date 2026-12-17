@@ -3,6 +3,8 @@
 
 #include "tree_sitter/api.h"
 
+#include <string.h>
+
 #define POINT_ZERO ((TSPoint) {0, 0})
 #define POINT_MAX ((TSPoint) {UINT32_MAX, UINT32_MAX})
 
@@ -42,7 +44,10 @@ static inline bool point_gte(TSPoint a, TSPoint b) {
 }
 
 static inline bool point_eq(TSPoint a, TSPoint b) {
-  return a.row == b.row && a.column == b.column;
+  uint64_t x, y;
+  memcpy(&x, &a, sizeof(x));
+  memcpy(&y, &b, sizeof(y));
+  return x == y;
 }
 
 #endif
