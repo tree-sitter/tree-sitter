@@ -1425,6 +1425,7 @@ static void ts_parser__recover(
   StackSummary *summary = ts_stack_get_summary(self->stack, version);
   uint32_t node_count_since_error = ts_stack_node_count_since_error(self->stack, version);
   uint32_t current_error_cost = ts_stack_error_cost(self->stack, version);
+  bool has_other_version = previous_version_count > 1 || self->finished_tree.ptr;
 
   // When the parser is in the error state, there are two strategies for recovering with a
   // given lookahead token:
@@ -1461,12 +1462,14 @@ static void ts_parser__recover(
       if (would_merge) continue;
 
       // Do not recover if the result would clearly be worse than some existing stack version.
-      uint32_t new_cost =
-        current_error_cost +
-        entry.depth * ERROR_COST_PER_SKIPPED_TREE +
-        (position.bytes - entry.position.bytes) * ERROR_COST_PER_SKIPPED_CHAR +
-        (position.extent.row - entry.position.extent.row) * ERROR_COST_PER_SKIPPED_LINE;
-      if (ts_parser__better_version_exists(self, version, false, new_cost)) break;
+      if (has_other_version) {
+        uint32_t new_cost =
+          current_error_cost +
+          entry.depth * ERROR_COST_PER_SKIPPED_TREE +
+          (position.bytes - entry.position.bytes) * ERROR_COST_PER_SKIPPED_CHAR +
+          (position.extent.row - entry.position.extent.row) * ERROR_COST_PER_SKIPPED_LINE;
+        if (ts_parser__better_version_exists(self, version, false, new_cost)) break;
+      }
 
       // If the current lookahead token is valid in some previous state, recover to that state.
       // Then stop looking for further recoveries.
@@ -1523,14 +1526,16 @@ static void ts_parser__recover(
   }
 
   // Do not recover if the result would clearly be worse than some existing stack version.
-  uint32_t new_cost =
-    current_error_cost + ERROR_COST_PER_SKIPPED_TREE +
-    ts_subtree_total_bytes(lookahead) * ERROR_COST_PER_SKIPPED_CHAR +
-    ts_subtree_total_size(lookahead).extent.row * ERROR_COST_PER_SKIPPED_LINE;
-  if (ts_parser__better_version_exists(self, version, false, new_cost)) {
-    ts_stack_halt(self->stack, version);
-    ts_subtree_release(&self->tree_pool, lookahead);
-    return;
+  if (ts_stack_version_count(self->stack) > 1 || self->finished_tree.ptr) {
+    uint32_t new_cost =
+      current_error_cost + ERROR_COST_PER_SKIPPED_TREE +
+      ts_subtree_total_bytes(lookahead) * ERROR_COST_PER_SKIPPED_CHAR +
+      ts_subtree_total_size(lookahead).extent.row * ERROR_COST_PER_SKIPPED_LINE;
+    if (ts_parser__better_version_exists(self, version, false, new_cost)) {
+      ts_stack_halt(self->stack, version);
+      ts_subtree_release(&self->tree_pool, lookahead);
+      return;
+    }
   }
 
   // If the current lookahead token is an extra token, mark it as extra. This means it won't
