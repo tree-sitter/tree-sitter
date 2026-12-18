@@ -187,7 +187,7 @@ static inline TS_ALWAYS_INLINE bool ts_tree_cursor_find(
           TreeCursorEntry child;
           has_entry = ts_tree_cursor_first_entry(language, &entry, &child);
           ts_tree_cursor_store(ts_tree_cursor_push(self), &entry);
-          entry = child;
+          if(has_entry) entry = child;
           continue;
         }
         case TreeCursorSkip:
