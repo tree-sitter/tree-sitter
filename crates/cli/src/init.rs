@@ -534,7 +534,7 @@ fn generate_c_bindings(ctx: &InitContext, opts: &GenerateOpts, bindings_dir: &Pa
             |path| {
                 regenerate_if_missing(
                     path,
-                    "Could not find TREE_SITTER_CLI",
+                    "LINKER:-z,relro,-z,now",
                     CMAKELISTS_TXT_TEMPLATE,
                     ctx.language_name,
                     opts,

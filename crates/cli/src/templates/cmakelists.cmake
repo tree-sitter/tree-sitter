@@ -75,6 +75,9 @@ set_target_properties(tree-sitter-KEBAB_PARSER_NAME
                       POSITION_INDEPENDENT_CODE ON
                       SOVERSION ${TREE_SITTER_ABI_VERSION}.${PROJECT_VERSION_MAJOR}
                       DEFINE_SYMBOL "")
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    target_link_options(tree-sitter-KEBAB_PARSER_NAME PRIVATE "LINKER:-z,relro,-z,now")
+endif()
 
 configure_file(bindings/c/tree-sitter-KEBAB_PARSER_NAME.pc.in
                tree-sitter-KEBAB_PARSER_NAME.pc @ONLY)
