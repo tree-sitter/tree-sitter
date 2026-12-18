@@ -213,6 +213,9 @@ jobs:
           CC=gcc; AR=ar
         fi
         make -j CFLAGS="$CFLAGS" CC=$CC AR=$AR
+        # GCC only reports some warnings when optimizing.
+        make -B -j CFLAGS="-O3 $CFLAGS" CC=$CC AR=$AR
+        make -B -j CFLAGS="-O2 -DNDEBUG $CFLAGS" CC=$CC AR=$AR
       env:
         PLATFORM: ${{ matrix.platform }}
         CFLAGS: -g -Werror -Wall -Wextra -Wshadow -Wpedantic -Werror=incompatible-pointer-types -Werror=strict-aliasing -Wstrict-aliasing=2
