@@ -66,6 +66,10 @@ This avoids the dependency on a JavaScript runtime entirely. The native QuickJS 
 with ESM as well as with CommonJS in strict mode. If your grammar depends on `npm` to install dependencies such as base
 grammars, the native runtime can be used *after* running `npm install`.
 
+Starting from version 0.28, you can also pass in `qjs` to use the [QuickJS-ng](https://github.com/quickjs-ng/quickjs) executable.
+This requires QuickJS-ng 0.19.0 or later. As with the native runtime, CommonJS grammars run in strict mode. Unlike it, `qjs`
+doesn't provide `require` or resolve imports from `node_modules`, so grammars that use either need a different runtime.
+
 ### `--disable-optimization`
 
 Disable optimizations when generating the parser. Currently, this only affects the merging of compatible parse states.
