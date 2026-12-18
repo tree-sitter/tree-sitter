@@ -122,7 +122,7 @@ recur:
 
 /// Get the number of nodes in the subtree, for the purpose of measuring
 /// how much progress has been made by a given version of the stack.
-static uint32_t stack__subtree_node_count(Subtree subtree) {
+static inline uint32_t stack__subtree_node_count(Subtree subtree) {
   uint32_t count = ts_subtree_visible_descendant_count(subtree);
   if (ts_subtree_visible(subtree)) count++;
 
@@ -160,7 +160,11 @@ static StackNode *stack_node_new(
     node->dynamic_precedence = previous_node->dynamic_precedence;
     node->node_count = previous_node->node_count;
 
-    if (subtree.ptr) {
+    if (subtree.data.is_inline) {
+      // An inline subtree is a leaf that is never missing. It adds only its size and visibility.
+      node->position = length_add(node->position, ts_subtree_total_size(subtree));
+      node->node_count += subtree.data.visible;
+    } else if (subtree.ptr) {
       node->error_cost += ts_subtree_error_cost(subtree);
       node->position = length_add(node->position, ts_subtree_total_size(subtree));
       node->node_count += stack__subtree_node_count(subtree);
