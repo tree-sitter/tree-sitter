@@ -60,6 +60,26 @@ jobs:
 
           rm -r artifacts/tree-sitter.wasm
 
+          if [[ "$TAG_NAME" == nightly ]]; then
+            lib_prefix="libtree-sitter-nightly-$(git rev-parse --short=9 HEAD)"
+          else
+            lib_prefix="libtree-sitter-${TAG_NAME#v}"
+          fi
+
+          git archive --format=tar.gz \
+            --prefix="${lib_prefix}/" \
+            HEAD -- \
+            CMakeLists.txt \
+            LICENSE \
+            Makefile \
+            README.md \
+            build.zig \
+            build.zig.zon \
+            lib/include \
+            lib/src \
+            lib/tree-sitter.pc.in \
+            > target/libtree-sitter.tar.gz
+
           for platform in $(cd artifacts; ls | sed 's/^tree-sitter\.//'); do
             exe=$(ls artifacts/tree-sitter.$platform/tree-sitter*)
             chmod +x $exe
@@ -76,6 +96,7 @@ jobs:
             target/tree-sitter-*.gz
             target/tree-sitter-cli-*.zip
             target/web-tree-sitter.tar.gz
+            target/libtree-sitter.tar.gz
 
       - if: env.TAG_NAME == 'nightly'
         run: |
@@ -90,7 +111,8 @@ jobs:
           gh release create ${{ env.TAG_NAME }} $PRERELEASE \
             target/tree-sitter-*.gz \
             target/tree-sitter-cli-*.zip \
-            target/web-tree-sitter.tar.gz
+            target/web-tree-sitter.tar.gz \
+            target/libtree-sitter.tar.gz
         env:
           GH_TOKEN: ${{ github.token }}
 
