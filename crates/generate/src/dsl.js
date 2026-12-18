@@ -551,6 +551,7 @@ function getEnv(name) {
   if (globalThis.native) return globalThis.__ts_grammar_path;
   if (globalThis.process) return process.env[name]; // Node/Bun
   if (globalThis.Deno) return Deno.env.get(name); // Deno
+  if (globalThis.std) return std.getenv(name); // QuickJS
   throw Error("Unsupported JS runtime");
 }
 
@@ -570,11 +571,12 @@ globalThis.grammar = grammar;
 globalThis.field = field;
 globalThis.RustRegex = RustRegex;
 
+if (globalThis.std) globalThis.module = { exports: {} }; // QuickJS
 const grammarPath = getEnv("TREE_SITTER_GRAMMAR_PATH");
 let result = await import(grammarPath);
 let grammarObj = result.default?.grammar ?? result.grammar;
 
-if (globalThis.native && !grammarObj) {
+if ((globalThis.native || globalThis.std) && !grammarObj) {
   grammarObj = module.exports.grammar;
 }
 
@@ -590,6 +592,8 @@ if (globalThis.native) {
   process.stdout.write(output);
 } else if (globalThis.Deno) { // Deno
   Deno.stdout.writeSync(new TextEncoder().encode(output));
+} else if (globalThis.std) { // QuickJS
+  std.out.puts(output);
 } else {
   throw Error("Unsupported JS runtime");
 }
