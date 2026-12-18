@@ -617,7 +617,7 @@ fn generate_python_bindings(
             |path| {
                 regenerate_if_missing(
                     path,
-                    "abi3.abi3t",
+                    "-Wl,-z,relro,-z,now",
                     SETUP_PY_TEMPLATE,
                     ctx.language_name,
                     opts,
