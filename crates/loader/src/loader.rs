@@ -1282,6 +1282,8 @@ impl Loader {
                 if !sanitizing {
                     command.arg("-Wl,--no-undefined");
                 }
+                #[cfg(target_os = "linux")]
+                command.arg("-Wl,-z,relro,-z,now");
                 #[cfg(target_os = "openbsd")]
                 command.arg("-lc");
             }
