@@ -87,6 +87,10 @@ set_target_properties(tree-sitter
 
 target_compile_definitions(tree-sitter PRIVATE _POSIX_C_SOURCE=200112L _DEFAULT_SOURCE _BSD_SOURCE _DARWIN_C_SOURCE)
 
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  target_link_options(tree-sitter PRIVATE "LINKER:-z,relro,-z,now")
+endif()
+
 if(WIN32 AND BUILD_SHARED_LIBS)
   if(TREE_SITTER_FEATURE_WASM)
     target_sources(tree-sitter PRIVATE "${PROJECT_SOURCE_DIR}/lib/src/tree_sitter_wasm.def")

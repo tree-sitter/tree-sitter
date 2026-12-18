@@ -49,6 +49,9 @@ else
 	SOEXTVER = $(SOEXT).$(SONAME_MAJOR).$(SONAME_MINOR)
 	LINKSHARED += -shared -Wl,-soname,libtree-sitter.$(SOEXTVER)
 	override CFLAGS += -fno-semantic-interposition
+ifneq ($(findstring linux,$(MACHINE)),)
+	LINKSHARED += -Wl,-z,relro,-z,now
+endif
 ifneq ($(filter $(shell uname),FreeBSD NetBSD DragonFly),)
 	PCLIBDIR := $(PREFIX)/libdata/pkgconfig
 endif
