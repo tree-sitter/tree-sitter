@@ -669,12 +669,16 @@ fn load_js_grammar_file(grammar_path: &Path, js_runtime: Option<&str>) -> JSResu
         return quickjs::execute_native_runtime(&grammar_path);
     }
 
+    let js_runtime = js_runtime.unwrap_or("node");
+
     // The "file:///" prefix is incompatible with the quickjs runtime, but is required
     // for node and bun
     #[cfg(windows)]
-    let grammar_path = PathBuf::from(format!("file:///{}", grammar_path.display()));
-
-    let js_runtime = js_runtime.unwrap_or("node");
+    let grammar_path = if js_runtime == "qjs" {
+        grammar_path
+    } else {
+        PathBuf::from(format!("file:///{}", grammar_path.display()))
+    };
 
     let mut js_command = Command::new(js_runtime);
     match js_runtime {
@@ -686,6 +690,9 @@ fn load_js_grammar_file(grammar_path: &Path, js_runtime: Option<&str>) -> JSResu
         }
         "deno" => {
             js_command.args(["run", "--allow-all", "-"]);
+        }
+        "qjs" => {
+            js_command.args(["--std", "--module", "-"]);
         }
         _ => {}
     }
