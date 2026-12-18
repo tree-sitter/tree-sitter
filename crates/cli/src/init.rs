@@ -860,7 +860,20 @@ fn update_c_makefile(path: &Path, opts: &GenerateOpts) -> Result<()> {
             "\n\n# repository",
             &format!("\nDESCRIPTION := {description}\n\n# repository"),
         );
-        write_file(path, contents)?;
+        write_file(path, &contents)?;
+    }
+    if !contents.contains("-Wl,-z,relro,-z,now") {
+        info!("Adding full RELRO linker flags to Makefile");
+        contents = contents.replace(
+            "\tLINKSHARED = -shared -Wl,-soname,lib$(LANGUAGE_NAME).$(SOEXTVER)\n",
+            concat!(
+                "\tLINKSHARED = -shared -Wl,-soname,lib$(LANGUAGE_NAME).$(SOEXTVER)\n",
+                "ifneq ($(findstring linux,$(MACHINE)),)\n",
+                "\tLINKSHARED += -Wl,-z,relro,-z,now\n",
+                "endif\n",
+            ),
+        );
+        write_file(path, &contents)?;
     }
     Ok(())
 }
