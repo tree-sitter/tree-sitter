@@ -25,6 +25,8 @@ class BuildExt(build_ext):
             ext.extra_compile_args = ["-std=c11", "-fvisibility=hidden"]
         else:
             ext.extra_compile_args = ["/std:c11", "/utf-8"]
+        if self.plat_name.startswith("linux"):
+            ext.extra_link_args = ["-Wl,-z,relro,-z,now"]
         if path.exists("src/scanner.c"):
             ext.sources.append("src/scanner.c")
         if ext.py_limited_api:
