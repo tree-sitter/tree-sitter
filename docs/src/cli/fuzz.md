@@ -17,15 +17,15 @@ A list of test names to skip fuzzing.
 
 The directory containing the parser. This is primarily useful in multi-language repositories.
 
-### `-p/--grammar-path`
+### `-p/--grammar-path <PATH>`
 
 The path to the directory containing the grammar.
 
-### `--lib-path`
+### `--lib-path <LIB_PATH>`
 
 The path to the parser's dynamic library. This is used instead of the cached or automatically generated dynamic library.
 
-### `--lang-name`
+### `--lang-name <LANG_NAME>`
 
 If `--lib-path` is used, the name of the language used to extract the library's language function
 

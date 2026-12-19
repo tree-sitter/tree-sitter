@@ -3,7 +3,7 @@
 The `version` command upgrades the version of your grammar.
 
 ```bash
-tree-sitter version <VERSION> # Aliases: publish
+tree-sitter version [OPTIONS] [VERSION] # Aliases: publish
 ```
 
 This will update the version in several files, if they exist:
@@ -16,6 +16,7 @@ This will update the version in several files, if they exist:
 * Makefile
 * CMakeLists.txt
 * pyproject.toml
+* build.zig.zon
 
 Alternative forms can use the version in `tree-sitter.json` to bump automatically:
 
@@ -46,7 +47,7 @@ Note that some of the binding updates require access to external tooling:
 
 The path to the directory containing the grammar.
 
-### `--bump`
+### `--bump <BUMP>`
 
 Automatically bump the version. Possible values are:
 

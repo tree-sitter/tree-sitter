@@ -18,11 +18,11 @@ The path to a file that contains paths to source files to parse.
 
 The path to the directory containing the grammar.
 
-### `-l/--lib-path`
+### `-l/--lib-path <LIB_PATH>`
 
 The path to the parser's dynamic library. This is used instead of the cached or automatically generated dynamic library.
 
-### `--lang-name`
+### `--lang-name <LANG_NAME>`
 
 If `--lib-path` is used, the name of the language used to extract the library's language function
 
@@ -30,9 +30,11 @@ If `--lib-path` is used, the name of the language used to extract the library's 
 
 The language scope to use for parsing. This is useful when the language is ambiguous.
 
-### `-d/--debug`
+### `-d/--debug [<DEBUG>]`
 
-Outputs parsing and lexing logs. This logs to stderr.
+Outputs parsing and lexing logs. This logs to stderr. The optional value selects the format: `normal` (the default)
+prints each message as is, `pretty` colors each message by the parse stack version being processed, and `quiet` prints
+nothing.
 
 ### `-0/--debug-build`
 
@@ -105,7 +107,7 @@ Parse a specific test in the corpus. The test number is the same number that app
 
 ### `-r/--rebuild`
 
-Force a rebuild of the parser before running tests.
+Force a rebuild of the parser before parsing.
 
 ### `--no-ranges`
 
