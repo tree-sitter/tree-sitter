@@ -124,8 +124,9 @@ struct Generate {
     /// The path to output the generated source files
     #[arg(long, short, value_name = "DIRECTORY")]
     pub output: Option<PathBuf>,
-    /// Produce a report of the states for the given rule, use `-` to report every rule
-    #[arg(long, conflicts_with = "json_summary")]
+    /// Produce a report of the states for the given rule, use `-` to report only the state count
+    /// of each rule, or `*` to report the states of every rule
+    #[arg(long, value_name = "RULE", conflicts_with = "json_summary")]
     pub report_states_for_rule: Option<String>,
     /// Report conflicts in a JSON format
     #[arg(long, conflicts_with = "report_states_for_rule")]
