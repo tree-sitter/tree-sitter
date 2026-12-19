@@ -107,7 +107,7 @@ An example theme can be seen below:
   "constant.builtin": {
     "color": 94,
     "bold": true
-  },
+  }
 }
 ```
 

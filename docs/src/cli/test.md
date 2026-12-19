@@ -24,11 +24,11 @@ Only run tests from the given filename in the corpus.
 
 The path to the directory containing the grammar.
 
-### `--lib-path`
+### `-l/--lib-path <LIB_PATH>`
 
 The path to the parser's dynamic library. This is used instead of the cached or automatically generated dynamic library.
 
-### `--lang-name`
+### `--lang-name <LANG_NAME>`
 
 If `--lib-path` is used, the name of the language used to extract the library's language function
 

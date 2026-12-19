@@ -182,7 +182,7 @@ Each key is a language name, and the value is a boolean.
 - `node` (default: `true`)
 - `python` (default: `true`)
 - `rust` (default: `true`)
-- `swift` (default: `false`)
+- `swift` (default: `true`)
 - `zig` (default: `false`)
 
 ## Options

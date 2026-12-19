@@ -37,7 +37,7 @@ Compile the parser as a Wasm module. This command looks for the [Wasi SDK][wasi_
 environment variable. If you don't have the binary, the CLI will attempt to download it for you to `<CACHE_DIR>/tree-sitter/wasi-sdk/`,
 where `<CACHE_DIR>` is resolved according to the [XDG base directory][XDG] or Window's [Known_Folder_Locations][Known_Folder].
 
-### `-o/--output`
+### `-o/--output <OUTPUT>`
 
 Specify where to output the shared object file (native or Wasm). This flag accepts either an absolute path or a relative
 path. If you don't supply this flag, the CLI will attempt to figure out what the language name is based on the parent
