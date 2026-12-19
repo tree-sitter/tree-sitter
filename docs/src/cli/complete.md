@@ -9,7 +9,7 @@ tree-sitter complete --shell <SHELL> # Aliases: comp
 
 ## Options
 
-### `--shell <SHELL>`
+### `-s/--shell <SHELL>`
 
 The shell for which to generate the completion script.
 

@@ -37,13 +37,15 @@ recovery state, what keywords were extracted, what states were split and why, an
 
 ### `--abi <VERSION>`
 
-The ABI to use for parser generation. The default is ABI 15, with ABI 14 being a supported target.
+The ABI to use for parser generation. The default is ABI 15, with ABI 14 being a supported target. Pass `latest` to
+generate the newest ABI that the CLI supports. This value can also be set via the `TREE_SITTER_ABI_VERSION` environment
+variable.
 
 ### `--no-parser`
 
 Only generate `grammar.json` and `node-types.json`
 
-### `-o/--output`
+### `-o/--output <DIRECTORY>`
 
 The directory to place the generated parser in. The default is `src/` in the current directory.
 
@@ -66,6 +68,6 @@ This avoids the dependency on a JavaScript runtime entirely. The native QuickJS 
 with ESM as well as with CommonJS in strict mode. If your grammar depends on `npm` to install dependencies such as base
 grammars, the native runtime can be used *after* running `npm install`.
 
-### `--disable-optimization`
+### `--disable-optimizations`
 
 Disable optimizations when generating the parser. Currently, this only affects the merging of compatible parse states.

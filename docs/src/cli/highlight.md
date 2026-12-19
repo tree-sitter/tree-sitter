@@ -75,4 +75,11 @@ Highlight the contents of a specific test.
 
 ### `-r/--rebuild`
 
-Force a rebuild of the parser before running the fuzzer.
+Force a rebuild of the parser before highlighting.
+
+### `--encoding <ENCODING>`
+
+Set the encoding of the input file. By default, the CLI will look for the [`BOM`][bom] to determine if the file is encoded
+in `UTF-16BE` or `UTF-16LE`. If no `BOM` is present, `UTF-8` is the default. One of `utf8`, `utf16-le`, `utf16-be`.
+
+[bom]: https://en.wikipedia.org/wiki/Byte_order_mark
