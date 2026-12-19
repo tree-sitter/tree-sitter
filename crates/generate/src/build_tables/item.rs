@@ -374,13 +374,6 @@ pub struct ParseItemSetEntry<'a> {
     pub following_reserved_word_set: ReservedWordSetId,
 }
 
-/// A [`ParseItemSetCore`] is like a [`ParseItemSet`], but without the lookahead
-/// information. Parse states with the same core are candidates for merging.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ParseItemSetCore<'a> {
-    pub entries: Vec<ParseItem<'a>>,
-}
-
 pub struct ParseItemDisplay<'a>(
     pub &'a ParseItem<'a>,
     pub &'a SyntaxGrammar,
@@ -526,13 +519,6 @@ impl<'a> ParseItemSet<'a> {
             },
         );
         &mut self.entries[index]
-    }
-
-    #[must_use]
-    pub fn core(&self) -> ParseItemSetCore<'a> {
-        ParseItemSetCore {
-            entries: self.entries.iter().map(|e| e.item).collect(),
-        }
     }
 }
 
@@ -799,23 +785,3 @@ impl PartialOrd for ParseItem<'_> {
 }
 
 impl Eq for ParseItem<'_> {}
-
-impl Hash for ParseItemSet<'_> {
-    fn hash<H: Hasher>(&self, hasher: &mut H) {
-        hasher.write_usize(self.entries.len());
-        for entry in &self.entries {
-            entry.item.hash(hasher);
-            entry.lookaheads.hash(hasher);
-            entry.following_reserved_word_set.hash(hasher);
-        }
-    }
-}
-
-impl Hash for ParseItemSetCore<'_> {
-    fn hash<H: Hasher>(&self, hasher: &mut H) {
-        hasher.write_usize(self.entries.len());
-        for item in &self.entries {
-            item.hash(hasher);
-        }
-    }
-}

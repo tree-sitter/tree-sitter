@@ -1,21 +1,18 @@
 use std::{
     cmp::Ordering,
     collections::{BTreeMap, BTreeSet, VecDeque},
-    hash::{BuildHasher as _, BuildHasherDefault},
+    hash::{Hash as _, Hasher as _},
     num::NonZeroU32,
 };
 
-use indexmap::{
-    IndexMap,
-    map::{RawEntryApiV1, raw_entry_v1::RawEntryMut},
-};
+use hashbrown::{HashTable, hash_table};
 use rustc_hash::{FxHashMap, FxHashSet, FxHasher};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use super::{
     SymbolIndexer,
-    item::{ParseItem, ParseItemSet, ParseItemSetCore, ParseItemSetEntry},
+    item::{LookaheadSetId, ParseItem, ParseItemSet, ParseItemSetEntry},
     item_set_builder::ParseItemSetBuilder,
 };
 use crate::{
@@ -27,9 +24,9 @@ use crate::{
     rules::{Associativity, NonTerminalIndex, Precedence, Symbol, SymbolView, TokenSet},
     strpool::StrPool,
     tables::{
-        ActionList, ActionListId, ActionListPool, FieldLocation, GotoAction, NonterminalEntries,
-        ParseAction, ParseState, ParseStateId, ParseTable, ParseTableEntry, ProductionInfo,
-        ProductionInfoId, SymbolListId, SymbolListPool, TerminalEntries,
+        ActionList, ActionListId, ActionListPool, CoreId, FieldLocation, GotoAction,
+        NonterminalEntries, ParseAction, ParseState, ParseStateId, ParseTable, ParseTableEntry,
+        ProductionInfo, ProductionInfoId, SymbolListId, SymbolListPool, TerminalEntries,
     },
 };
 
@@ -155,14 +152,219 @@ impl AuxiliarySymbolContexts {
 
 pub struct ParseStateInfo<'a> {
     pub preceding_symbols_by_id: Vec<SymbolSequence>,
-    item_sets_by_ids: IndexMap<ParseItemSet<'a>, ParseStateId, BuildHasherDefault<FxHasher>>,
+    /// By state id, each state's kernel, if they were kept.
+    kernels: Vec<ParseItemSet<'a>>,
     pub lookaheads: LookaheadSetPool,
 }
 
 impl<'a> ParseStateInfo<'a> {
     #[must_use]
     pub fn item_set(&self, id: ParseStateId) -> &ParseItemSet<'a> {
-        self.item_sets_by_ids.get_index(id as usize).unwrap().0
+        &self.kernels[id as usize]
+    }
+}
+
+/// The cores of the parse states built so far: the items of their kernels, without lookaheads.
+#[derive(Default)]
+struct ItemSetCores<'a> {
+    /// By core id, the core's items, in item order.
+    items: Vec<Box<[ParseItem<'a>]>>,
+    /// The core ids, by the hash of their items.
+    ids: HashTable<CoreId>,
+}
+
+impl<'a> ItemSetCores<'a> {
+    fn hash<'b>(items: impl Iterator<Item = &'b ParseItem<'a>>) -> u64
+    where
+        'a: 'b,
+    {
+        let mut hasher = FxHasher::default();
+        for item in items {
+            item.hash(&mut hasher);
+        }
+        hasher.finish()
+    }
+
+    /// The id of the core of `kernel`, added if it's new.
+    fn id(&mut self, kernel: &ParseItemSet<'a>) -> CoreId {
+        let kernel_items = || kernel.entries.iter().map(|entry| &entry.item);
+        let items = &self.items;
+        match self.ids.entry(
+            Self::hash(kernel_items()),
+            |&id| kernel_items().eq(items[id as usize].iter()),
+            |&id| Self::hash(items[id as usize].iter()),
+        ) {
+            hash_table::Entry::Occupied(entry) => *entry.get(),
+            hash_table::Entry::Vacant(entry) => {
+                let id = self.items.len() as u32;
+                entry.insert(id);
+                self.items.push(kernel_items().copied().collect());
+                id
+            }
+        }
+    }
+
+    /// The id of the core of `kernel`, if it has one.
+    fn find(&self, kernel: &ParseItemSet<'a>) -> Option<CoreId> {
+        let kernel_items = || kernel.entries.iter().map(|entry| &entry.item);
+        self.ids
+            .find(Self::hash(kernel_items()), |&id| {
+                kernel_items().eq(self.items[id as usize].iter())
+            })
+            .copied()
+    }
+}
+
+/// The core ids of the successors of the states processed so far, by the items of their kernels.
+///
+/// A closure's items depend only on its kernel's items, not on their lookaheads, and so do the
+/// items of a state's successors. But they depend on the productions the items were made from,
+/// while item equality ignores the symbols before an item's step until it has consumed a hidden
+/// child with fields. So two states with one core can have successors with different cores, and
+/// the successors are found by their kernel's items with their productions.
+#[derive(Default)]
+struct SuccessorCores<'a> {
+    /// By id, the items of a kernel, in item order.
+    kernel_items: Vec<Box<[ParseItem<'a>]>>,
+    /// The ids, by the hash of their kernel items' productions and steps.
+    ids: HashTable<u32>,
+    /// By id, the core ids of the successors, in symbol order.
+    core_ids: Vec<Box<[CoreId]>>,
+}
+
+impl<'a> SuccessorCores<'a> {
+    fn hash<'b>(items: impl Iterator<Item = &'b ParseItem<'a>>) -> u64
+    where
+        'a: 'b,
+    {
+        let mut hasher = FxHasher::default();
+        for item in items {
+            hasher.write_u32(item.variable_index);
+            hasher.write_u32(item.prod_id);
+            hasher.write_u32(item.step_index);
+            hasher.write_u8(item.has_preceding_inherited_fields.into());
+        }
+        hasher.finish()
+    }
+
+    /// Whether two items were made from the same production, and are at the same step.
+    const fn same_production_step(a: &ParseItem, b: &ParseItem) -> bool {
+        a.variable_index == b.variable_index
+            && a.prod_id == b.prod_id
+            && a.step_index == b.step_index
+            && a.has_preceding_inherited_fields == b.has_preceding_inherited_fields
+    }
+
+    /// The id of the successors of the states with the items of `kernel`, whose core ids are
+    /// found by `find_core_ids` the first time.
+    fn id(
+        &mut self,
+        kernel: &ParseItemSet<'a>,
+        find_core_ids: impl FnOnce() -> Box<[CoreId]>,
+    ) -> usize {
+        let kernel_items = || kernel.entries.iter().map(|entry| &entry.item);
+        let items = &self.kernel_items;
+        match self.ids.entry(
+            Self::hash(kernel_items()),
+            |&id| {
+                let id_items = &items[id as usize];
+                id_items.len() == kernel.entries.len()
+                    && kernel_items()
+                        .zip(id_items.iter())
+                        .all(|(a, b)| Self::same_production_step(a, b))
+            },
+            |&id| Self::hash(items[id as usize].iter()),
+        ) {
+            hash_table::Entry::Occupied(entry) => *entry.get() as usize,
+            hash_table::Entry::Vacant(entry) => {
+                let id = self.kernel_items.len();
+                entry.insert(id as u32);
+                self.kernel_items.push(kernel_items().copied().collect());
+                self.core_ids.push(find_core_ids());
+                id
+            }
+        }
+    }
+}
+
+/// What a kernel entry adds to its item: the lookaheads.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct KernelLookaheads {
+    lookaheads: LookaheadSetId,
+    following_reserved_word_set: ReservedWordSetId,
+}
+
+impl KernelLookaheads {
+    const fn new(entry: &ParseItemSetEntry) -> Self {
+        Self {
+            lookaheads: entry.lookaheads,
+            following_reserved_word_set: entry.following_reserved_word_set,
+        }
+    }
+}
+
+/// The ids of the parse states built so far, by kernel.
+///
+/// A kernel's items are its core, which other states can share, so a state is found by its core
+/// and the lookaheads of the core's items.
+#[derive(Default)]
+struct StateIdsByKernel {
+    /// By state id, the state's core id, and the start of its items' lookaheads in `lookaheads`.
+    /// The lookaheads of a state's items end where the next state's start.
+    states: Vec<(CoreId, u32)>,
+    lookaheads: Vec<KernelLookaheads>,
+    /// The state ids, by the hash of their core id and lookaheads.
+    ids: HashTable<ParseStateId>,
+}
+
+impl StateIdsByKernel {
+    fn hash(core_id: CoreId, lookaheads: impl Iterator<Item = KernelLookaheads>) -> u64 {
+        let mut hasher = FxHasher::default();
+        hasher.write_u32(core_id);
+        for entry in lookaheads {
+            entry.hash(&mut hasher);
+        }
+        hasher.finish()
+    }
+
+    /// The core id and the items' lookaheads of state `id`.
+    fn get<'s>(
+        states: &[(CoreId, u32)],
+        lookaheads: &'s [KernelLookaheads],
+        id: ParseStateId,
+    ) -> (CoreId, &'s [KernelLookaheads]) {
+        let (core_id, start) = states[id as usize];
+        let end = states
+            .get(id as usize + 1)
+            .map_or(lookaheads.len(), |&(_, next_start)| next_start as usize);
+        (core_id, &lookaheads[start as usize..end])
+    }
+
+    /// The id of the state whose kernel is `kernel`, with core `core_id`, and whether it's new.
+    /// A new state gets the next id.
+    fn find_or_insert(&mut self, core_id: CoreId, kernel: &ParseItemSet) -> (ParseStateId, bool) {
+        let kernel_lookaheads = || kernel.entries.iter().map(KernelLookaheads::new);
+        let (states, lookaheads) = (&self.states, &self.lookaheads);
+        match self.ids.entry(
+            Self::hash(core_id, kernel_lookaheads()),
+            |&id| {
+                let (id_core_id, id_lookaheads) = Self::get(states, lookaheads, id);
+                id_core_id == core_id && id_lookaheads.iter().copied().eq(kernel_lookaheads())
+            },
+            |&id| {
+                let (id_core_id, id_lookaheads) = Self::get(states, lookaheads, id);
+                Self::hash(id_core_id, id_lookaheads.iter().copied())
+            },
+        ) {
+            hash_table::Entry::Occupied(entry) => (*entry.get(), false),
+            hash_table::Entry::Vacant(entry) => {
+                let id = self.states.len() as ParseStateId;
+                entry.insert(id);
+                self.states.push((core_id, self.lookaheads.len() as u32));
+                self.lookaheads.extend(kernel_lookaheads());
+                (id, true)
+            }
+        }
     }
 }
 
@@ -334,9 +536,11 @@ impl<'a> SuccessorSets<'a> {
     }
 }
 
-struct ParseStateQueueEntry {
+struct ParseStateQueueEntry<'a> {
     state_id: ParseStateId,
     preceding_auxiliary_context: Option<AuxiliaryContextId>,
+    /// The state's kernel, which its closure is computed from.
+    kernel: ParseItemSet<'a>,
 }
 
 struct ParseTableBuilder<'a> {
@@ -344,11 +548,14 @@ struct ParseTableBuilder<'a> {
     syntax_grammar: &'a SyntaxGrammar,
     lexical_grammar: &'a LexicalGrammar,
     variable_info: &'a [VariableInfo],
-    core_ids_by_core: FxHashMap<ParseItemSetCore<'a>, u32>,
-    state_ids_by_item_set: IndexMap<ParseItemSet<'a>, ParseStateId, BuildHasherDefault<FxHasher>>,
+    cores: ItemSetCores<'a>,
+    successor_cores: SuccessorCores<'a>,
+    state_ids_by_kernel: StateIdsByKernel,
+    /// By state id, the kernel of each state processed so far, if they're kept for reporting.
+    kernels: Option<Vec<ParseItemSet<'a>>>,
     preceding_symbols_by_id: Vec<SymbolSequence>,
     production_info_ids_by_prod_id: Vec<Option<ProductionInfoId>>,
-    parse_state_queue: VecDeque<ParseStateQueueEntry>,
+    parse_state_queue: VecDeque<ParseStateQueueEntry<'a>>,
     auxiliary_contexts: AuxiliarySymbolContexts,
     non_terminal_extra_states: Vec<(Symbol, ParseStateId)>,
     actual_conflicts: FxHashSet<Vec<Symbol>>,
@@ -560,6 +767,7 @@ impl<'a> ParseTableBuilder<'a> {
         item_set_builder: ParseItemSetBuilder<'a>,
         variable_info: &'a [VariableInfo],
         str_pool: &'a StrPool,
+        keep_kernels: bool,
     ) -> Self {
         let symbol_indexer = SymbolIndexer::new(syntax_grammar, lexical_grammar);
         Self {
@@ -568,8 +776,10 @@ impl<'a> ParseTableBuilder<'a> {
             item_set_builder,
             variable_info,
             non_terminal_extra_states: Vec::new(),
-            state_ids_by_item_set: IndexMap::default(),
-            core_ids_by_core: FxHashMap::default(),
+            cores: ItemSetCores::default(),
+            successor_cores: SuccessorCores::default(),
+            state_ids_by_kernel: StateIdsByKernel::default(),
+            kernels: keep_kernels.then(Vec::new),
             preceding_symbols_by_id: Vec::new(),
             production_info_ids_by_prod_id: vec![None; syntax_grammar.productions.len()],
             parse_state_queue: VecDeque::new(),
@@ -603,21 +813,17 @@ impl<'a> ParseTableBuilder<'a> {
             .push(ProductionInfo::default());
 
         // Add the error state at index 0.
-        self.add_parse_state(&Vec::new(), None, &ParseItemSet::default());
+        self.add_initial_parse_state(&ParseItemSet::default());
 
         // Add the starting state at index 1.
         let end_lookaheads = self.item_set_builder.lookaheads.singleton(Symbol::End);
-        self.add_parse_state(
-            &Vec::new(),
-            None,
-            &ParseItemSet {
-                entries: vec![ParseItemSetEntry {
-                    item: ParseItem::start(self.item_set_builder.key_map),
-                    lookaheads: end_lookaheads,
-                    following_reserved_word_set: ReservedWordSetId::default(),
-                }],
-            },
-        );
+        self.add_initial_parse_state(&ParseItemSet {
+            entries: vec![ParseItemSetEntry {
+                item: ParseItem::start(self.item_set_builder.key_map),
+                lookaheads: end_lookaheads,
+                following_reserved_word_set: ReservedWordSetId::default(),
+            }],
+        });
 
         // Compute the possible item sets for non-terminal extras.
         let mut non_terminal_extra_item_sets_by_first_terminal =
@@ -668,27 +874,24 @@ impl<'a> ParseTableBuilder<'a> {
 
             // Add the parse state, and *then* push the terminal and the state id into the
             // list of nonterminal extra states
-            let state_id = self.add_parse_state(&Vec::new(), None, &item_set);
+            let state_id = self.add_initial_parse_state(&item_set);
             self.non_terminal_extra_states.push((terminal, state_id));
         }
 
         while let Some(entry) = self.parse_state_queue.pop_front() {
-            // The dedup-map key is each state's kernel (the GOTO result, pre closure).
-            // Two states are identical iff their kernels match.
-            let kernel = self
-                .state_ids_by_item_set
-                .get_index(entry.state_id as usize)
-                // Invariant: `state_id` is the map's insertion index
-                .unwrap()
-                .0;
-            let item_set = self.item_set_builder.transitive_closure(kernel);
+            let item_set = self.item_set_builder.transitive_closure(&entry.kernel);
 
             self.add_actions(
                 self.preceding_symbols_by_id[entry.state_id as usize].clone(),
                 entry.preceding_auxiliary_context,
                 entry.state_id,
+                &entry.kernel,
                 &item_set,
             )?;
+            // The queue is in state id order.
+            if let Some(kernels) = &mut self.kernels {
+                kernels.push(entry.kernel);
+            }
         }
 
         if !self.actual_conflicts.is_empty() {
@@ -705,57 +908,49 @@ impl<'a> ParseTableBuilder<'a> {
             self.parse_table,
             ParseStateInfo {
                 preceding_symbols_by_id: self.preceding_symbols_by_id,
-                item_sets_by_ids: self.state_ids_by_item_set,
+                kernels: self.kernels.unwrap_or_default(),
                 lookaheads: self.item_set_builder.lookaheads,
             },
         ))
     }
 
+    /// Adds a state that no other state leads to.
+    fn add_initial_parse_state(&mut self, kernel: &ParseItemSet<'a>) -> ParseStateId {
+        let core_id = self.cores.id(kernel);
+        self.add_parse_state(&Vec::new(), None, core_id, kernel)
+    }
+
+    /// Adds the state whose kernel is `kernel`, with core `core_id`, if it's new.
     fn add_parse_state(
         &mut self,
         preceding_symbols: &SymbolSequence,
         preceding_auxiliary_context: Option<AuxiliaryContextId>,
-        item_set: &ParseItemSet<'a>,
+        core_id: CoreId,
+        kernel: &ParseItemSet<'a>,
     ) -> ParseStateId {
-        // Hash the item set once, for both the lookup and a possible insert.
-        let hash = self.state_ids_by_item_set.hasher().hash_one(item_set);
-        match self
-            .state_ids_by_item_set
-            .raw_entry_mut_v1()
-            .from_key_hashed_nocheck(hash, item_set)
-        {
-            // If an equivalent item set has already been processed, then return
-            // the existing parse state index.
-            RawEntryMut::Occupied(o) => *o.get(),
-
-            // Otherwise, insert a new parse state and add it to the queue of
-            // parse states to populate.
-            RawEntryMut::Vacant(v) => {
-                let core = item_set.core();
-                let core_count = self.core_ids_by_core.len() as u32;
-                let core_id = *self.core_ids_by_core.entry(core).or_insert(core_count);
-
-                let state_id = self.parse_table.states.len() as u32;
-                self.preceding_symbols_by_id.push(preceding_symbols.clone());
-
-                self.parse_table.states.push(ParseState {
-                    id: state_id,
-                    lex_state_id: 0,
-                    external_lex_state_id: 0,
-                    terminal_entries: TerminalEntries::default(),
-                    nonterminal_entries: NonterminalEntries::default(),
-                    reserved_words: TokenSet::default(),
-                    core_id,
-                    has_eof_gated_reduce: false,
-                });
-                self.parse_state_queue.push_back(ParseStateQueueEntry {
-                    state_id,
-                    preceding_auxiliary_context,
-                });
-                v.insert_hashed_nocheck(hash, item_set.clone(), state_id);
-                state_id
-            }
+        // The successors' core ids that `add_actions` remembers are those of their kernels.
+        debug_assert_eq!(self.cores.find(kernel), Some(core_id));
+        let (state_id, is_new) = self.state_ids_by_kernel.find_or_insert(core_id, kernel);
+        // A new state is added to the queue of parse states to populate.
+        if is_new {
+            self.preceding_symbols_by_id.push(preceding_symbols.clone());
+            self.parse_table.states.push(ParseState {
+                id: state_id,
+                lex_state_id: 0,
+                external_lex_state_id: 0,
+                terminal_entries: TerminalEntries::default(),
+                nonterminal_entries: NonterminalEntries::default(),
+                reserved_words: TokenSet::default(),
+                core_id,
+                has_eof_gated_reduce: false,
+            });
+            self.parse_state_queue.push_back(ParseStateQueueEntry {
+                state_id,
+                preceding_auxiliary_context,
+                kernel: kernel.clone(),
+            });
         }
+        state_id
     }
 
     fn add_actions(
@@ -763,6 +958,7 @@ impl<'a> ParseTableBuilder<'a> {
         mut preceding_symbols: SymbolSequence,
         preceding_auxiliary_context: Option<AuxiliaryContextId>,
         state_id: ParseStateId,
+        kernel: &ParseItemSet<'a>,
         item_set: &ParseItemSet<'a>,
     ) -> BuildTableResult<()> {
         let mut lookaheads_with_conflicts = TokenSet::new();
@@ -921,14 +1117,32 @@ impl<'a> ParseTableBuilder<'a> {
         // parse state for each of these item sets, and add a corresponding Shift
         // action to this state.
         let successors = self.successor_sets.take_all();
+        let cores = &mut self.cores;
+        let successor_cores_id = self.successor_cores.id(kernel, || {
+            successors
+                .iter()
+                .map(|(_, next_item_set)| cores.id(next_item_set))
+                .collect()
+        });
+        // Taken out while the successors are added, which needs `&mut self`.
+        let successor_core_ids =
+            std::mem::take(&mut self.successor_cores.core_ids[successor_cores_id]);
         // Non-terminals come last in symbol order.
-        let (terminal_successors, non_terminal_successors) = successors.split_at(
-            successors.partition_point(|(symbol, _)| symbol.non_terminal_index().is_none()),
-        );
-        for &(symbol, ref next_item_set) in terminal_successors {
+        let terminal_count =
+            successors.partition_point(|(symbol, _)| symbol.non_terminal_index().is_none());
+        let (terminal_successors, non_terminal_successors) = successors.split_at(terminal_count);
+        let (terminal_core_ids, non_terminal_core_ids) =
+            successor_core_ids.split_at(terminal_count);
+        for (&(symbol, ref next_item_set), &next_core_id) in
+            terminal_successors.iter().zip(terminal_core_ids)
+        {
             preceding_symbols.push(symbol);
-            let next_state_id =
-                self.add_parse_state(&preceding_symbols, auxiliary_context, next_item_set);
+            let next_state_id = self.add_parse_state(
+                &preceding_symbols,
+                auxiliary_context,
+                next_core_id,
+                next_item_set,
+            );
             preceding_symbols.pop();
 
             let entry = self
@@ -944,15 +1158,22 @@ impl<'a> ParseTableBuilder<'a> {
             });
         }
 
-        for &(symbol, ref next_item_set) in non_terminal_successors {
+        for (&(symbol, ref next_item_set), &next_core_id) in
+            non_terminal_successors.iter().zip(non_terminal_core_ids)
+        {
             preceding_symbols.push(symbol);
-            let next_state_id =
-                self.add_parse_state(&preceding_symbols, auxiliary_context, next_item_set);
+            let next_state_id = self.add_parse_state(
+                &preceding_symbols,
+                auxiliary_context,
+                next_core_id,
+                next_item_set,
+            );
             preceding_symbols.pop();
             self.parse_table.states[state_id as usize]
                 .nonterminal_entries
                 .push(symbol, GotoAction::Goto(next_state_id));
         }
+        self.successor_cores.core_ids[successor_cores_id] = successor_core_ids;
         self.successor_sets.recycle(successors);
 
         // For any symbol with multiple actions, perform conflict resolution.
@@ -1572,6 +1793,7 @@ pub fn build_parse_table<'a>(
     item_set_builder: ParseItemSetBuilder<'a>,
     variable_info: &'a [VariableInfo],
     str_pool: &'a StrPool,
+    keep_kernels: bool,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> BuildTableResult<(ParseTable, ParseStateInfo<'a>)> {
     ParseTableBuilder::new(
@@ -1580,6 +1802,7 @@ pub fn build_parse_table<'a>(
         item_set_builder,
         variable_info,
         str_pool,
+        keep_kernels,
     )
     .build(diagnostics)
 }

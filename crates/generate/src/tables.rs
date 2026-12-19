@@ -6,9 +6,14 @@ use super::{
     strpool::StrId,
 };
 
+/// The index of a production's aliases and field map in [`ParseTable::production_infos`].
 pub type ProductionInfoId = u32;
+/// The index of a parse state in [`ParseTable::states`].
 pub type ParseStateId = u32;
+/// The index of a lex state in [`LexTable::states`].
 pub type LexStateId = u32;
+/// The id of a parse state's core: the items of its kernel, without their lookaheads.
+pub type CoreId = u32;
 
 use hashbrown::{HashTable, hash_table};
 use rustc_hash::{FxBuildHasher, FxHashMap};
@@ -570,7 +575,7 @@ pub struct ParseState {
     pub reserved_words: TokenSet,
     pub lex_state_id: LexStateId,
     pub external_lex_state_id: LexStateId,
-    pub core_id: u32,
+    pub core_id: CoreId,
     pub has_eof_gated_reduce: bool,
 }
 

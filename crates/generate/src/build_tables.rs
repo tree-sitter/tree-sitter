@@ -132,6 +132,7 @@ pub fn build_tables(
         item_set_builder,
         variable_info,
         str_pool,
+        report_symbol_name.is_some(),
         diagnostics,
     )?;
     let token_conflict_map = TokenConflictMap::new(lexical_grammar, following_tokens);
