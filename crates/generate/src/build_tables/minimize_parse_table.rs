@@ -564,7 +564,12 @@ impl<'m, 'a> StateMerger<'m, 'a> {
                 self.sets.get(self.takeable_ids[other as usize]),
             )
         };
-        takes(root1, root2) && takes(root2, root1)
+        if takes(root1, root2) && takes(root2, root1) {
+            true
+        } else {
+            self.log_token_conflict(root1, root2);
+            false
+        }
     }
 
     /// Whether merging the groups of `root1` and `root2` would reserve a word that one of
@@ -814,7 +819,6 @@ impl<'m, 'a> StateMerger<'m, 'a> {
 
         // Each group must be able to take the tokens that only the other has.
         if !tokens_checked && !self.can_take_tokens(root1, root2) {
-            self.log_token_conflict(root1, root2);
             return Compatibility::Cheaply;
         }
 
