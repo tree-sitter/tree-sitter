@@ -793,12 +793,8 @@ fn generate_parser_for_grammar_with_opts(
         node_types_json,
         str_pool,
     } = generate_node_types_from_grammar(input_grammar, diagnostics)?;
-    let supertype_symbol_map = node_types::get_supertype_symbol_map(
-        &syntax_grammar,
-        &simple_aliases,
-        &variable_info,
-        &inlines,
-    );
+    let supertype_symbol_map =
+        node_types::get_supertype_symbol_map(&syntax_grammar, &variable_info);
     inlines.discard_fully_inlined();
     let tables = build_tables(
         &syntax_grammar,

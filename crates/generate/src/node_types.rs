@@ -666,23 +666,9 @@ fn get_aliases_by_symbol(
 
 pub fn get_supertype_symbol_map(
     syntax_grammar: &SyntaxGrammar,
-    default_aliases: &AliasMap,
     variable_info: &[VariableInfo],
-    inlines: &InlinedProductionMap,
 ) -> BTreeMap<Symbol, Vec<ChildType>> {
-    let aliases_by_symbol = get_aliases_by_symbol(syntax_grammar, default_aliases, inlines);
     let mut supertype_symbol_map = BTreeMap::new();
-
-    let mut symbols_by_alias = FxHashMap::default();
-    for (symbol, aliases) in &aliases_by_symbol {
-        for alias in aliases.iter().flatten() {
-            symbols_by_alias
-                .entry(alias)
-                .or_insert_with(Vec::new)
-                .push(*symbol);
-        }
-    }
-
     for (i, info) in variable_info.iter().enumerate() {
         let symbol = Symbol::non_terminal(i);
         if syntax_grammar.supertype_symbols.contains(&symbol) {
