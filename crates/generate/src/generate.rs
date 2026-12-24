@@ -274,10 +274,20 @@ impl Default for OptLevel {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub enum Diagnostic {
     UnnecessaryConflicts(Box<[Box<[Box<str>]>]>),
-    UnaryChoice { name: Option<Box<str>> },
-    UnarySeq { name: Option<Box<str>> },
-    UnsupportedRegexFlag { flag: char, pattern: Box<str> },
-    SupertypeInlined { name: Box<str> },
+    UnaryChoice {
+        name: Option<Box<str>>,
+    },
+    UnarySeq {
+        name: Option<Box<str>>,
+    },
+    UnsupportedRegexFlag {
+        flag: char,
+        pattern: Box<str>,
+        rule: Option<Box<str>>,
+    },
+    SupertypeInlined {
+        name: Box<str>,
+    },
     // TODO: Remove during the 0.29 release cycle, when the null character stops matching the end
     // of input.
     NullCharacter(NullCharacterSource, Option<NullCharacterLocation>),
@@ -330,8 +340,15 @@ impl std::fmt::Display for Diagnostic {
                     name.as_deref().unwrap_or("<ANONYMOUS>")
                 )?;
             }
-            Self::UnsupportedRegexFlag { flag, pattern } => {
+            Self::UnsupportedRegexFlag {
+                flag,
+                pattern,
+                rule,
+            } => {
                 write!(f, "unsupported regex flag `{flag}` in pattern `{pattern}`")?;
+                if let Some(rule) = rule {
+                    write!(f, " in rule `{rule}`")?;
+                }
             }
             Self::SupertypeInlined { name } => {
                 write!(

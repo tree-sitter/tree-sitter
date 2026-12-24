@@ -40,14 +40,14 @@ unless they are used only as the grammar's start rule.
     EmptyString(Box<str>),
     #[error(transparent)]
     Processing(ExpandTokensProcessingError),
-    #[error(transparent)]
+    #[error("Error processing `extras`: {0}")]
     ExpandRule(ExpandRuleError),
 }
 
 #[derive(Debug, Error, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ExpandTokensProcessingError {
-    rule: Box<str>,
-    error: ExpandRuleError,
+    pub rule: Box<str>,
+    pub error: ExpandRuleError,
 }
 
 impl std::fmt::Display for ExpandTokensProcessingError {
