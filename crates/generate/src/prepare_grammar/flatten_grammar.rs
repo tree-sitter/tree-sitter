@@ -19,8 +19,8 @@ pub type FlattenGrammarResult<T> = Result<T, FlattenGrammarError>;
 
 #[derive(Debug, Error, Serialize, Deserialize, PartialEq, Eq)]
 pub enum FlattenGrammarError {
-    #[error("No such reserved word set: {0}")]
-    NoReservedWordSet(Box<str>),
+    #[error("No such reserved word set `{name}` in rule `{rule}`")]
+    NoReservedWordSet { name: Box<str>, rule: Box<str> },
     #[error("Reserved word set count {0} exceeds the maximum of {max}", max = u16::MAX)]
     TooManyReservedWordSets(usize),
     #[error(
@@ -146,6 +146,11 @@ impl FlattenState {
 
 /// Flatten one deterministic path. Choices only select a child, the outer loop in
 /// the caller enumerates subsequent paths from the root.
+///
+/// # Errors
+///
+/// Returns the interned name of an unknown reserved word set referenced by a
+/// [`Rule::Reserved`] node.
 fn apply(
     pool: &RulePool,
     reserved_ids: &FxHashMap<StrId, u16>,
@@ -153,7 +158,7 @@ fn apply(
     f_ctx: FlattenCtx,
     at_end: bool,
     st: &mut FlattenState,
-) -> FlattenGrammarResult<bool> {
+) -> Result<bool, StrId> {
     match pool.node(node) {
         Rule::Sym(symbol) => {
             st.push_step(symbol, f_ctx);
@@ -227,9 +232,7 @@ fn apply(
         }
         Rule::Reserved { rule, ctx } => {
             let Some(&reserved) = reserved_ids.get(&ctx) else {
-                return Err(FlattenGrammarError::NoReservedWordSet(
-                    pool.resolve(ctx).to_string().into(),
-                ));
+                return Err(ctx);
             };
             let inner = FlattenCtx { reserved, ..f_ctx };
             apply(pool, reserved_ids, rule, inner, at_end, st)
@@ -318,7 +321,11 @@ pub(super) fn flatten_grammar(
                 FlattenCtx::default(),
                 true,
                 st,
-            )?;
+            )
+            .map_err(|ctx| FlattenGrammarError::NoReservedWordSet {
+                name: g.pool.resolve(ctx).into(),
+                rule: g.pool.resolve(v.name).into(),
+            })?;
             if !st.dead {
                 dropped_for_eof |= !emit(st, out);
             }
@@ -686,7 +693,10 @@ mod tests {
         .unwrap_err();
         assert_eq!(
             err,
-            FlattenGrammarError::NoReservedWordSet("nope".to_string().into())
+            FlattenGrammarError::NoReservedWordSet {
+                name: "nope".into(),
+                rule: "test".into(),
+            }
         );
     }
 

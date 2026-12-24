@@ -15,8 +15,17 @@ pub type InternSymbolsResult<T> = Result<T, InternSymbolsError>;
 pub enum InternSymbolsError {
     #[error("A grammar's start rule must be visible.")]
     HiddenStartRule,
-    #[error("Undefined symbol `{0}`")]
-    Undefined(Box<str>),
+    #[error("Undefined symbol `{symbol}` in rule `{rule}`")]
+    Undefined { symbol: Box<str>, rule: Box<str> },
+    #[error("Undefined symbol `{0}` in grammar's extras array")]
+    UndefinedExtra(Box<str>),
+    #[error("Undefined symbol `{0}` in grammar's externals array")]
+    UndefinedExternal(Box<str>),
+    #[error("Undefined symbol `{symbol}` in reserved word set `{reserved_word_set}`")]
+    UndefinedReservedWord {
+        symbol: Box<str>,
+        reserved_word_set: Box<str>,
+    },
     #[error("Undefined symbol `{0}` in grammar's supertypes array")]
     UndefinedSupertype(Box<str>),
     #[error("Undefined symbol `{0}` in grammar's conflicts array")]
@@ -94,14 +103,28 @@ pub(super) fn intern_symbols(
             &name_of_symbol,
             diagnostics,
             &mut stack,
-        )?;
+        )
+        .map_err(|sid| InternSymbolsError::Undefined {
+            symbol: pool.resolve(sid).into(),
+            rule: pool.resolve(v.name).into(),
+        })?;
     }
-    for &root in external_roots.iter().chain(extra_roots.iter()) {
-        intern_root(pool, root, None, &name_of_symbol, diagnostics, &mut stack)?;
+    for &root in external_roots.iter() {
+        intern_root(pool, root, None, &name_of_symbol, diagnostics, &mut stack)
+            .map_err(|sid| InternSymbolsError::UndefinedExternal(pool.resolve(sid).into()))?;
+    }
+    for &root in extra_roots.iter() {
+        intern_root(pool, root, None, &name_of_symbol, diagnostics, &mut stack)
+            .map_err(|sid| InternSymbolsError::UndefinedExtra(pool.resolve(sid).into()))?;
     }
     for set in reserved_sets.iter() {
         for &root in &set.roots {
-            intern_root(pool, root, None, &name_of_symbol, diagnostics, &mut stack)?;
+            intern_root(pool, root, None, &name_of_symbol, diagnostics, &mut stack).map_err(
+                |sid| InternSymbolsError::UndefinedReservedWord {
+                    symbol: pool.resolve(sid).into(),
+                    reserved_word_set: pool.resolve(set.name).into(),
+                },
+            )?;
         }
     }
 
@@ -178,7 +201,11 @@ pub(super) fn intern_symbols(
     })
 }
 
-// Iterative pre-order walk rewriting `NamedSymbol`->`Sym` in place.
+/// Iterative pre-order walk rewriting `NamedSymbol`->`Sym` in place.
+///
+/// # Errors
+///
+/// Returns the interned name of the first symbol not present in `name_of_symbol`.
 fn intern_root(
     pool: &mut RulePool,
     root: RuleId,
@@ -186,7 +213,7 @@ fn intern_root(
     name_of_symbol: &FxHashMap<StrId, Symbol>,
     diagnostics: &mut Vec<Diagnostic>,
     stack: &mut Vec<RuleId>,
-) -> InternSymbolsResult<()> {
+) -> Result<(), StrId> {
     stack.clear();
     stack.push(root);
 
@@ -194,7 +221,7 @@ fn intern_root(
         match pool.node(id) {
             Rule::NamedSymbol(sid) => match name_of_symbol.get(&sid).copied() {
                 Some(s) => pool.set_node(id, Rule::from(s)),
-                None => Err(InternSymbolsError::Undefined(pool.resolve(sid).into()))?,
+                None => return Err(sid),
             },
             Rule::Seq(range) | Rule::Choice(range) => {
                 let children = pool.child_slice(range);
@@ -400,7 +427,10 @@ mod tests {
         assert!(result.is_err(), "Expected an error but got none");
         assert_eq!(
             result.unwrap_err(),
-            InternSymbolsError::Undefined("y".to_string().into())
+            InternSymbolsError::Undefined {
+                symbol: "y".into(),
+                rule: "x".into(),
+            }
         );
     }
 
