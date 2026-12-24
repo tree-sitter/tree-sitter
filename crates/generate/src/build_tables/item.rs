@@ -286,6 +286,8 @@ pub struct LookaheadSetPool {
     sets: IndexSet<TokenSet, BuildHasherDefault<FxHasher>>,
     union_memo: FxHashMap<(LookaheadSetId, LookaheadSetId), LookaheadSetId>,
     insert_memo: FxHashMap<(LookaheadSetId, Symbol), LookaheadSetId>,
+    last_union_key: (LookaheadSetId, LookaheadSetId),
+    last_union_val: LookaheadSetId,
 }
 
 impl LookaheadSetPool {
@@ -297,6 +299,8 @@ impl LookaheadSetPool {
             sets: IndexSet::default(),
             union_memo: FxHashMap::default(),
             insert_memo: FxHashMap::default(),
+            last_union_key: (Self::EMPTY, Self::EMPTY),
+            last_union_val: Self::EMPTY,
         };
         let empty = pool.intern(TokenSet::new());
         debug_assert_eq!(empty, Self::EMPTY);
@@ -338,17 +342,36 @@ impl LookaheadSetPool {
         result
     }
 
+    #[inline]
     pub fn union(&mut self, left: LookaheadSetId, right: LookaheadSetId) -> LookaheadSetId {
-        if left == right || right == Self::EMPTY {
-            return left;
-        }
         if left == Self::EMPTY {
             return right;
         }
-        let key = (left.min(right), left.max(right));
-        if let Some(&result) = self.union_memo.get(&key) {
-            return result;
+        if left == right || right == Self::EMPTY {
+            return left;
         }
+        if (left, right) == self.last_union_key {
+            return self.last_union_val;
+        }
+        self.union_lookup(left, right)
+    }
+
+    #[inline(never)]
+    fn union_lookup(&mut self, left: LookaheadSetId, right: LookaheadSetId) -> LookaheadSetId {
+        let key = (left.min(right), left.max(right));
+        let result = if let Some(&result) = self.union_memo.get(&key) {
+            result
+        } else {
+            self.union_miss(key)
+        };
+        self.last_union_key = (left, right);
+        self.last_union_val = result;
+        result
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn union_miss(&mut self, key: (LookaheadSetId, LookaheadSetId)) -> LookaheadSetId {
         let mut set = self.get(key.0).clone();
         set.insert_all(self.get(key.1));
         let result = self.intern(set);
