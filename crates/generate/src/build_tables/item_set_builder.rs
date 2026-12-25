@@ -1,7 +1,4 @@
-use std::{
-    hash::{BuildHasher as _, Hash},
-    num::NonZeroU32,
-};
+use std::hash::{BuildHasher as _, Hash};
 
 use hashbrown::{HashTable, hash_table};
 use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
@@ -14,6 +11,7 @@ use crate::{
     grammars::{
         InlinedProductionMap, LexicalGrammar, ProductionStep, ReservedWordSetId, SyntaxGrammar,
     },
+    nonmax::NonMaxU32,
     rules::{NonTerminalIndex, Symbol, SymbolView, TokenSet},
     strpool::StrPool,
 };
@@ -86,22 +84,6 @@ pub struct ParseItemSetBuilder<'a> {
     expansions: Vec<Expansion>,
     /// The position of each non-terminal in `expansions`, if it has one.
     expansion_positions: Vec<Option<NonMaxU32>>,
-}
-
-/// A `u32` other than `u32::MAX`. It's stored as its complement, so that `Option<NonMaxU32>` is as
-/// small as a `u32`.
-#[derive(Clone, Copy)]
-struct NonMaxU32(NonZeroU32);
-
-impl NonMaxU32 {
-    /// `value`, unless it's `u32::MAX`.
-    fn new(value: u32) -> Option<Self> {
-        NonZeroU32::new(!value).map(Self)
-    }
-
-    const fn get(self) -> u32 {
-        !self.0.get()
-    }
 }
 
 /// A non-terminal that a closure's kernel items have next, with what can follow it there.

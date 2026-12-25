@@ -20,6 +20,7 @@ mod dedup;
 mod grammars;
 mod nfa;
 mod node_types;
+mod nonmax;
 pub mod parse_grammar;
 mod prepare_grammar;
 #[cfg(feature = "qjs-rt")]
