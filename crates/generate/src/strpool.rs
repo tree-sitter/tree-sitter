@@ -115,6 +115,11 @@ impl StrPool {
     }
 
     #[must_use]
+    pub const fn len(&self) -> usize {
+        self.spans.len()
+    }
+
+    #[must_use]
     pub fn resolve(&self, id: StrId) -> &str {
         Self::span_str(&self.buf, &self.spans, id)
     }

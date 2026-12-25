@@ -4,13 +4,14 @@ use std::{
     hash::{BuildHasherDefault, Hash, Hasher},
 };
 
+use hashbrown::{HashTable, hash_table};
 use indexmap::IndexSet;
 use rustc_hash::{FxHashMap, FxHasher};
 
 use crate::{
     grammars::{LexicalGrammar, ProdRef, ProductionStep, ReservedWordSetId, SyntaxGrammar},
     rules::{Associativity, Precedence, Symbol, SymbolType, SymbolView, TokenSet},
-    strpool::StrPool,
+    strpool::{StrId, StrPool},
 };
 
 const START_STEPS: [ProductionStep; 1] = [ProductionStep {
@@ -50,7 +51,10 @@ pub struct DotKeys {
 /// Identity keys for every `(production, dot)` in a grammar (all grammar productions,
 /// every inlined production, and the augmented start production).
 pub struct ItemKeyMap {
-    keys: Vec<Box<[DotKeys]>>,
+    /// Flat array of [`DotKeys`] for all grammar productions (excluding start).
+    keys: Box<[DotKeys]>,
+    /// Start offsets into [`Self::keys`] for each production, plus a final sentinel `keys.len()`.
+    offsets: Box<[u32]>,
     start: Box<[DotKeys]>,
 }
 
@@ -64,52 +68,142 @@ impl ItemKeyMap {
             }
         };
         let slot_count = grammar.productions.len() + 1;
+        let str_ranks = StepStrRanks::new(grammar, str_pool);
 
-        let mut contents: Vec<(u32, u32)> = Vec::with_capacity(slot_count);
+        let total_dots = grammar.steps.len() + grammar.productions.len() + START_STEPS.len() + 1;
+        let mut entries: Vec<DotSortEntry> = Vec::with_capacity(total_dots);
+        let mut offsets: Vec<u32> = Vec::with_capacity(grammar.productions.len() + 1);
+        let mut flat_len = 0u32;
+
         for pi in 0..slot_count {
-            for dot in 0..=prod(pi).steps.len() {
-                contents.push((pi as u32, dot as u32));
+            let p = prod(pi);
+            let steps = p.steps;
+            let steps_len = steps.len();
+            if pi > 0 {
+                offsets.push(flat_len);
+                flat_len += steps_len as u32 + 1;
+            }
+            let mut has_prefix_meta = false;
+            for dot in 0..=steps_len {
+                let (prec, assoc) = if dot > 0 {
+                    let prev = steps[dot - 1];
+                    has_prefix_meta |= prev.alias != 0 || prev.field != 0;
+                    (str_ranks.prec(prev), prev.associativity())
+                } else {
+                    (RankedPrec::None, None)
+                };
+                let next_sym = if !has_prefix_meta && dot < steps_len {
+                    Some(steps[dot].symbol())
+                } else {
+                    None
+                };
+                entries.push(DotSortEntry {
+                    prefix: DotPrefix {
+                        dynamic_precedence: p.dynamic_precedence,
+                        requires_eof_lookahead: p.requires_eof_lookahead,
+                        steps_len: steps_len as u32,
+                        prec,
+                        assoc,
+                        dot: dot as u32,
+                        has_prefix_meta,
+                        next_sym,
+                    },
+                    pi: pi as u32,
+                });
             }
         }
-        let content = |&(pi, dot): &(u32, u32)| ItemContent {
-            production: prod(pi as usize),
-            dot: dot as usize,
-            str_pool,
+        offsets.push(flat_len);
+
+        let cmp_tail = |a: &DotSortEntry, b: &DotSortEntry| {
+            str_ranks.cmp_tail(
+                prod(a.pi as usize).steps,
+                prod(b.pi as usize).steps,
+                a.prefix.dot as usize,
+                a.prefix.has_prefix_meta,
+            )
         };
-        contents.sort_unstable_by(|a, b| content(a).cmp(&content(b)));
 
-        let mut slot_keys: Vec<Box<[DotKeys]>> = (0..slot_count)
-            .map(|pi| vec![DotKeys::default(); prod(pi).steps.len() + 1].into_boxed_slice())
-            .collect::<Vec<_>>();
-        // Dense ids in sorted order: equal content shares an id, distinct content gets the next up
-        let mut cmp_id = 0;
-        let mut prev = None;
-        for &(pi, dot) in &contents {
-            if let Some(p) = prev
-                && content(&p) != content(&(pi, dot))
-            {
-                cmp_id += 1;
+        entries.sort_unstable_by(|a, b| a.prefix.cmp(&b.prefix).then_with(|| cmp_tail(a, b)));
+
+        let mut keys = vec![DotKeys::default(); flat_len as usize].into_boxed_slice();
+        let mut start = vec![DotKeys::default(); START_STEPS.len() + 1].into_boxed_slice();
+
+        // Assign dense `cmp` ids and refine each contiguous `cmp` class by preceding symbols
+        // (`eq_with_syms`) in one grouped pass.
+        let mut cmp_id = 0u32;
+        let mut next_sym_id = 0u32;
+        let mut group_table: HashTable<(u32, u32)> = HashTable::new();
+
+        let hash_prefix = |pi: u32, dot: usize| -> u64 {
+            let mut h = FxHasher::default();
+            for step in &prod(pi as usize).steps[..dot] {
+                step.symbol().hash(&mut h);
             }
-            slot_keys[pi as usize][dot as usize].cmp = cmp_id;
-            prev = Some((pi, dot));
-        }
-
-        // Refine each cmp class by preceding symbols:  read only under
-        // `has_preceding_inherited_fields`.
-        let mut sym_classes = FxHashMap::default();
-        for &(pi, dot) in &contents {
-            let syms = prod(pi as usize).steps[..dot as usize]
+            h.finish()
+        };
+        let eq_prefix = |pi_a: u32, pi_b: u32, dot: usize| -> bool {
+            prod(pi_a as usize).steps[..dot]
                 .iter()
-                .map(|s| s.symbol())
-                .collect::<Vec<_>>();
-            let next = sym_classes.len() as u32;
-            let keys = &mut slot_keys[pi as usize][dot as usize];
-            keys.eq_with_syms = *sym_classes.entry((keys.cmp, syms)).or_insert(next);
+                .zip(&prod(pi_b as usize).steps[..dot])
+                .all(|(a, b)| a.symbol() == b.symbol())
+        };
+        let mut write_key = |e: DotSortEntry, cmp: u32, eq_with_syms: u32| {
+            let dk = DotKeys { cmp, eq_with_syms };
+            let dot = e.prefix.dot as usize;
+            if e.pi == 0 {
+                start[dot] = dk;
+            } else {
+                keys[offsets[e.pi as usize - 1] as usize + dot] = dk;
+            }
+        };
+
+        let mut run_start = 0;
+        while run_start < entries.len() {
+            let first = entries[run_start];
+            let mut run_end = run_start + 1;
+            while run_end < entries.len() {
+                let cur = entries[run_end];
+                if cur.prefix != first.prefix || cmp_tail(&first, &cur) != Ordering::Equal {
+                    break;
+                }
+                run_end += 1;
+            }
+
+            let dot = first.prefix.dot as usize;
+            if run_end - run_start == 1 || dot == 0 {
+                let sym_id = next_sym_id;
+                next_sym_id += 1;
+                for &e in &entries[run_start..run_end] {
+                    write_key(e, cmp_id, sym_id);
+                }
+            } else {
+                group_table.clear();
+                for &e in &entries[run_start..run_end] {
+                    let h = hash_prefix(e.pi, dot);
+                    let sym_id = match group_table.entry(
+                        h,
+                        |&(rep_pi, _)| eq_prefix(rep_pi, e.pi, dot),
+                        |&(rep_pi, _)| hash_prefix(rep_pi, dot),
+                    ) {
+                        hash_table::Entry::Occupied(occ) => occ.get().1,
+                        hash_table::Entry::Vacant(vac) => {
+                            let id = next_sym_id;
+                            next_sym_id += 1;
+                            vac.insert((e.pi, id));
+                            id
+                        }
+                    };
+                    write_key(e, cmp_id, sym_id);
+                }
+            }
+
+            cmp_id += 1;
+            run_start = run_end;
         }
 
-        let start = slot_keys.remove(0);
         Self {
-            keys: slot_keys,
+            keys,
+            offsets: offsets.into_boxed_slice(),
             start,
         }
     }
@@ -119,7 +213,8 @@ impl ItemKeyMap {
         if id == START_PRODUCTION_ID {
             &self.start
         } else {
-            &self.keys[id as usize]
+            let i = id as usize;
+            &self.keys[self.offsets[i] as usize..self.offsets[i + 1] as usize]
         }
     }
 
@@ -128,118 +223,158 @@ impl ItemKeyMap {
     }
 }
 
-/// The content tuple that `ParseItem`'s `Ord` (and flagless `Eq`) observe, evaluated on
-/// `(production, dot)` directly. Ranking the set of all keys by this order makes
-/// the dense `cmp` order-preserving. Item ordering only ever compares same-dot pairs,
-/// and the dot comparison keeps the order total across dots so ranks are well defined.
-struct ItemContent<'a> {
-    production: ProdRef<'a>,
-    dot: usize,
-    str_pool: &'a StrPool,
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum RankedPrec {
+    None,
+    Integer(i32),
+    Name(u32),
 }
 
-impl Eq for ItemContent<'_> {}
+/// Order-preserving prefix of the content tuple that [`ParseItem`]'s `Ord` observes,
+/// precomputed per `(production, dot)`. Field declaration order defines the derived `Ord`.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct DotPrefix {
+    dynamic_precedence: i32,
+    requires_eof_lookahead: bool,
+    steps_len: u32,
+    prec: RankedPrec,
+    assoc: Option<Associativity>,
+    dot: u32,
+    /// True if any step in `steps[..dot]` has an alias or field. Because `None < Some(_)`,
+    /// items without prefix metadata sort strictly before items that have it, and on ties
+    /// can skip comparing `steps[..dot]` altogether.
+    has_prefix_meta: bool,
+    /// `Some(steps[dot].symbol())` when `!has_prefix_meta && dot < steps_len`, else `None`.
+    next_sym: Option<Symbol>,
+}
 
-impl ItemContent<'_> {
-    const fn prec(&self) -> Precedence {
-        if self.dot > 0 {
-            self.production.steps[self.dot - 1].precedence()
-        } else {
-            Precedence::None
-        }
-    }
+#[derive(Clone, Copy)]
+struct DotSortEntry {
+    prefix: DotPrefix,
+    /// Production slot (`0` = start production, `id + 1` = `grammar.production(id)`).
+    pi: u32,
+}
 
-    const fn assoc(&self) -> Option<Associativity> {
-        if self.dot > 0 {
-            self.production.steps[self.dot - 1].associativity()
-        } else {
-            None
-        }
-    }
+/// Direct-indexed 1-based lexicographical rank table for every [`StrId`] referenced
+/// as an alias, field, or named precedence in `grammar.steps`.
+struct StepStrRanks(Vec<u32>);
 
-    fn prec_cmp(&self, a: Precedence, b: Precedence) -> Ordering {
-        match (a, b) {
-            (Precedence::None, Precedence::None) => Ordering::Equal,
-            (Precedence::Integer(a), Precedence::Integer(b)) => a.cmp(&b),
-            (Precedence::Name(a), Precedence::Name(b)) => {
-                self.str_pool.resolve(a).cmp(self.str_pool.resolve(b))
+impl StepStrRanks {
+    fn new(grammar: &SyntaxGrammar, str_pool: &StrPool) -> Self {
+        let mut ranks = vec![0u32; str_pool.len() + 1];
+        let mut used = Vec::new();
+        let mut mark = |sid: StrId| {
+            let slot = &mut ranks[sid.raw() as usize];
+            if *slot == 0 {
+                *slot = 1;
+                used.push(sid);
             }
-            (Precedence::None, _) | (Precedence::Integer(_), Precedence::Name(_)) => Ordering::Less,
-            (_, Precedence::None) | (Precedence::Name(_), Precedence::Integer(_)) => {
-                Ordering::Greater
-            }
-        }
-    }
-
-    fn alias_cmp(&self, a: ProductionStep, b: ProductionStep) -> Ordering {
-        let key = |step: ProductionStep| {
-            step.alias()
-                .map(|alias| (self.str_pool.resolve(alias.value), alias.is_named))
         };
+        for step in &grammar.steps {
+            if let Some(alias) = step.alias() {
+                mark(alias.value);
+            }
+            if let Some(field) = step.field() {
+                mark(field);
+            }
+            if let Precedence::Name(sid) = step.precedence() {
+                mark(sid);
+            }
+        }
+        if used.is_empty() {
+            return Self(Vec::new());
+        }
+        used.sort_unstable_by(|&a, &b| str_pool.resolve(a).cmp(str_pool.resolve(b)));
+        for (i, sid) in used.into_iter().enumerate() {
+            ranks[sid.raw() as usize] = i as u32 + 1;
+        }
+        Self(ranks)
+    }
+
+    #[inline]
+    fn rank(&self, sid: StrId) -> u32 {
+        self.0[sid.raw() as usize]
+    }
+
+    #[inline]
+    fn prec(&self, step: ProductionStep) -> RankedPrec {
+        match step.precedence() {
+            Precedence::None => RankedPrec::None,
+            Precedence::Integer(n) => RankedPrec::Integer(n),
+            Precedence::Name(sid) => RankedPrec::Name(self.rank(sid)),
+        }
+    }
+
+    #[inline]
+    fn cmp_alias(&self, a: ProductionStep, b: ProductionStep) -> Ordering {
+        let key = |s: ProductionStep| s.alias().map(|al| (self.rank(al.value), al.is_named));
         key(a).cmp(&key(b))
     }
 
-    fn field_cmp(&self, a: ProductionStep, b: ProductionStep) -> Ordering {
-        let key = |step: ProductionStep| step.field().map(|field| self.str_pool.resolve(field));
+    #[inline]
+    fn cmp_field(&self, a: ProductionStep, b: ProductionStep) -> Ordering {
+        let key = |s: ProductionStep| s.field().map(|sid| self.rank(sid));
         key(a).cmp(&key(b))
     }
 
-    fn step_cmp(&self, a: ProductionStep, b: ProductionStep) -> Ordering {
-        a.symbol()
-            .cmp(&b.symbol())
-            .then_with(|| self.prec_cmp(a.precedence(), b.precedence()))
+    #[inline]
+    fn cmp_step_after_symbol(&self, a: ProductionStep, b: ProductionStep) -> Ordering {
+        self.prec(a)
+            .cmp(&self.prec(b))
             .then_with(|| a.associativity().cmp(&b.associativity()))
-            .then_with(|| self.alias_cmp(a, b))
-            .then_with(|| self.field_cmp(a, b))
+            .then_with(|| self.cmp_alias(a, b))
+            .then_with(|| self.cmp_field(a, b))
             .then_with(|| a.reserved.cmp(&b.reserved))
     }
-}
 
-impl Ord for ItemContent<'_> {
-    fn cmp(&self, other: &Self) -> Ordering {
-        self.production
-            .dynamic_precedence
-            .cmp(&other.production.dynamic_precedence)
-            .then_with(|| {
-                self.production
-                    .requires_eof_lookahead
-                    .cmp(&other.production.requires_eof_lookahead)
-            })
-            .then_with(|| {
-                self.production
-                    .steps
-                    .len()
-                    .cmp(&other.production.steps.len())
-            })
-            .then_with(|| self.prec_cmp(self.prec(), other.prec()))
-            .then_with(|| self.assoc().cmp(&other.assoc()))
-            .then_with(|| self.dot.cmp(&other.dot))
-            .then_with(|| {
-                let steps = self.production.steps.iter().zip(other.production.steps);
-                for (i, (&sa, &sb)) in steps.enumerate() {
-                    let o = if i < self.dot {
-                        self.alias_cmp(sa, sb).then_with(|| self.field_cmp(sa, sb))
-                    } else {
-                        self.step_cmp(sa, sb)
-                    };
+    #[inline]
+    fn cmp_step(&self, a: ProductionStep, b: ProductionStep) -> Ordering {
+        if a == b {
+            return Ordering::Equal;
+        }
+        a.symbol()
+            .cmp(&b.symbol())
+            .then_with(|| self.cmp_step_after_symbol(a, b))
+    }
+
+    fn cmp_tail(
+        &self,
+        sa: &[ProductionStep],
+        sb: &[ProductionStep],
+        dot: usize,
+        has_prefix_meta: bool,
+    ) -> Ordering {
+        if has_prefix_meta {
+            for (&xa, &xb) in sa[..dot].iter().zip(&sb[..dot]) {
+                if xa != xb {
+                    let o = self.cmp_alias(xa, xb).then_with(|| self.cmp_field(xa, xb));
                     if o != Ordering::Equal {
                         return o;
                     }
                 }
-                Ordering::Equal
-            })
-    }
-}
-
-impl PartialOrd for ItemContent<'_> {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl PartialEq for ItemContent<'_> {
-    fn eq(&self, other: &Self) -> bool {
-        self.cmp(other) == Ordering::Equal
+            }
+        }
+        let Some((&first_a, rest_a)) = sa[dot..].split_first() else {
+            return Ordering::Equal;
+        };
+        let (&first_b, rest_b) = sb[dot..].split_first().unwrap();
+        let first_ord = if first_a == first_b {
+            Ordering::Equal
+        } else if has_prefix_meta {
+            self.cmp_step(first_a, first_b)
+        } else {
+            self.cmp_step_after_symbol(first_a, first_b)
+        };
+        if first_ord != Ordering::Equal {
+            return first_ord;
+        }
+        for (&xa, &xb) in rest_a.iter().zip(rest_b) {
+            let o = self.cmp_step(xa, xb);
+            if o != Ordering::Equal {
+                return o;
+            }
+        }
+        Ordering::Equal
     }
 }
 
