@@ -25,9 +25,10 @@ use crate::{
     rules::{Associativity, NonTerminalIndex, Precedence, Symbol, SymbolView, TokenSet},
     strpool::StrPool,
     tables::{
-        ActionList, ActionListId, ActionListPool, CoreId, FieldLocation, GotoAction,
-        NonterminalEntries, ParseAction, ParseState, ParseStateId, ParseTable, ParseTableEntry,
-        ProductionInfo, ProductionInfoId, SymbolListId, SymbolListPool, TerminalEntries,
+        ActionList, ActionListId, ActionListInterner, ActionListPool, CoreId, FieldLocation,
+        GotoAction, NonterminalEntries, ParseAction, ParseState, ParseStateId, ParseTable,
+        ParseTableEntry, ProductionInfo, ProductionInfoId, SymbolListId, SymbolListPool,
+        TerminalEntries,
     },
 };
 
@@ -591,7 +592,7 @@ struct ParseTableBuilder<'a> {
     actual_conflicts: FxHashSet<Vec<Symbol>>,
     parse_table: ParseTable,
     /// The pool index of each action list interned into `parse_table` so far.
-    action_list_ids: FxHashMap<ActionList, u32>,
+    action_list_interner: ActionListInterner,
     str_pool: &'a StrPool,
     /// Scratch for `add_actions`: The terminal entries of the state it's working on. They are
     /// interned into the table once the state is complete.
@@ -830,7 +831,7 @@ impl<'a> ParseTableBuilder<'a> {
                 production_infos: Vec::new(),
                 max_aliased_production_length: 1,
             },
-            action_list_ids: FxHashMap::default(),
+            action_list_interner: ActionListInterner::default(),
             str_pool,
             terminal_entries: TerminalEntryScratch::new(symbol_indexer),
             symbol_scratch: Vec::new(),
@@ -1410,11 +1411,11 @@ impl<'a> ParseTableBuilder<'a> {
         self.symbol_scratch.clear();
         let (action_lists, action_list_ids, symbol_scratch) = (
             &mut self.parse_table.action_lists,
-            &mut self.action_list_ids,
+            &mut self.action_list_interner,
             &mut self.symbol_scratch,
         );
         self.terminal_entries.drain(|symbol, entry| {
-            let index = action_lists.intern(action_list_ids, entry.actions);
+            let index = action_lists.intern(action_list_ids, &entry.actions);
             symbol_scratch.push(symbol);
             ids.push(ActionListId::new(index, entry.reusable));
         });

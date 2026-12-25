@@ -2,6 +2,7 @@ use std::{collections::BTreeMap, hash::BuildHasher as _};
 
 use super::{
     nfa::CharacterSetId,
+    nonmax::NonMaxU32,
     rules::{Alias, Symbol, TokenSet},
     strpool::StrId,
 };
@@ -16,7 +17,7 @@ pub type LexStateId = u32;
 pub type CoreId = u32;
 
 use hashbrown::{HashTable, hash_table};
-use rustc_hash::{FxBuildHasher, FxHashMap};
+use rustc_hash::FxBuildHasher;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ParseAction {
@@ -195,6 +196,22 @@ pub struct ActionListPool {
     remap_scratch: Vec<bool>,
 }
 
+/// Fast deduplicator for [`ActionListPool::intern`].
+///
+/// Most terminal entries are singletons: `ShiftExtra`, non-repetition `Shift`,
+/// or a `Reduce` repeated across many consecutive lookaheads in a state.
+/// `ShiftExtra` and non-repetition `Shift` singletons are tracked in dedicated
+/// direct slots (never entering the hash table), other singletons check a
+/// 1-entry last-seen cache, and remaining lists are deduplicated by 4-byte
+/// pool index in a `HashTable`.
+#[derive(Default)]
+pub struct ActionListInterner {
+    table: HashTable<u32>,
+    shift_ids: Vec<Option<NonMaxU32>>,
+    shift_extra_id: Option<NonMaxU32>,
+    last_one: Option<(ParseAction, u32)>,
+}
+
 impl ActionListPool {
     pub fn push(&mut self, list: &[ParseAction]) -> u32 {
         let index = self.ranges.len() as u32;
@@ -216,36 +233,96 @@ impl ActionListPool {
         self.ranges.len()
     }
 
-    pub fn intern(&mut self, dedup: &mut FxHashMap<ActionList, u32>, list: ActionList) -> u32 {
-        if let Some(&index) = dedup.get(&list) {
-            index
-        } else {
-            let index = self.push(&list);
-            dedup.insert(list, index);
-            index
+    #[inline]
+    pub fn intern(&mut self, dedup: &mut ActionListInterner, list: &[ParseAction]) -> u32 {
+        if let &[action] = list {
+            match action {
+                ParseAction::ShiftExtra => {
+                    if let Some(id) = dedup.shift_extra_id {
+                        return id.get();
+                    }
+                    let id = self.push(list);
+                    dedup.shift_extra_id = NonMaxU32::new(id);
+                    return id;
+                }
+                ParseAction::Shift {
+                    state,
+                    is_repetition: false,
+                } => {
+                    let s = state as usize;
+                    if let Some(Some(id)) = dedup.shift_ids.get(s) {
+                        return id.get();
+                    }
+                    let id = self.push(list);
+                    if s >= dedup.shift_ids.len() {
+                        dedup.shift_ids.resize(s + 1, None);
+                    }
+                    dedup.shift_ids[s] = NonMaxU32::new(id);
+                    return id;
+                }
+                _ => {
+                    if let Some((last_action, last_id)) = dedup.last_one
+                        && last_action == action
+                    {
+                        return last_id;
+                    }
+                    let id = self.intern_table(dedup, list);
+                    dedup.last_one = Some((action, id));
+                    return id;
+                }
+            }
+        }
+        self.intern_table(dedup, list)
+    }
+
+    fn intern_table(&mut self, dedup: &mut ActionListInterner, list: &[ParseAction]) -> u32 {
+        let hash = FxBuildHasher.hash_one(list);
+        let actions = &self.actions;
+        let ranges = &self.ranges;
+        let slice_of = |idx: u32| {
+            let range = ranges[idx as usize];
+            &actions[range.offset as usize..(range.offset + range.len) as usize]
+        };
+        match dedup.table.entry(
+            hash,
+            |&idx| slice_of(idx) == list,
+            |&idx| FxBuildHasher.hash_one(slice_of(idx)),
+        ) {
+            hash_table::Entry::Occupied(entry) => *entry.get(),
+            hash_table::Entry::Vacant(entry) => {
+                let index = self.ranges.len() as u32;
+                let offset = self.actions.len() as u32;
+                self.actions.extend_from_slice(list);
+                self.ranges.push(ListRange {
+                    offset,
+                    len: list.len() as u32,
+                });
+                entry.insert(index);
+                index
+            }
         }
     }
 
     pub fn canonicalize(&mut self, states: &mut [ParseState]) {
         let old_actions = std::mem::take(&mut self.actions);
         let old_ranges = std::mem::take(&mut self.ranges);
-        let mut ids = FxHashMap::default();
+        let mut ids = ActionListInterner::default();
         // render's "no action" default
-        self.intern(&mut ids, ActionList::Empty);
-        let mut old_to_new = vec![u32::MAX; old_ranges.len()];
+        self.intern(&mut ids, &[]);
+        let mut old_to_new: Vec<Option<NonMaxU32>> = vec![None; old_ranges.len()];
         for state in states {
             for id in state.terminal_entries.ids_mut() {
                 let old_index = id.index();
-                let mut new_index = old_to_new[old_index];
-                // INVARIANT: [`ParseTableEntry::index`] can never return `u32::MAX`
-                if new_index == u32::MAX {
+                let new_index = if let Some(mapped) = old_to_new[old_index] {
+                    mapped.get()
+                } else {
                     let range = old_ranges[old_index];
-                    let list = ActionList::from_slice(
-                        &old_actions[range.offset as usize..(range.offset + range.len) as usize],
-                    );
-                    new_index = self.intern(&mut ids, list);
-                    old_to_new[old_index] = new_index;
-                }
+                    let list =
+                        &old_actions[range.offset as usize..(range.offset + range.len) as usize];
+                    let mapped = self.intern(&mut ids, list);
+                    old_to_new[old_index] = NonMaxU32::new(mapped);
+                    mapped
+                };
                 *id = ActionListId::new(new_index, id.reusable());
             }
         }

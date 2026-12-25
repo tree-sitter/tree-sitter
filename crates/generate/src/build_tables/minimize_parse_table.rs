@@ -15,8 +15,8 @@ use crate::{
     rules::{AliasMap, Symbol, SymbolView, TokenSet},
     strpool::StrPool,
     tables::{
-        ActionList, ActionListId, GotoAction, ParseAction, ParseState, ParseStateEntries,
-        ParseStateId, ParseTable, SymbolListPool, TerminalEntries,
+        ActionList, ActionListId, ActionListInterner, GotoAction, ParseAction, ParseState,
+        ParseStateEntries, ParseStateId, ParseTable, SymbolListPool, TerminalEntries,
     },
 };
 
@@ -1145,7 +1145,7 @@ impl Minimizer<'_> {
             return;
         }
 
-        let mut action_list_ids = FxHashMap::default();
+        let mut action_list_ids = ActionListInterner::default();
         for state_index in 0..self.parse_table.states.len() {
             let mut done = false;
             while !done {
@@ -1189,7 +1189,7 @@ impl Minimizer<'_> {
                         }
                     }
                     if changed {
-                        let index = action_lists.intern(&mut action_list_ids, actions);
+                        let index = action_lists.intern(&mut action_list_ids, &actions);
                         *id = ActionListId::new(index, id.reusable());
                     }
                 }
