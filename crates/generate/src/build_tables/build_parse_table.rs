@@ -13,7 +13,7 @@ use thiserror::Error;
 use super::{
     SymbolIndexer,
     item::{LookaheadSetId, ParseItem, ParseItemSet, ParseItemSetEntry},
-    item_set_builder::ParseItemSetBuilder,
+    item_set_builder::{ExclusiveSuccessor, Expansion, ParseItemSetBuilder},
 };
 use crate::{
     Diagnostic,
@@ -21,6 +21,7 @@ use crate::{
     build_tables::item::{LookaheadSetPool, START_PRODUCTION_ID, prec_display},
     grammars::{LexicalGrammar, PrecedenceEntry, ReservedWordSetId, SyntaxGrammar, VariableType},
     node_types::VariableInfo,
+    nonmax::NonMaxU32,
     rules::{Associativity, NonTerminalIndex, Precedence, Symbol, SymbolView, TokenSet},
     strpool::StrPool,
     tables::{
@@ -281,6 +282,37 @@ impl<'a> SuccessorCores<'a> {
                 (id, true)
             }
         }
+    }
+}
+
+/// Cache of successor states whose kernels are determined by a single expansion and symbol group.
+/// Uses a flat `Vec<Option<NonMaxU32>>` arena indexed by per-expansion offsets so each cached
+/// expansion avoids a separate heap allocation and empty slots take 4 bytes with no raw sentinel.
+#[derive(Default)]
+struct ExclusiveStateCache {
+    offsets: FxHashMap<Expansion, u32>,
+    slots: Vec<Option<NonMaxU32>>,
+}
+
+impl ExclusiveStateCache {
+    /// Returns the base slot offset for `key`, allocating `group_count` empty slots on first use.
+    #[inline]
+    fn offset(&mut self, key: Expansion, group_count: usize) -> u32 {
+        *self.offsets.entry(key).or_insert_with(|| {
+            let start = self.slots.len() as u32;
+            self.slots.resize(self.slots.len() + group_count, None);
+            start
+        })
+    }
+
+    #[inline]
+    fn get(&self, offset: u32, group: usize) -> Option<ParseStateId> {
+        self.slots[offset as usize + group].map(NonMaxU32::get)
+    }
+
+    #[inline]
+    fn set(&mut self, offset: u32, group: usize, state_id: ParseStateId) {
+        self.slots[offset as usize + group] = NonMaxU32::new(state_id);
     }
 }
 
@@ -568,6 +600,13 @@ struct ParseTableBuilder<'a> {
     symbol_scratch: Vec<Symbol>,
     /// Scratch for `add_actions`: The successor item sets of the state currently being built.
     successor_sets: SuccessorSets<'a>,
+    /// Cache of successor states determined by a single expansion and symbol group.
+    successor_states: ExclusiveStateCache,
+    /// Scratch for `add_actions`: per-expansion cache base offsets for the current state, so each
+    /// expansion is looked up in `successor_states` at most once per state.
+    expansion_cache_offsets: Vec<Option<NonMaxU32>>,
+    /// Scratch for `add_actions`: the closure's successors that come from one expansion.
+    exclusive_successors: Vec<ExclusiveSuccessor>,
     /// Scratch for `add_actions`: The reductions on each lookahead of the state currently being
     /// built.
     reduction_infos: ReductionInfos,
@@ -796,6 +835,9 @@ impl<'a> ParseTableBuilder<'a> {
             terminal_entries: TerminalEntryScratch::new(symbol_indexer),
             symbol_scratch: Vec::new(),
             successor_sets: SuccessorSets::new(symbol_indexer),
+            successor_states: ExclusiveStateCache::default(),
+            expansion_cache_offsets: Vec::new(),
+            exclusive_successors: Vec::new(),
             reduction_infos: ReductionInfos::new(symbol_indexer),
         }
     }
@@ -951,6 +993,44 @@ impl<'a> ParseTableBuilder<'a> {
         state_id
     }
 
+    /// The state after `symbol`, whose kernel is determined by the closure's `expansion`th
+    /// expansion and the symbol's `group`, remembered for them.
+    fn exclusive_successor_state(
+        &mut self,
+        preceding_symbols: &mut SymbolSequence,
+        preceding_auxiliary_context: Option<AuxiliaryContextId>,
+        symbol: Symbol,
+        expansion: usize,
+        group: usize,
+    ) -> ParseStateId {
+        let offset = if let Some(offset) = self.expansion_cache_offsets[expansion] {
+            offset.get()
+        } else {
+            let key = self.item_set_builder.expansion(expansion);
+            let group_count = self.item_set_builder.symbol_group_count(key.non_terminal);
+            let offset = self.successor_states.offset(key, group_count);
+            self.expansion_cache_offsets[expansion] = NonMaxU32::new(offset);
+            offset
+        };
+        if let Some(state_id) = self.successor_states.get(offset, group) {
+            return state_id;
+        }
+        let kernel = self
+            .item_set_builder
+            .exclusive_successor_kernel(expansion, group);
+        let core_id = self.cores.id(&kernel);
+        preceding_symbols.push(symbol);
+        let state_id = self.add_parse_state(
+            preceding_symbols,
+            preceding_auxiliary_context,
+            core_id,
+            &kernel,
+        );
+        preceding_symbols.pop();
+        self.successor_states.set(offset, group, state_id);
+        state_id
+    }
+
     fn add_actions(
         &mut self,
         preceding_symbols: &mut SymbolSequence,
@@ -1089,6 +1169,11 @@ impl<'a> ParseTableBuilder<'a> {
             }
         }
 
+        // The closure left out the items whose successors one expansion determines.
+        let mut exclusive_successors = std::mem::take(&mut self.exclusive_successors);
+        let left_out_reserved_words = self
+            .item_set_builder
+            .left_out_items(&mut exclusive_successors, &mut auxiliary_uses);
         let auxiliary_context = self.auxiliary_contexts.push(
             self.syntax_grammar,
             preceding_auxiliary_context,
@@ -1113,23 +1198,54 @@ impl<'a> ParseTableBuilder<'a> {
         } else {
             Vec::new()
         };
-        for (i, &(symbol, ref next_item_set)) in successors.iter().enumerate() {
-            let next_core_id = if is_first {
-                let core_id = self.cores.id(next_item_set);
-                new_core_ids.push(core_id);
-                core_id
-            } else {
-                cached_core_ids[i]
+        // States are created in symbol order, so the left-out successors are merged in by symbol.
+        self.expansion_cache_offsets.clear();
+        if let Some(last) = exclusive_successors.last() {
+            self.expansion_cache_offsets
+                .resize(last.expansion_index as usize + 1, None);
+        }
+        exclusive_successors.sort_unstable_by_key(|successor| successor.symbol);
+        let mut successors_iter = successors.iter().enumerate().peekable();
+        let mut exclusive_iter = exclusive_successors.iter().peekable();
+        loop {
+            let take_exclusive = match (successors_iter.peek(), exclusive_iter.peek()) {
+                (Some(&(_, &(symbol, _))), Some(successor)) => successor.symbol < symbol,
+                (Some(_), None) => false,
+                (None, Some(_)) => true,
+                (None, None) => break,
             };
+            let (symbol, next_state_id) = if take_exclusive {
+                // INVARIANT: peeked above
+                let successor = exclusive_iter.next().unwrap();
+                let next_state_id = self.exclusive_successor_state(
+                    preceding_symbols,
+                    auxiliary_context,
+                    successor.symbol,
+                    successor.expansion_index as usize,
+                    successor.group_index as usize,
+                );
+                (successor.symbol, next_state_id)
+            } else {
+                // INVARIANT: peeked above
+                let (i, &(symbol, ref next_item_set)) = successors_iter.next().unwrap();
+                let next_core_id = if is_first {
+                    let core_id = self.cores.id(next_item_set);
+                    new_core_ids.push(core_id);
+                    core_id
+                } else {
+                    cached_core_ids[i]
+                };
 
-            preceding_symbols.push(symbol);
-            let next_state_id = self.add_parse_state(
-                preceding_symbols,
-                auxiliary_context,
-                next_core_id,
-                next_item_set,
-            );
-            preceding_symbols.pop();
+                preceding_symbols.push(symbol);
+                let next_state_id = self.add_parse_state(
+                    preceding_symbols,
+                    auxiliary_context,
+                    next_core_id,
+                    next_item_set,
+                );
+                preceding_symbols.pop();
+                (symbol, next_state_id)
+            };
 
             if symbol.non_terminal_index().is_some() {
                 self.parse_table.states[state_id as usize]
@@ -1149,6 +1265,8 @@ impl<'a> ParseTableBuilder<'a> {
                 });
             }
         }
+        exclusive_successors.clear();
+        self.exclusive_successors = exclusive_successors;
         self.successor_cores.core_ids[successor_cores_id] = if is_first {
             new_core_ids.into_boxed_slice()
         } else {
@@ -1279,7 +1397,8 @@ impl<'a> ParseTableBuilder<'a> {
                         None
                     }
                 })
-                .max();
+                .max()
+                .max(left_out_reserved_words);
             if let Some(reserved_word_set_id) = reserved_word_set_id {
                 state.reserved_words =
                     self.syntax_grammar.reserved_word_sets[reserved_word_set_id.0 as usize].clone();
