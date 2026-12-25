@@ -1,77 +1,201 @@
 use std::{
-    iter,
-    path::{Component, Path, PathBuf},
-    sync::{LazyLock, Mutex},
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
 };
 
 use log::{error, info, warn};
 use rquickjs::{
-    Context, Ctx, Function, Module, Object, Runtime, Type, Value,
-    loader::{FileResolver, ScriptLoader},
+    Array, Context, Ctx, Function, Module, Object, Runtime, Type, Value,
+    context::EvalOptions,
+    function::This,
+    loader::{ImportAttributes, Loader, Resolver},
+    module::Declared,
 };
-use rustc_hash::FxHashMap;
 
-use super::{IoError, JSError, JSResult};
+use super::{
+    JSError, JSResult, QuickJSError,
+    source::{SourceContext, SourceLocation, SourceStore},
+};
 
 const DSL: &[u8] = include_bytes!("dsl.js");
+const DSL_FILENAME: &str = "tree-sitter-dsl.js";
+
+type SharedSourceStore = Arc<Mutex<SourceStore>>;
+
+pub struct NativeGrammar {
+    pub json: String,
+    pub source_context: SourceContext,
+}
 
 trait JSResultExt<T> {
-    fn or_js_error(self, ctx: &Ctx) -> JSResult<T>;
+    fn or_js_error(self, ctx: &Ctx, sources: &SharedSourceStore) -> JSResult<T>;
 }
 
 impl<T> JSResultExt<T> for Result<T, rquickjs::Error> {
-    fn or_js_error(self, ctx: &Ctx) -> JSResult<T> {
+    fn or_js_error(self, ctx: &Ctx, sources: &SharedSourceStore) -> JSResult<T> {
         match self {
             Ok(v) => Ok(v),
-            Err(rquickjs::Error::Exception) => Err(format_js_exception(ctx.catch())),
-            Err(e) => Err(JSError::QuickJS(e.to_string().into())),
+            Err(rquickjs::Error::Exception) => Err(format_js_exception(ctx.catch(), sources)),
+            Err(e) => Err(JSError::from(e)),
         }
     }
 }
 
-fn format_js_exception(v: Value) -> JSError {
-    let Some(exception) = v.into_exception() else {
-        return JSError::QuickJS("Expected a JS exception".to_string().into());
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "signature required by rquickjs"
+)]
+fn prepare_stack_trace<'js>(
+    ctx: Ctx<'js>,
+    err: Value<'js>,
+    sites: Array<'js>,
+) -> rquickjs::Result<String> {
+    let mut lines = Vec::new();
+    let mut attached = false;
+
+    for site in sites.iter::<Object<'js>>() {
+        let site = site?;
+        let is_native: bool = site
+            .get::<_, Function<'js>>("isNative")?
+            .call((This(site.clone()),))?;
+        let file: Option<String> = site
+            .get::<_, Function<'js>>("getFileName")?
+            .call((This(site.clone()),))?;
+        let line: Option<i32> = site
+            .get::<_, Function<'js>>("getLineNumber")?
+            .call((This(site.clone()),))?;
+        let column: Option<i32> = site
+            .get::<_, Function<'js>>("getColumnNumber")?
+            .call((This(site.clone()),))?;
+        let func_name: Option<String> = site
+            .get::<_, Function<'js>>("getFunctionName")?
+            .call((This(site),))?;
+
+        if !attached
+            && !is_native
+            && let (Some(f), Some(l), Some(c)) = (&file, line, column)
+            && f != DSL_FILENAME
+            && !f.starts_with('<')
+            && l > 0
+            && c > 0
+            && let Some(err_obj) = err.as_object()
+            && err_obj
+                .get::<_, Value<'js>>("__ts_source")
+                .is_ok_and(|v| v.is_undefined())
+        {
+            let loc = Object::new(ctx.clone())?;
+            loc.set("file", f.as_str())?;
+            loc.set("line", l as u32)?;
+            loc.set("column", c as u32)?;
+            err_obj.set("__ts_source", loc)?;
+            attached = true;
+        }
+
+        let name = func_name
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("<anonymous>");
+        match (&file, line, column) {
+            (Some(f), Some(l), Some(c)) if l > 0 && c > 0 => {
+                lines.push(format!("    at {name} ({f}:{l}:{c})"));
+            }
+            (Some(f), _, _) => lines.push(format!("    at {name} ({f})")),
+            (None, _, _) => lines.push(format!("    at {name} (native)")),
+        }
+    }
+
+    Ok(lines.join("\n"))
+}
+
+fn format_js_exception(v: Value, sources: &SharedSourceStore) -> JSError {
+    let Some(exception) = v.as_exception() else {
+        return JSError::QuickJS(QuickJSError::Thrown(Console::format_args(&[v]).into()));
     };
 
     let error_obj = exception.as_object();
-    let mut parts = Vec::new();
+    let message = error_obj.get::<_, String>("message").ok().map(Into::into);
+    let stack = error_obj.get::<_, String>("stack").ok().map(Into::into);
+    let name = error_obj.get::<_, String>("name").ok().map(Into::into);
 
-    for (key, label) in [("message", "Message"), ("stack", "Stack"), ("name", "Type")] {
-        if let Ok(value) = error_obj.get::<_, String>(key) {
-            parts.push(format!("{label}: {value}"));
+    let source = error_obj
+        .get::<_, Object>("__ts_source")
+        .ok()
+        .and_then(|obj| {
+            Some(SourceLocation {
+                file: PathBuf::from(obj.get::<_, String>("file").ok()?),
+                line: obj.get("line").ok()?,
+                column: obj.get("column").ok()?,
+            })
+        })
+        .map(|loc| sources.lock().unwrap().snippet(&loc));
+
+    let error = if message.is_none() && stack.is_none() && name.is_none() {
+        QuickJSError::Thrown(exception.to_string().into())
+    } else {
+        QuickJSError::Exception {
+            name,
+            message,
+            stack,
+            source,
         }
+    };
+
+    JSError::QuickJS(error)
+}
+
+fn read_source(path: &Path, sources: &SharedSourceStore) -> rquickjs::Result<Arc<str>> {
+    let cached = sources.lock().unwrap().get(path);
+    if let Some(cached) = cached {
+        return Ok(cached);
     }
 
-    if parts.is_empty() {
-        JSError::QuickJS(exception.to_string().into())
-    } else {
-        JSError::QuickJS(parts.join("\n").into())
+    let content: Arc<str> = std::fs::read_to_string(path)
+        .map_err(|e| {
+            rquickjs::Error::new_from_js_message("IOError", "FileReadError", e.to_string())
+        })?
+        .into();
+    sources
+        .lock()
+        .unwrap()
+        .insert(path.to_path_buf(), Arc::clone(&content));
+    Ok(content)
+}
+
+struct SourceResolver;
+
+impl Resolver for SourceResolver {
+    fn resolve<'js>(
+        &mut self,
+        _ctx: &Ctx<'js>,
+        base: &str,
+        name: &str,
+        _attributes: Option<ImportAttributes<'js>>,
+    ) -> rquickjs::Result<String> {
+        let path = Path::new(name);
+        if path.is_absolute() && path.is_file() {
+            let canonical = dunce::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+            return Ok(canonical.to_string_lossy().to_string());
+        }
+        let base_dir = parent_dir(Path::new(base))?;
+        let resolved = resolve_module_path(base_dir, name)?;
+        Ok(resolved.to_string_lossy().to_string())
     }
 }
 
-static FILE_CACHE: LazyLock<Mutex<FxHashMap<String, String>>> =
-    LazyLock::new(|| Mutex::new(FxHashMap::default()));
+struct SourceLoader {
+    sources: SharedSourceStore,
+}
 
-#[rquickjs::function]
-fn load_file(path: String) -> rquickjs::Result<String> {
-    {
-        let cache = FILE_CACHE.lock().unwrap();
-        if let Some(cached) = cache.get(&path) {
-            return Ok(cached.clone());
-        }
+impl Loader for SourceLoader {
+    fn load<'js>(
+        &mut self,
+        ctx: &Ctx<'js>,
+        name: &str,
+        _attributes: Option<ImportAttributes<'js>>,
+    ) -> rquickjs::Result<Module<'js, Declared>> {
+        let contents = read_source(Path::new(name), &self.sources)?;
+        Module::declare(ctx.clone(), name, contents.as_bytes())
     }
-
-    let content = std::fs::read_to_string(&path).map_err(|e| {
-        rquickjs::Error::new_from_js_message("IOError", "FileReadError", e.to_string())
-    })?;
-
-    {
-        let mut cache = FILE_CACHE.lock().unwrap();
-        cache.insert(path, content.clone());
-    }
-
-    Ok(content)
 }
 
 #[rquickjs::class]
@@ -85,11 +209,7 @@ impl Console {
                 Type::Bool => v.as_bool().unwrap().to_string(),
                 Type::Int => v.as_int().unwrap().to_string(),
                 Type::Float => v.as_float().unwrap().to_string(),
-                Type::String => v
-                    .as_string()
-                    .unwrap()
-                    .to_string()
-                    .unwrap_or_else(|_| String::new()),
+                Type::String => v.as_string().unwrap().to_string().unwrap_or_default(),
                 Type::Null => "null".to_string(),
                 Type::Undefined => "undefined".to_string(),
                 Type::Uninitialized => "uninitialized".to_string(),
@@ -114,12 +234,9 @@ impl Console {
 
                     format!("[ {js_vals} ]")
                 }
-                Type::Symbol
-                | Type::Object
-                | Type::Proxy
-                | Type::Function
-                | Type::Constructor
-                | Type::Promise
+                #[rustfmt::skip]
+                Type::Symbol | Type::Object | Type::Proxy
+                | Type::Function | Type::Constructor | Type::Promise
                 | Type::Exception => "[object Object]".to_string(),
             })
             .collect::<Vec<_>>()
@@ -214,13 +331,13 @@ fn try_resolve_path(path: &Path) -> rquickjs::Result<PathBuf> {
     })?;
 
     if metadata.is_file() {
-        return Ok(path.to_path_buf());
+        return Ok(dunce::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()));
     }
 
     if metadata.is_dir() {
         let index_path = path.join("index.js");
         if index_path.exists() {
-            return Ok(index_path);
+            return Ok(dunce::canonicalize(&index_path).unwrap_or(index_path));
         }
     }
 
@@ -231,287 +348,639 @@ fn try_resolve_path(path: &Path) -> rquickjs::Result<PathBuf> {
     ))
 }
 
-#[expect(
-    clippy::needless_pass_by_value,
-    reason = "signature required by rquickjs"
-)]
+fn parent_dir(path: &Path) -> rquickjs::Result<&Path> {
+    path.parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .ok_or_else(|| {
+            rquickjs::Error::new_from_js_message(
+                "Error",
+                "ResolutionFailed",
+                format!("Path has no parent directory: {}", path.display()),
+            )
+        })
+}
+
 fn require_from_module<'js>(
-    ctx: Ctx<'js>,
-    module_path: String,
-    from_module: &str,
+    ctx: &Ctx<'js>,
+    module_path: &str,
+    from_dir: &Path,
+    sources: &SharedSourceStore,
 ) -> rquickjs::Result<Value<'js>> {
-    let current_module = PathBuf::from(from_module);
-    let current_dir = if current_module.is_file() {
-        current_module.parent().unwrap_or_else(|| Path::new("."))
-    } else {
-        current_module.as_path()
-    };
-
-    let resolved_path = resolve_module_path(current_dir, &module_path)?;
-
-    let contents = load_file(resolved_path.to_string_lossy().to_string())?;
-
-    load_module_from_content(&ctx, &resolved_path, &contents)
+    let resolved_path = resolve_module_path(from_dir, module_path)?;
+    let contents = read_source(&resolved_path, sources)?;
+    load_module_from_content(ctx, &resolved_path, &contents, sources)
 }
 
 fn load_module_from_content<'js>(
     ctx: &Ctx<'js>,
     path: &Path,
     contents: &str,
+    sources: &SharedSourceStore,
 ) -> rquickjs::Result<Value<'js>> {
     if path.extension().is_some_and(|ext| ext == "json") {
         return ctx.eval::<Value<'js>, _>(format!("JSON.parse({contents:?})"));
+    }
+
+    let filename = path.to_string_lossy().to_string();
+    let cache: Object<'js> = ctx.globals().get("__ts_module_cache")?;
+    if let Ok(cached) = cache.get::<_, Value<'js>>(&filename)
+        && !cached.is_undefined()
+    {
+        return Ok(cached);
     }
 
     let exports = Object::new(ctx.clone())?;
     let module_obj = Object::new(ctx.clone())?;
     module_obj.set("exports", exports.clone())?;
 
-    let filename = path.to_string_lossy().to_string();
-    let dirname = path
-        .parent()
-        .map_or_else(|| ".".to_string(), |p| p.to_string_lossy().to_string());
+    let parent = parent_dir(path)?;
+    let dirname = parent.to_string_lossy().to_string();
 
     // Require function specific to *this* module
-    let module_path = filename.clone();
+    let module_dir = parent.to_path_buf();
+    let sources_clone = Arc::clone(sources);
     let require = Function::new(
         ctx.clone(),
         move |ctx_inner: Ctx<'js>, target_path: String| -> rquickjs::Result<Value<'js>> {
-            require_from_module(ctx_inner, target_path, &module_path)
+            require_from_module(&ctx_inner, &target_path, &module_dir, &sources_clone)
         },
     )?;
 
+    // Leading newline keeps line 1 columns exact. `SourceStore` subtracts 1 from reported lines.
+    sources.lock().unwrap().mark_wrapped(path.to_path_buf());
     let wrapper =
-        format!("(function(exports, require, module, __filename, __dirname) {{ {contents} }})");
+        format!("(function(exports, require, module, __filename, __dirname) {{\n{contents}\n}})");
+    let mut opts = EvalOptions::default();
+    opts.filename = Some(filename.clone());
 
-    let module_func = ctx.eval::<Function<'js>, _>(wrapper)?;
-    module_func.call::<_, Value<'js>>((exports, require, module_obj.clone(), filename, dirname))?;
+    let module_func = ctx.eval_with_options::<Function<'js>, _>(wrapper, opts)?;
+    module_func.call::<_, Value<'js>>((
+        exports,
+        require,
+        module_obj.clone(),
+        filename.clone(),
+        dirname,
+    ))?;
 
-    module_obj.get("exports")
+    let result: Value<'js> = module_obj.get("exports")?;
+    cache.set(filename, result.clone())?;
+    Ok(result)
 }
 
-pub fn execute_native_runtime(grammar_path: &Path) -> JSResult<String> {
+pub fn execute_native_runtime(grammar_path: &Path) -> JSResult<NativeGrammar> {
     let runtime = Runtime::new()?;
 
     runtime.set_memory_limit(64 * 1024 * 1024); // 64MB
     runtime.set_max_stack_size(256 * 1024); // 256KB
 
+    let canonical_grammar =
+        dunce::canonicalize(grammar_path).unwrap_or_else(|_| grammar_path.to_path_buf());
+    let grammar_dir = parent_dir(&canonical_grammar)?.to_path_buf();
+    let grammar_path_string = canonical_grammar.to_string_lossy().to_string();
+    let grammar_dir_string = grammar_dir.to_string_lossy().to_string();
+
     let context = Context::full(&runtime)?;
+    let sources: SharedSourceStore = Arc::new(Mutex::new(SourceStore::new(grammar_dir.clone())));
 
-    let resolver = FileResolver::default()
-        .with_path("./node_modules")
-        .with_path("./")
-        .with_pattern("{}.mjs");
-    let loader = ScriptLoader::default().with_extension("mjs");
-    runtime.set_loader(resolver, loader);
+    runtime.set_loader(
+        SourceResolver,
+        SourceLoader {
+            sources: Arc::clone(&sources),
+        },
+    );
 
-    let cwd = std::env::current_dir().map_err(|e| JSError::IO(IoError::new(e, None)))?;
-    let grammar_components = grammar_path.components().collect::<Vec<_>>();
-    let cwd_components = cwd.components().collect::<Vec<_>>();
-    let common_len = grammar_components
-        .iter()
-        .zip(&cwd_components)
-        .take_while(|(grammar, cwd)| grammar == cwd)
-        .count();
-
-    if common_len == 0 {
-        return Err(JSError::RelativePath);
-    }
-
-    let relative_path = iter::repeat_n(Component::ParentDir, cwd_components.len() - common_len)
-        .chain(grammar_components[common_len..].iter().copied())
-        .collect::<PathBuf>()
-        .to_string_lossy()
-        .to_string();
-
-    context.with(|ctx| -> JSResult<String> {
+    let (json, sources_json) = context.with(|ctx| -> JSResult<(String, String)> {
         let globals = ctx.globals();
 
-        globals.set("native", true).or_js_error(&ctx)?;
+        let error_ctor: Object = globals.get("Error").or_js_error(&ctx, &sources)?;
+        let prepare =
+            Function::new(ctx.clone(), prepare_stack_trace).or_js_error(&ctx, &sources)?;
+        error_ctor
+            .set("prepareStackTrace", prepare)
+            .or_js_error(&ctx, &sources)?;
+
+        globals.set("native", true).or_js_error(&ctx, &sources)?;
         globals
-            .set("__ts_grammar_path", relative_path)
-            .or_js_error(&ctx)?;
+            .set("__ts_grammar_path", grammar_path_string.clone())
+            .or_js_error(&ctx, &sources)?;
+        globals
+            .set(
+                "__ts_module_cache",
+                Object::new(ctx.clone()).or_js_error(&ctx, &sources)?,
+            )
+            .or_js_error(&ctx, &sources)?;
+        globals
+            .set("__filename", grammar_path_string)
+            .or_js_error(&ctx, &sources)?;
+        globals
+            .set("__dirname", grammar_dir_string)
+            .or_js_error(&ctx, &sources)?;
 
-        let console = rquickjs::Class::instance(ctx.clone(), Console::new()).or_js_error(&ctx)?;
-        globals.set("console", console).or_js_error(&ctx)?;
+        let console =
+            rquickjs::Class::instance(ctx.clone(), Console::new()).or_js_error(&ctx, &sources)?;
+        globals
+            .set("console", console)
+            .or_js_error(&ctx, &sources)?;
 
-        let process = Object::new(ctx.clone()).or_js_error(&ctx)?;
-        let env = Object::new(ctx.clone()).or_js_error(&ctx)?;
+        let process = Object::new(ctx.clone()).or_js_error(&ctx, &sources)?;
+        let env = Object::new(ctx.clone()).or_js_error(&ctx, &sources)?;
         for (key, value) in std::env::vars() {
-            env.set(key, value).or_js_error(&ctx)?;
+            env.set(key, value).or_js_error(&ctx, &sources)?;
         }
-        process.set("env", env).or_js_error(&ctx)?;
-        globals.set("process", process).or_js_error(&ctx)?;
+        process.set("env", env).or_js_error(&ctx, &sources)?;
+        globals
+            .set("process", process)
+            .or_js_error(&ctx, &sources)?;
 
-        let module = Object::new(ctx.clone()).or_js_error(&ctx)?;
+        let module = Object::new(ctx.clone()).or_js_error(&ctx, &sources)?;
         module
-            .set("exports", Object::new(ctx.clone()).or_js_error(&ctx)?)
-            .or_js_error(&ctx)?;
-        globals.set("module", module).or_js_error(&ctx)?;
+            .set(
+                "exports",
+                Object::new(ctx.clone()).or_js_error(&ctx, &sources)?,
+            )
+            .or_js_error(&ctx, &sources)?;
+        globals.set("module", module).or_js_error(&ctx, &sources)?;
 
-        let grammar_path_string = grammar_path.to_string_lossy().to_string();
+        let sources_clone = Arc::clone(&sources);
         let main_require = Function::new(
             ctx.clone(),
             move |ctx_inner, target_path: String| -> rquickjs::Result<Value> {
-                require_from_module(ctx_inner, target_path, &grammar_path_string)
+                require_from_module(&ctx_inner, &target_path, &grammar_dir, &sources_clone)
             },
         )?;
-        globals.set("require", main_require).or_js_error(&ctx)?;
+        globals
+            .set("require", main_require)
+            .or_js_error(&ctx, &sources)?;
 
-        let promise = Module::evaluate(ctx.clone(), "dsl", DSL).or_js_error(&ctx)?;
-        promise.finish::<()>().or_js_error(&ctx)?;
+        let promise =
+            Module::evaluate(ctx.clone(), DSL_FILENAME, DSL).or_js_error(&ctx, &sources)?;
+        promise.finish::<()>().or_js_error(&ctx, &sources)?;
 
         let grammar_json = ctx
             .eval::<rquickjs::String, _>("globalThis.output")
             .map(|s| s.to_string())
-            .or_js_error(&ctx)?
-            .or_js_error(&ctx)?;
+            .or_js_error(&ctx, &sources)?
+            .or_js_error(&ctx, &sources)?;
+
+        let sources_json = ctx
+            .eval::<rquickjs::String, _>("globalThis.__ts_sources || '{}'")
+            .map(|s| s.to_string())
+            .or_js_error(&ctx, &sources)?
+            .or_js_error(&ctx, &sources)?;
 
         let parsed = serde_json::from_str::<serde_json::Value>(&grammar_json)?;
-        Ok(serde_json::to_string_pretty(&parsed)?)
+        Ok((serde_json::to_string_pretty(&parsed)?, sources_json))
+    })?;
+
+    drop(context);
+    drop(runtime);
+
+    let store = Arc::try_unwrap(sources).map_or_else(
+        |arc| std::mem::take(&mut *arc.lock().unwrap()),
+        |m| m.into_inner().unwrap(),
+    );
+
+    Ok(NativeGrammar {
+        json,
+        source_context: SourceContext::new(sources_json, store),
     })
 }
 
 #[cfg(test)]
 mod tests {
-    use std::{
-        fs,
-        sync::{Arc, Mutex, OnceLock},
-    };
+    use std::fs;
 
     use tempfile::TempDir;
 
     use super::*;
 
-    static TEST_MUTEX: OnceLock<Arc<Mutex<()>>> = OnceLock::new();
-
-    fn with_test_lock<F, R>(test: F) -> R
-    where
-        F: FnOnce() -> R,
-    {
-        let _guard = TEST_MUTEX.get_or_init(|| Arc::new(Mutex::new(()))).lock();
-        let result = test();
-        cleanup_runtime_state();
-        result
-    }
-
-    fn cleanup_runtime_state() {
-        FILE_CACHE.lock().unwrap().clear();
-    }
-
     #[test]
     fn test_basic_grammar_execution() {
-        with_test_lock(|| {
-            let temp_dir = TempDir::new().unwrap();
-            std::env::set_current_dir(temp_dir.path()).unwrap();
+        let temp_dir = TempDir::new().unwrap();
+        let grammar_path = temp_dir.path().join("grammar.js");
+        fs::write(
+            &grammar_path,
+            r"
+            module.exports = grammar({
+              name: 'test',
+              word: $ => $.identifier,
+              rules: {
+                source_file: $ => $.identifier,
+                identifier: $ => 'hello'
+              }
+            });
+        ",
+        )
+        .unwrap();
 
-            let grammar_path = temp_dir.path().join("grammar.js");
-            fs::write(
-                &grammar_path,
-                r"
-                module.exports = grammar({
-                  name: 'test',
-                  word: $ => $.identifier,
-                  rules: {
-                    source_file: $ => $.identifier,
-                    identifier: $ => 'hello'
-                  }
-                });
-            ",
-            )
-            .unwrap();
-
-            let json = execute_native_runtime(&grammar_path).expect("Failed to execute grammar");
-            assert!(json.contains("\"name\": \"test\""));
-            assert!(json.contains("\"word\": \"identifier\""));
-            assert!(json.contains("\"hello\""));
-        });
+        let json = execute_native_runtime(&grammar_path)
+            .expect("Failed to execute grammar")
+            .json;
+        assert!(json.contains("\"name\": \"test\""));
+        assert!(json.contains("\"word\": \"identifier\""));
+        assert!(json.contains("\"hello\""));
     }
 
     #[test]
     fn test_module_imports() {
-        with_test_lock(|| {
-            let temp_dir = TempDir::new().unwrap();
-            std::env::set_current_dir(temp_dir.path()).unwrap();
+        let temp_dir = TempDir::new().unwrap();
+        fs::write(
+            temp_dir.path().join("common.js"),
+            r"
+            module.exports = { identifier: $ => /[a-zA-Z_][a-zA-Z0-9_]*/ };
+        ",
+        )
+        .unwrap();
 
-            fs::write(
-                temp_dir.path().join("common.js"),
-                r"
-                module.exports = { identifier: $ => /[a-zA-Z_][a-zA-Z0-9_]*/ };
-            ",
-            )
-            .unwrap();
+        fs::write(
+            temp_dir.path().join("grammar.js"),
+            r"
+            const common = require('./common');
+            module.exports = grammar({
+              name: 'test_import',
+              rules: { source_file: common.identifier }
+            });
+        ",
+        )
+        .unwrap();
 
-            fs::write(
-                temp_dir.path().join("grammar.js"),
-                r"
-                const common = require('./common');
-                module.exports = grammar({
-                  name: 'test_import',
-                  rules: { source_file: common.identifier }
-                });
-            ",
-            )
-            .unwrap();
-
-            let json = execute_native_runtime(&temp_dir.path().join("grammar.js"))
-                .expect("Failed to execute grammar with imports");
-            assert!(json.contains("\"name\": \"test_import\""));
-        });
+        let json = execute_native_runtime(&temp_dir.path().join("grammar.js"))
+            .expect("Failed to execute grammar with imports")
+            .json;
+        assert!(json.contains("\"name\": \"test_import\""));
     }
 
     #[test]
     fn test_json_module_loading() {
-        with_test_lock(|| {
-            let temp_dir = TempDir::new().unwrap();
-            std::env::set_current_dir(temp_dir.path()).unwrap();
+        let temp_dir = TempDir::new().unwrap();
+        fs::write(
+            temp_dir.path().join("package.json"),
+            r#"{"version": "1.0.0"}"#,
+        )
+        .unwrap();
+        fs::write(
+            temp_dir.path().join("grammar.js"),
+            r"
+            const pkg = require('./package.json');
+            module.exports = grammar({
+              name: 'json_test',
+              rules: { 
+                source_file: $ => 'version_' + pkg.version.replace(/\./g, '_') 
+              }
+            });
+        ",
+        )
+        .unwrap();
 
-            fs::write(
-                temp_dir.path().join("package.json"),
-                r#"{"version": "1.0.0"}"#,
-            )
-            .unwrap();
-            fs::write(
-                temp_dir.path().join("grammar.js"),
-                r"
-                const pkg = require('./package.json');
-                module.exports = grammar({
-                  name: 'json_test',
-                  rules: { 
-                    source_file: $ => 'version_' + pkg.version.replace(/\./g, '_') 
-                  }
-                });
-            ",
-            )
-            .unwrap();
-
-            let json = execute_native_runtime(&temp_dir.path().join("grammar.js"))
-                .expect("Failed to execute grammar with JSON import");
-            assert!(json.contains("version_1_0_0"));
-        });
+        let json = execute_native_runtime(&temp_dir.path().join("grammar.js"))
+            .expect("Failed to execute grammar with JSON import")
+            .json;
+        assert!(json.contains("version_1_0_0"));
     }
 
     #[test]
     fn test_resource_limits() {
-        with_test_lock(|| {
-            let temp_dir = TempDir::new().unwrap();
-            std::env::set_current_dir(temp_dir.path()).unwrap();
+        let temp_dir = TempDir::new().unwrap();
+        fs::write(
+            temp_dir.path().join("grammar.js"),
+            r"
+            const huge = new Array(10000000).fill('x'.repeat(1000));
+            module.exports = grammar({
+              name: 'resource_test',
+              rules: { source_file: $ => 'test' }
+            });
+        ",
+        )
+        .unwrap();
 
-            fs::write(
-                temp_dir.path().join("grammar.js"),
-                r"
-                const huge = new Array(10000000).fill('x'.repeat(1000));
-                module.exports = grammar({
-                  name: 'resource_test',
-                  rules: { source_file: $ => 'test' }
-                });
-            ",
-            )
-            .unwrap();
+        let result = execute_native_runtime(&temp_dir.path().join("grammar.js"));
+        assert!(matches!(result, Err(JSError::QuickJS(_))));
+    }
 
-            let result = execute_native_runtime(&temp_dir.path().join("grammar.js"));
-            assert!(result.is_err());
-            assert!(matches!(result.unwrap_err(), JSError::QuickJS(_)));
-        });
+    fn generate_native(
+        dir: &Path,
+        diagnostics: &mut Vec<crate::Diagnostic>,
+    ) -> crate::GenerateResult<()> {
+        crate::generate_parser_in_directory(
+            dir,
+            None::<PathBuf>,
+            Some(dir.join("grammar.js")),
+            crate::ABI_VERSION_MAX,
+            None,
+            Some("native"),
+            false,
+            crate::OptLevel::default(),
+            diagnostics,
+        )
+    }
+
+    fn generate_native_error(grammar_js: &str) -> crate::GenerateError {
+        let temp_dir = TempDir::new().unwrap();
+        fs::write(temp_dir.path().join("grammar.js"), grammar_js).unwrap();
+        generate_native(temp_dir.path(), &mut Vec::new()).unwrap_err()
+    }
+
+    #[test]
+    fn test_native_error_locations() {
+        // 1. Undefined symbol via sym(), with non-ASCII prefix before column,
+        // plus JSON roundtrip and clean grammar.json check.
+        let temp_dir = TempDir::new().unwrap();
+        fs::write(
+            temp_dir.path().join("grammar.js"),
+            "module.exports = grammar({
+  name: 'undef_test',
+  rules: {
+    source_file: $ => /* éé */ seq('a', sym('missing')),
+  },
+});\n",
+        )
+        .unwrap();
+        let err = generate_native(temp_dir.path(), &mut Vec::new()).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "grammar.js:4:41
+      source_file: $ => /* éé */ seq('a', sym('missing')),
+                                          ^
+Undefined symbol `missing` in rule `source_file`"
+        );
+        let json = serde_json::to_string(&err).unwrap();
+        let roundtrip: crate::GenerateError = serde_json::from_str(&json).unwrap();
+        assert_eq!(roundtrip, err);
+        let written_grammar = fs::read_to_string(temp_dir.path().join("src/grammar.json")).unwrap();
+        assert!(!written_grammar.contains("\"source\""));
+
+        // 2. Invalid rule inside multiline token() call.
+        let err = generate_native_error(
+            "module.exports = grammar({
+  name: 'tok_test',
+  rules: {
+    source_file: $ => token(
+      $.ident
+    ),
+    ident: $ => /[a-z]+/,
+  },
+});\n",
+        );
+        assert_eq!(
+            err.to_string(),
+            "grammar.js:5:7
+        $.ident
+        ^
+Grammar Error: Unexpected rule `ident` in `token()` call in rule `source_file`"
+        );
+
+        // 3. Undeclared precedence nested inside seq().
+        let err = generate_native_error(
+            "module.exports = grammar({
+  name: 'prec_test',
+  rules: {
+    source_file: $ => seq(
+      'a',
+      prec('nope', 'b')
+    ),
+  },
+});\n",
+        );
+        assert_eq!(
+            err.to_string(),
+            "grammar.js:6:7
+        prec('nope', 'b')
+        ^
+Undeclared precedence 'nope' in rule 'source_file'"
+        );
+    }
+
+    #[test]
+    fn test_native_imports_and_inheritance() {
+        let temp_dir = TempDir::new().unwrap();
+
+        fs::write(
+            temp_dir.path().join("base.js"),
+            "module.exports = grammar({
+  name: 'base',
+  rules: {
+    source_file: $ => $.bad,
+    bad: $ => token(/(?=a)/),
+  },
+});\n",
+        )
+        .unwrap();
+        fs::write(
+            temp_dir.path().join("grammar.js"),
+            "const base = require('./base');
+module.exports = grammar(base, {
+  name: 'derived',
+  rules: {},
+});\n",
+        )
+        .unwrap();
+        let err = generate_native(temp_dir.path(), &mut Vec::new()).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "base.js:5:15
+      bad: $ => token(/(?=a)/),
+                ^
+Error processing rule bad: regex parse error:
+    (?=a)
+    ^^^
+error: look-around, including look-ahead and look-behind, is not supported\n"
+        );
+
+        // Imported rule function on line 1 of helper.js (tests CJS wrapper line-1 offset).
+        fs::write(
+            temp_dir.path().join("helper.js"),
+            "module.exports = { bad: $ => token(/(?=a)/) };\n",
+        )
+        .unwrap();
+        fs::write(
+            temp_dir.path().join("grammar.js"),
+            "const helper = require('./helper');
+module.exports = grammar({
+  name: 'helper_test',
+  rules: {
+    source_file: helper.bad,
+  },
+});\n",
+        )
+        .unwrap();
+        let err = generate_native(temp_dir.path(), &mut Vec::new()).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "helper.js:1:30
+  module.exports = { bad: $ => token(/(?=a)/) };
+                               ^
+Error processing rule source_file_token1: regex parse error:
+    (?=a)
+    ^^^
+error: look-around, including look-ahead and look-behind, is not supported\n"
+        );
+    }
+
+    #[test]
+    fn test_native_raw_literal_imports_and_inheritance() {
+        let temp_dir = TempDir::new().unwrap();
+
+        fs::write(
+            temp_dir.path().join("base.js"),
+            "module.exports = grammar({
+  name: 'base',
+  rules: {
+    source_file: $ => $.bad,
+    bad: $ => /(?=a)/,
+  },
+});\n",
+        )
+        .unwrap();
+        fs::write(
+            temp_dir.path().join("grammar.js"),
+            "const base = require('./base');
+module.exports = grammar(base, {
+  name: 'derived',
+  rules: {},
+});\n",
+        )
+        .unwrap();
+        let err = generate_native(temp_dir.path(), &mut Vec::new()).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "base.js:5:10
+      bad: $ => /(?=a)/,
+           ^
+Error processing rule bad: regex parse error:
+    (?=a)
+    ^^^
+error: look-around, including look-ahead and look-behind, is not supported\n"
+        );
+
+        fs::write(
+            temp_dir.path().join("helper.js"),
+            "module.exports = { bad: $ => /(?=a)/ };\n",
+        )
+        .unwrap();
+        fs::write(
+            temp_dir.path().join("grammar.js"),
+            "const helper = require('./helper');
+module.exports = grammar({
+  name: 'helper_test',
+  rules: {
+    source_file: helper.bad,
+  },
+});\n",
+        )
+        .unwrap();
+        let err = generate_native(temp_dir.path(), &mut Vec::new()).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "helper.js:1:25
+  module.exports = { bad: $ => /(?=a)/ };
+                          ^
+Error processing rule source_file_token1: regex parse error:
+    (?=a)
+    ^^^
+error: look-around, including look-ahead and look-behind, is not supported\n"
+        );
+    }
+
+    #[test]
+    fn test_native_diagnostics() {
+        let temp_dir = TempDir::new().unwrap();
+        fs::write(
+            temp_dir.path().join("grammar.js"),
+            "module.exports = grammar({
+  name: 'diag_test',
+  rules: {
+    source_file: $ => seq($.tok),
+    tok: $ => seq(/[a-z]+/g),
+  },
+});\n",
+        )
+        .unwrap();
+        let mut diags = Vec::new();
+        generate_native(temp_dir.path(), &mut diags).unwrap();
+        let rendered: Vec<String> = diags.iter().map(ToString::to_string).collect();
+        assert_eq!(
+            rendered,
+            [
+                "grammar.js:5:15
+      tok: $ => seq(/[a-z]+/g),
+                ^
+unsupported regex flag `g` in pattern `[a-z]+` in rule `tok`",
+                "grammar.js:5:15
+      tok: $ => seq(/[a-z]+/g),
+                ^
+rule tok contains a `seq` rule with a single element. this is unnecessary.",
+            ]
+        );
+    }
+
+    #[test]
+    fn test_native_js_exceptions() {
+        // Runtime exception ($.missing ReferenceError).
+        let err = generate_native_error(
+            "module.exports = grammar({
+  name: 'js_exc_test',
+  rules: {
+    source_file: $ => seq($.missing, 'x'),
+  },
+});\n",
+        );
+        let crate::GenerateError::LoadGrammarFile(crate::LoadGrammarError::LoadJSGrammarFile(
+            JSError::QuickJS(QuickJSError::Exception {
+                name,
+                message,
+                source,
+                ..
+            }),
+        )) = err
+        else {
+            panic!("expected QuickJS exception, got {err:?}");
+        };
+        assert_eq!(name.as_deref(), Some("ReferenceError"));
+        assert_eq!(message.as_deref(), Some("Undefined symbol 'missing'"));
+        assert_eq!(
+            source,
+            Some(crate::SourceSnippet {
+                location: SourceLocation {
+                    file: PathBuf::from("grammar.js"),
+                    line: 4,
+                    column: 27,
+                },
+                source_line: Some("    source_file: $ => seq($.missing, 'x'),".into()),
+                caret_column: Some(27),
+            })
+        );
+
+        // Syntax error.
+        let err = generate_native_error(
+            "module.exports = grammar({
+  name: 'syntax_err',
+  rules: { @@@ },
+});\n",
+        );
+        let crate::GenerateError::LoadGrammarFile(crate::LoadGrammarError::LoadJSGrammarFile(
+            JSError::QuickJS(QuickJSError::Exception {
+                name,
+                message,
+                source,
+                ..
+            }),
+        )) = err
+        else {
+            panic!("expected QuickJS syntax exception, got {err:?}");
+        };
+        assert_eq!(name.as_deref(), Some("SyntaxError"));
+        assert_eq!(message.as_deref(), Some("invalid property name"));
+        assert_eq!(
+            source,
+            Some(crate::SourceSnippet {
+                location: SourceLocation {
+                    file: PathBuf::from("grammar.js"),
+                    line: 3,
+                    column: 12,
+                },
+                source_line: Some("  rules: { @@@ },".into()),
+                caret_column: Some(12),
+            })
+        );
     }
 }

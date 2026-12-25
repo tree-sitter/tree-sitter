@@ -169,6 +169,7 @@ pub(super) fn intern_symbols(
             if inline.contains(&symbol) {
                 diagnostics.push(Diagnostic::SupertypeInlined {
                     name: pool.resolve(name).into(),
+                    source: None,
                 });
                 None
             } else {
@@ -233,9 +234,9 @@ fn intern_root(
                 {
                     let name = var_name.map(|s| pool.resolve(s).into());
                     diagnostics.push(if matches!(pool.node(id), Rule::Choice(_)) {
-                        Diagnostic::UnaryChoice { name }
+                        Diagnostic::UnaryChoice { name, source: None }
                     } else {
-                        Diagnostic::UnarySeq { name }
+                        Diagnostic::UnarySeq { name, source: None }
                     });
                 }
                 let base = stack.len();
@@ -473,7 +474,10 @@ mod tests {
         assert_eq!(meta.inline, vec![Symbol::non_terminal(1)]);
         assert_eq!(
             diagnostics,
-            [Diagnostic::SupertypeInlined { name: "_v2".into() }]
+            [Diagnostic::SupertypeInlined {
+                name: "_v2".into(),
+                source: None,
+            }]
         );
     }
 

@@ -205,7 +205,11 @@ fn null_character(
         }
         _ => unreachable!(),
     };
-    Diagnostic::NullCharacter(source, location)
+    Diagnostic::NullCharacter {
+        kind: source,
+        location,
+        source: None,
+    }
 }
 
 fn build_separator(pool: &mut RulePool, separator_roots: &[RuleId]) -> RuleId {
