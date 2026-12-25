@@ -11,6 +11,7 @@ use crate::{
     grammars::{
         InlinedProductionMap, LexicalGrammar, ProductionStep, ReservedWordSetId, SyntaxGrammar,
     },
+    node_types::VariableInfo,
     nonmax::NonMaxU32,
     rules::{NonTerminalIndex, Symbol, SymbolView, TokenSet},
     strpool::StrPool,
@@ -70,6 +71,8 @@ pub struct ParseItemSetBuilder<'a> {
     last_sets: FxHashMap<Symbol, TokenSet>,
     /// By non-terminal index, where it can match nothing.
     eof_nullable: Vec<EofNullable>,
+    /// By non-terminal index, whether it is hidden and has fields that a parent inherits.
+    inherits_fields: Vec<bool>,
     inlines: &'a InlinedProductionMap,
     pub key_map: &'a ItemKeyMap,
     pub lookaheads: LookaheadSetPool,
@@ -395,7 +398,14 @@ impl<'a> ParseItemSetBuilder<'a> {
         lexical_grammar: &'a LexicalGrammar,
         inlines: &'a InlinedProductionMap,
         key_map: &'a ItemKeyMap,
+        variable_info: &[VariableInfo],
     ) -> Self {
+        let inherits_fields = syntax_grammar
+            .variables
+            .iter()
+            .zip(variable_info)
+            .map(|(variable, info)| variable.is_hidden() && !info.fields.is_empty())
+            .collect();
         let mut result = Self {
             syntax_grammar,
             first_sets: FxHashMap::default(),
@@ -403,6 +413,7 @@ impl<'a> ParseItemSetBuilder<'a> {
             reserved_first_sets: FxHashMap::default(),
             last_sets: FxHashMap::default(),
             eof_nullable: eof_nullable_non_terminals(syntax_grammar),
+            inherits_fields,
             inlines,
             key_map,
             lookaheads: LookaheadSetPool::new(),
@@ -778,6 +789,26 @@ impl<'a> ParseItemSetBuilder<'a> {
         self.expansions = expansions;
 
         self.closure_scratch.take_item_set()
+    }
+
+    /// The item after `item`'s next symbol.
+    pub fn successor(&self, item: &ParseItem<'a>) -> ParseItem<'a> {
+        let mut successor = item.successor();
+        // For most parse items, the symbols associated with the preceding children don't matter:
+        // they have no effect on the REDUCE action that would be performed at the end of the
+        // item. But the symbols *do* matter for children that are hidden and have fields,
+        // because those fields are "inherited" by the parent node.
+        //
+        // If this item has consumed a hidden child with fields, then the symbols of its
+        // preceding children need to be taken into account when comparing it with other items.
+        if let Some(index) = item
+            .symbol(self.syntax_grammar)
+            .and_then(Symbol::non_terminal_index)
+            && self.inherits_fields[usize::from(index)]
+        {
+            successor.has_preceding_inherited_fields = true;
+        }
+        successor
     }
 
     #[must_use]

@@ -123,8 +123,13 @@ pub fn build_tables(
     diagnostics: &mut Vec<Diagnostic>,
 ) -> BuildTableResult<Tables> {
     let item_key_map = ItemKeyMap::new(syntax_grammar, str_pool);
-    let item_set_builder =
-        ParseItemSetBuilder::new(syntax_grammar, lexical_grammar, inlines, &item_key_map);
+    let item_set_builder = ParseItemSetBuilder::new(
+        syntax_grammar,
+        lexical_grammar,
+        inlines,
+        &item_key_map,
+        variable_info,
+    );
     let following_tokens = get_following_tokens(syntax_grammar, lexical_grammar, &item_set_builder);
     let (mut parse_table, parse_state_info) = build_parse_table(
         syntax_grammar,

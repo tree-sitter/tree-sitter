@@ -978,31 +978,15 @@ impl<'a> ParseTableBuilder<'a> {
             // next symbol. Advance the item to its next step and insert the resulting
             // item into the successor item set.
             if let Some(next_symbol) = item.symbol(self.syntax_grammar) {
-                let mut successor = item.successor();
-                if let Some(non_terminal_index) = next_symbol.non_terminal_index() {
-                    let index = usize::from(non_terminal_index);
-                    let variable = &self.syntax_grammar.variables[index];
-
+                let successor = self.item_set_builder.successor(item);
+                if let Some(non_terminal_index) = next_symbol.non_terminal_index()
+                    && self.syntax_grammar.variables[usize::from(non_terminal_index)].is_auxiliary()
+                {
                     // Keep track of where auxiliary non-terminals (repeat symbols) are
                     // used within visible symbols. This information may be needed later
                     // for conflict resolution.
-                    if variable.is_auxiliary() {
-                        let parent = NonTerminalIndex::new(item.variable_index);
-                        auxiliary_uses.push((non_terminal_index, parent));
-                    }
-
-                    // For most parse items, the symbols associated with the preceding children
-                    // don't matter: they have no effect on the REDUCE action that would be
-                    // performed at the end of the item. But the symbols *do* matter for
-                    // children that are hidden and have fields, because those fields are
-                    // "inherited" by the parent node.
-                    //
-                    // If this item has consumed a hidden child with fields, then the symbols
-                    // of its preceding children need to be taken into account when comparing
-                    // it with other items.
-                    if variable.is_hidden() && !self.variable_info[index].fields.is_empty() {
-                        successor.has_preceding_inherited_fields = true;
-                    }
+                    let parent = NonTerminalIndex::new(item.variable_index);
+                    auxiliary_uses.push((non_terminal_index, parent));
                 }
                 let successor_set = self.successor_sets.item_set(next_symbol);
                 let successor_entry = successor_set.insert(successor);
