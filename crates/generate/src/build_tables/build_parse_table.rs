@@ -256,13 +256,9 @@ impl<'a> SuccessorCores<'a> {
             && a.has_preceding_inherited_fields == b.has_preceding_inherited_fields
     }
 
-    /// The id of the successors of the states with the items of `kernel`, whose core ids are
-    /// found by `find_core_ids` the first time.
-    fn id(
-        &mut self,
-        kernel: &ParseItemSet<'a>,
-        find_core_ids: impl FnOnce() -> Box<[CoreId]>,
-    ) -> usize {
+    /// The id of the successors of the states with the items of `kernel`, and whether this is
+    /// the first time `kernel`'s production steps have been seen.
+    fn id(&mut self, kernel: &ParseItemSet<'a>) -> (usize, bool) {
         let kernel_items = || kernel.entries.iter().map(|entry| &entry.item);
         let items = &self.kernel_items;
         match self.ids.entry(
@@ -276,13 +272,13 @@ impl<'a> SuccessorCores<'a> {
             },
             |&id| Self::hash(items[id as usize].iter()),
         ) {
-            hash_table::Entry::Occupied(entry) => *entry.get() as usize,
+            hash_table::Entry::Occupied(entry) => (*entry.get() as usize, false),
             hash_table::Entry::Vacant(entry) => {
                 let id = self.kernel_items.len();
                 entry.insert(id as u32);
                 self.kernel_items.push(kernel_items().copied().collect());
-                self.core_ids.push(find_core_ids());
-                id
+                self.core_ids.push(Box::default());
+                (id, true)
             }
         }
     }
@@ -1103,25 +1099,29 @@ impl<'a> ParseTableBuilder<'a> {
         // parse state for each of these item sets, and add a corresponding Shift
         // action to this state.
         let successors = self.successor_sets.take_all();
-        let cores = &mut self.cores;
-        let successor_cores_id = self.successor_cores.id(kernel, || {
-            successors
-                .iter()
-                .map(|(_, next_item_set)| cores.id(next_item_set))
-                .collect()
-        });
-        // Taken out while the successors are added, which needs `&mut self`.
-        let successor_core_ids =
-            std::mem::take(&mut self.successor_cores.core_ids[successor_cores_id]);
-        // Non-terminals come last in symbol order.
-        let terminal_count =
-            successors.partition_point(|(symbol, _)| symbol.non_terminal_index().is_none());
-        let (terminal_successors, non_terminal_successors) = successors.split_at(terminal_count);
-        let (terminal_core_ids, non_terminal_core_ids) =
-            successor_core_ids.split_at(terminal_count);
-        for (&(symbol, ref next_item_set), &next_core_id) in
-            terminal_successors.iter().zip(terminal_core_ids)
-        {
+        let (successor_cores_id, is_first) = self.successor_cores.id(kernel);
+        // Taken out while the successors are added, which needs `&mut self`. The first time, the
+        // core ids are found as the successors are added, so that a new core is numbered when its
+        // first state is created.
+        let cached_core_ids = if is_first {
+            Box::default()
+        } else {
+            std::mem::take(&mut self.successor_cores.core_ids[successor_cores_id])
+        };
+        let mut new_core_ids = if is_first {
+            Vec::with_capacity(successors.len())
+        } else {
+            Vec::new()
+        };
+        for (i, &(symbol, ref next_item_set)) in successors.iter().enumerate() {
+            let next_core_id = if is_first {
+                let core_id = self.cores.id(next_item_set);
+                new_core_ids.push(core_id);
+                core_id
+            } else {
+                cached_core_ids[i]
+            };
+
             preceding_symbols.push(symbol);
             let next_state_id = self.add_parse_state(
                 preceding_symbols,
@@ -1131,35 +1131,29 @@ impl<'a> ParseTableBuilder<'a> {
             );
             preceding_symbols.pop();
 
-            let entry = self
-                .terminal_entries
-                .get_or_insert(symbol, ParseTableEntry::new());
-            if !entry.actions.is_empty() {
-                lookaheads_with_conflicts.insert(symbol);
+            if symbol.non_terminal_index().is_some() {
+                self.parse_table.states[state_id as usize]
+                    .nonterminal_entries
+                    .push(symbol, GotoAction::Goto(next_state_id));
+            } else {
+                let entry = self
+                    .terminal_entries
+                    .get_or_insert(symbol, ParseTableEntry::new());
+                if !entry.actions.is_empty() {
+                    lookaheads_with_conflicts.insert(symbol);
+                }
+
+                entry.actions.push(ParseAction::Shift {
+                    state: next_state_id,
+                    is_repetition: false,
+                });
             }
-
-            entry.actions.push(ParseAction::Shift {
-                state: next_state_id,
-                is_repetition: false,
-            });
         }
-
-        for (&(symbol, ref next_item_set), &next_core_id) in
-            non_terminal_successors.iter().zip(non_terminal_core_ids)
-        {
-            preceding_symbols.push(symbol);
-            let next_state_id = self.add_parse_state(
-                preceding_symbols,
-                auxiliary_context,
-                next_core_id,
-                next_item_set,
-            );
-            preceding_symbols.pop();
-            self.parse_table.states[state_id as usize]
-                .nonterminal_entries
-                .push(symbol, GotoAction::Goto(next_state_id));
-        }
-        self.successor_cores.core_ids[successor_cores_id] = successor_core_ids;
+        self.successor_cores.core_ids[successor_cores_id] = if is_first {
+            new_core_ids.into_boxed_slice()
+        } else {
+            cached_core_ids
+        };
         self.successor_sets.recycle(successors);
 
         // For any symbol with multiple actions, perform conflict resolution.
