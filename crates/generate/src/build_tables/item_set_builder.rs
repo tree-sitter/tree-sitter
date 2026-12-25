@@ -10,7 +10,6 @@ use super::item::{
     ItemKeyMap, ParseItem, ParseItemDisplay, ParseItemSet, ParseItemSetEntry, TokenSetDisplay,
 };
 use crate::{
-    bitvec::{BitVec, SetBitsIter},
     build_tables::item::{LookaheadSetId, LookaheadSetPool},
     grammars::{
         InlinedProductionMap, LexicalGrammar, ProductionStep, ReservedWordSetId, SyntaxGrammar,
@@ -20,10 +19,9 @@ use crate::{
 };
 
 #[derive(Clone, Copy, Debug)]
-struct TransitiveClosureAddition<'a> {
-    item: ParseItem<'a>,
+struct TransitiveClosureAddition {
     info: AdditionInfo,
-    /// `item`'s rank, which locates its entry in a closure.
+    /// The item's rank, which locates its entry in a closure.
     rank: FirstStepRank,
 }
 
@@ -47,12 +45,12 @@ enum Propagation {
     All,
 }
 
-/// An addition that the end of input follows whenever it follows the symbol being expanded.
-#[derive(Clone, Copy, Debug)]
-struct EndOfInputAddition<'a> {
-    item: ParseItem<'a>,
-    /// `item`'s rank, which locates its entry in a closure.
-    rank: FirstStepRank,
+/// Mutable per-closure fields of a first-step entry. Its [`ParseItem`] is constant for its
+/// [`FirstStepRank`] and lives in a separate read-only slice.
+#[derive(Clone, Copy, Default)]
+struct FirstStepSlot {
+    lookaheads: LookaheadSetId,
+    following_reserved_word_set: ReservedWordSetId,
 }
 
 /// the mutable accumulator for a non-terminal's follow set. `lookaheads` is a
@@ -77,11 +75,11 @@ pub struct ParseItemSetBuilder<'a> {
     inlines: &'a InlinedProductionMap,
     pub key_map: &'a ItemKeyMap,
     pub lookaheads: LookaheadSetPool,
-    transitive_closure_additions: Vec<Vec<TransitiveClosureAddition<'a>>>,
+    transitive_closure_additions: Vec<Vec<TransitiveClosureAddition>>,
     /// By non-terminal index, the additions that only the end of input can follow, besides their
     /// own lookaheads. They are kept apart so that the closures of grammars without `eof()` don't
     /// check for them.
-    end_of_input_additions: Vec<Vec<EndOfInputAddition<'a>>>,
+    end_of_input_additions: Vec<Vec<FirstStepRank>>,
     /// Scratch for [`Self::transitive_closure`].
     closure_scratch: ClosureEntries<'a>,
     /// Scratch for [`Self::transitive_closure`].
@@ -230,19 +228,21 @@ impl FirstStepKey {
 struct FirstStepRanks(FxHashMap<FirstStepKey, FirstStepRank>);
 
 impl FirstStepRanks {
-    /// Ranks `items`, which are all at their first step.
-    fn new<'a>(items: impl Iterator<Item = ParseItem<'a>>) -> Self {
-        let mut keys = items
-            .map(|item| FirstStepKey::new(&item))
+    /// Ranks `items`, which are all at their first step, returning the rank map and one
+    /// canonical [`ParseItem`] per rank in rank order.
+    fn new<'a>(items: impl Iterator<Item = ParseItem<'a>>) -> (Self, Box<[ParseItem<'a>]>) {
+        let mut keyed = items
+            .map(|item| (FirstStepKey::new(&item), item))
             .collect::<Vec<_>>();
-        keys.sort_unstable();
-        keys.dedup();
-        Self(
-            keys.into_iter()
-                .enumerate()
-                .map(|(rank, key)| (key, FirstStepRank(rank as u32)))
-                .collect(),
-        )
+        keyed.sort_by_key(|&(key, _)| key);
+        keyed.dedup_by_key(|&mut (key, _)| key);
+        let rank_items = keyed.iter().map(|&(_, item)| item).collect::<Box<_>>();
+        let map = keyed
+            .into_iter()
+            .enumerate()
+            .map(|(rank, (key, _))| (key, FirstStepRank(rank as u32)))
+            .collect();
+        (Self(map), rank_items)
     }
 
     fn len(&self) -> usize {
@@ -267,10 +267,14 @@ impl FirstStepRanks {
 struct ClosureEntries<'a> {
     /// The rank of every item that can be in `first_step`.
     ranks: FirstStepRanks,
-    /// The entry of each first-step item in the closure, by rank.
-    first_step: Vec<Option<ParseItemSetEntry<'a>>>,
-    /// The ranks that have an entry in `first_step`, to find those without scanning it.
-    occupied: BitVec,
+    /// The constant [`ParseItem`] for each first-step rank (read-only after init).
+    first_step_items: Box<[ParseItem<'a>]>,
+    /// The mutable per-closure lookahead/reserved fields for each first-step rank.
+    first_step_slots: Vec<FirstStepSlot>,
+    /// Bitset of occupied first-step ranks (sole source of truth for occupancy).
+    occupied_words: Vec<u64>,
+    /// Summary bitset with one bit per non-zero word in `occupied_words`.
+    occupied_summary: Vec<u64>,
     /// The number of entries in `first_step`.
     first_step_len: usize,
     /// The entries of the items past their first step, in the order they were added.
@@ -280,53 +284,66 @@ struct ClosureEntries<'a> {
 }
 
 impl<'a> ClosureEntries<'a> {
-    fn new(ranks: FirstStepRanks) -> Self {
-        let mut occupied = BitVec::new();
-        occupied.resize(ranks.len(), false);
+    const WORD_BITS: usize = u64::BITS as usize;
+
+    fn new(ranks: FirstStepRanks, first_step_items: Box<[ParseItem<'a>]>) -> Self {
+        let len = ranks.len();
+        let word_count = len.div_ceil(Self::WORD_BITS);
+        let summary_count = word_count.div_ceil(Self::WORD_BITS);
         Self {
-            first_step: vec![None; ranks.len()],
             ranks,
-            occupied,
+            first_step_items,
+            first_step_slots: vec![FirstStepSlot::default(); len],
+            occupied_words: vec![0; word_count],
+            occupied_summary: vec![0; summary_count],
             first_step_len: 0,
             later: Vec::new(),
             later_indices: HashTable::new(),
         }
     }
 
-    /// The entry of `addition`'s item, added if it's new.
+    /// The mutable slot of `addition`'s item, initialized if it's new in this closure.
     #[inline]
-    fn addition_entry(
-        &mut self,
-        addition: &TransitiveClosureAddition<'a>,
-    ) -> &mut ParseItemSetEntry<'a> {
-        self.first_step_entry(addition.rank, addition.item)
+    fn addition_slot(&mut self, addition: &TransitiveClosureAddition) -> &mut FirstStepSlot {
+        self.first_step_slot(addition.rank)
     }
 
-    /// The entry of `item`, from the closure's kernel, added if it's new.
-    fn kernel_entry(&mut self, item: ParseItem<'a>) -> &mut ParseItemSetEntry<'a> {
+    /// The mutable lookahead and reserved-word-set fields of `item`, from the closure's kernel,
+    /// added if it's new.
+    fn kernel_entry_fields(
+        &mut self,
+        item: ParseItem<'a>,
+    ) -> (&mut LookaheadSetId, &mut ReservedWordSetId) {
         // A kernel's items are past their first step, except for the start item.
         if item.step_index == 0 {
             let rank = self.ranks.rank(&item);
-            self.first_step_entry(rank, item)
+            let slot = self.first_step_slot(rank);
+            (&mut slot.lookaheads, &mut slot.following_reserved_word_set)
         } else {
-            self.later_entry(item)
+            let entry = self.later_entry(item);
+            (
+                &mut entry.lookaheads,
+                &mut entry.following_reserved_word_set,
+            )
         }
     }
 
-    /// The entry of `item`, which is at its first step and has the given rank, added if it's
-    /// new.
+    /// The mutable slot of the first-step item at `rank`, initialized if it's new in this closure.
     #[inline]
-    fn first_step_entry(
-        &mut self,
-        rank: FirstStepRank,
-        item: ParseItem<'a>,
-    ) -> &mut ParseItemSetEntry<'a> {
-        let slot = &mut self.first_step[rank.index()];
-        if slot.is_none() {
-            self.occupied.set(rank.index(), true);
+    fn first_step_slot(&mut self, rank: FirstStepRank) -> &mut FirstStepSlot {
+        let idx = rank.index();
+        let word_idx = idx / Self::WORD_BITS;
+        let mask = 1u64 << (idx % Self::WORD_BITS);
+        let word = &mut self.occupied_words[word_idx];
+        let slot = &mut self.first_step_slots[idx];
+        if *word & mask == 0 {
+            *word |= mask;
+            self.occupied_summary[word_idx / Self::WORD_BITS] |=
+                1u64 << (word_idx % Self::WORD_BITS);
             self.first_step_len += 1;
+            *slot = FirstStepSlot::default();
         }
-        slot.get_or_insert_with(|| Self::new_entry(item))
+        slot
     }
 
     /// The entry of `item`, which is past its first step, added if it's new.
@@ -360,12 +377,26 @@ impl<'a> ClosureEntries<'a> {
     /// Takes the entries out in item order, leaving this empty for the next closure.
     fn take_item_set(&mut self) -> ParseItemSet<'a> {
         let mut entries = Vec::with_capacity(self.first_step_len + self.later.len());
-        let first_step = &mut self.first_step;
-        entries.extend(SetBitsIter::new(self.occupied.as_slice()).map(|rank| {
-            // INVARIANT: occupied ranks have entries
-            first_step[rank].take().unwrap()
-        }));
-        self.occupied.unset_all();
+        for (sum_idx, sum_word) in self.occupied_summary.iter_mut().enumerate() {
+            let mut sw = std::mem::replace(sum_word, 0);
+            while sw != 0 {
+                let sbit = sw.trailing_zeros() as usize;
+                sw &= sw - 1; // clear lowest set bit
+                let word_idx = sum_idx * Self::WORD_BITS + sbit;
+                let mut w = std::mem::replace(&mut self.occupied_words[word_idx], 0);
+                while w != 0 {
+                    let bit = w.trailing_zeros() as usize;
+                    w &= w - 1; // clear lowest set bit
+                    let rank = word_idx * Self::WORD_BITS + bit;
+                    let slot = self.first_step_slots[rank];
+                    entries.push(ParseItemSetEntry {
+                        item: self.first_step_items[rank],
+                        lookaheads: slot.lookaheads,
+                        following_reserved_word_set: slot.following_reserved_word_set,
+                    });
+                }
+            }
+        }
         self.first_step_len = 0;
         // Past their first step, these all come after the entries above.
         self.later.sort_unstable_by(|a, b| a.item.cmp(&b.item));
@@ -670,7 +701,7 @@ impl<'a> ParseItemSetBuilder<'a> {
 
         // Besides these additions, the only item a closure holds at its first step is the start
         // item, in the start state's kernel.
-        let ranks = FirstStepRanks::new(
+        let (ranks, first_step_items) = FirstStepRanks::new(
             additions
                 .iter()
                 .flatten()
@@ -683,7 +714,6 @@ impl<'a> ParseItemSetBuilder<'a> {
                 additions_for_non_terminal
                     .into_iter()
                     .map(|(item, info)| TransitiveClosureAddition {
-                        item,
                         info,
                         rank: ranks.rank(&item),
                     })
@@ -692,17 +722,9 @@ impl<'a> ParseItemSetBuilder<'a> {
             .collect();
         result.end_of_input_additions = end_of_input_additions
             .into_iter()
-            .map(|items| {
-                items
-                    .into_iter()
-                    .map(|item| EndOfInputAddition {
-                        item,
-                        rank: ranks.rank(&item),
-                    })
-                    .collect()
-            })
+            .map(|items| items.into_iter().map(|item| ranks.rank(&item)).collect())
             .collect();
-        result.closure_scratch = ClosureEntries::new(ranks);
+        result.closure_scratch = ClosureEntries::new(ranks, first_step_items);
 
         result
     }
@@ -752,7 +774,7 @@ impl<'a> ParseItemSetBuilder<'a> {
         {
             self.expansion_positions[usize::from(non_terminal)] = None;
             for addition in &self.transitive_closure_additions[usize::from(non_terminal)] {
-                let e = self.closure_scratch.addition_entry(addition);
+                let e = self.closure_scratch.addition_slot(addition);
                 e.lookaheads = self
                     .lookaheads
                     .union(e.lookaheads, addition.info.lookaheads);
@@ -851,20 +873,16 @@ impl<'a> ParseItemSetBuilder<'a> {
             if !end_of_input_additions.is_empty()
                 && self.lookaheads.get(following_tokens).contains(Symbol::End)
             {
-                for addition in end_of_input_additions {
-                    let e = self
-                        .closure_scratch
-                        .first_step_entry(addition.rank, addition.item);
+                for &rank in end_of_input_additions {
+                    let e = self.closure_scratch.first_step_slot(rank);
                     e.lookaheads = self.lookaheads.insert(e.lookaheads, Symbol::End);
                 }
             }
         }
 
-        let e = self.closure_scratch.kernel_entry(entry.item);
-        e.lookaheads = self.lookaheads.union(e.lookaheads, entry.lookaheads);
-        e.following_reserved_word_set = e
-            .following_reserved_word_set
-            .max(entry.following_reserved_word_set);
+        let (lookaheads, reserved) = self.closure_scratch.kernel_entry_fields(entry.item);
+        *lookaheads = self.lookaheads.union(*lookaheads, entry.lookaheads);
+        *reserved = (*reserved).max(entry.following_reserved_word_set);
     }
 }
 
@@ -932,7 +950,12 @@ impl std::fmt::Debug for ParseItemSetBuilderDisplay<'_> {
                 writeln!(
                     f,
                     "      {}",
-                    ParseItemDisplay(&addition.item, self.0.syntax_grammar, self.1, self.2)
+                    ParseItemDisplay(
+                        &self.0.closure_scratch.first_step_items[addition.rank.index()],
+                        self.0.syntax_grammar,
+                        self.1,
+                        self.2,
+                    )
                 )?;
             }
             writeln!(f, "    }},")?;
