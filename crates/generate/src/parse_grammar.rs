@@ -20,7 +20,7 @@ use crate::{
     clippy::upper_case_acronyms,
     reason = "variant names match JSON grammar format"
 )]
-enum RuleJSON {
+pub(crate) enum RuleJSON {
     ALIAS {
         content: Box<Self>,
         named: bool,
@@ -84,7 +84,7 @@ enum RuleJSON {
 
 #[derive(Deserialize)]
 #[serde(untagged)]
-enum PrecedenceValueJSON {
+pub(crate) enum PrecedenceValueJSON {
     Integer(i32),
     Name(String),
 }
@@ -121,10 +121,21 @@ pub enum ParseGrammarError {
     InvalidExtra,
     #[error("Invalid rule in precedences array. Only strings and symbols are allowed")]
     Unexpected,
-    #[error("Reserved word sets must be arrays")]
-    InvalidReservedWordSet,
-    #[error("Grammar Error: Unexpected rule `{0}` in `token()` call")]
-    UnexpectedRule(Box<str>),
+    #[error("Reserved word set `{0}` must be an array")]
+    InvalidReservedWordSet(Box<str>),
+    #[error("Grammar Error: Unexpected rule `{symbol}` in `token()` call in rule `{rule}`")]
+    UnexpectedRule { symbol: Box<str>, rule: Box<str> },
+    #[error("Grammar Error: Unexpected rule `{0}` in `token()` call in `extras`")]
+    UnexpectedRuleInExtra(Box<str>),
+    #[error("Grammar Error: Unexpected rule `{0}` in `token()` call in `externals`")]
+    UnexpectedRuleInExternal(Box<str>),
+    #[error(
+        "Grammar Error: Unexpected rule `{symbol}` in `token()` call in reserved word set `{reserved_word_set}`"
+    )]
+    UnexpectedRuleInReserved {
+        symbol: Box<str>,
+        reserved_word_set: Box<str>,
+    },
 }
 
 impl From<serde_json::Error> for ParseGrammarError {
@@ -227,7 +238,9 @@ pub(crate) fn parse_grammar(
             .extras
             .into_iter()
             .try_fold(Vec::<RuleId>::new(), |mut acc, item| {
-                let root = pool.parse_rule(item, false, diagnostics)?;
+                let root = pool
+                    .parse_rule(item, false, None, diagnostics)
+                    .map_err(ParseGrammarError::UnexpectedRuleInExtra)?;
                 if let Rule::String(s) = pool.node(root)
                     && pool.resolve(s).is_empty()
                 {
@@ -240,7 +253,10 @@ pub(crate) fn parse_grammar(
     let external_roots = grammar_json
         .externals
         .into_iter()
-        .map(|e| pool.parse_rule(e, false, diagnostics))
+        .map(|e| {
+            pool.parse_rule(e, false, None, diagnostics)
+                .map_err(ParseGrammarError::UnexpectedRuleInExternal)
+        })
         .collect::<ParseGrammarResult<Vec<_>>>()?;
 
     let mut precedence_orderings = Vec::with_capacity(grammar_json.precedences.len());
@@ -260,11 +276,14 @@ pub(crate) fn parse_grammar(
         .rules
         .into_iter()
         .map(|(name, r)| {
+            let root = pool
+                .parse_rule(serde_json::from_value(r)?, false, Some(&name), diagnostics)
+                .map_err(|symbol| ParseGrammarError::UnexpectedRule {
+                    symbol,
+                    rule: name.as_str().into(),
+                })?;
             let name = pool.intern(&name);
-            Ok(Variable {
-                name,
-                root: pool.parse_rule(serde_json::from_value(r)?, false, diagnostics)?,
-            })
+            Ok(Variable { name, root })
         })
         .collect::<ParseGrammarResult<Vec<_>>>()?;
 
@@ -273,14 +292,20 @@ pub(crate) fn parse_grammar(
         .into_iter()
         .map(|(name, rule_values)| {
             let Value::Array(rule_values) = rule_values else {
-                Err(ParseGrammarError::InvalidReservedWordSet)?
+                Err(ParseGrammarError::InvalidReservedWordSet(name.into()))?
             };
 
-            let name = pool.intern(&name);
             let mut roots = Vec::with_capacity(rule_values.len());
             for value in rule_values {
-                roots.push(pool.parse_rule(serde_json::from_value(value)?, false, diagnostics)?);
+                roots.push(
+                    pool.parse_rule(serde_json::from_value(value)?, false, None, diagnostics)
+                        .map_err(|symbol| ParseGrammarError::UnexpectedRuleInReserved {
+                            symbol,
+                            reserved_word_set: name.as_str().into(),
+                        })?,
+                );
             }
+            let name = pool.intern(&name);
             Ok(ReservedWordContext { name, roots })
         })
         .collect::<ParseGrammarResult<Vec<_>>>()?;
@@ -317,19 +342,26 @@ pub(crate) fn parse_grammar(
 }
 
 impl RulePool {
+    /// Intern a parsed [`RuleJSON`] tree into the pool.
+    ///
+    /// # Errors
+    ///
+    /// Returns the offending symbol name if a `SYMBOL` rule appears inside a `token()` or
+    /// `token.immediate()` call.
     fn parse_rule(
         &mut self,
         json: RuleJSON,
         is_token: bool,
+        rule_name: Option<&str>,
         diagnostics: &mut Vec<Diagnostic>,
-    ) -> ParseGrammarResult<RuleId> {
+    ) -> Result<RuleId, Box<str>> {
         match json {
             RuleJSON::ALIAS {
                 content,
                 named,
                 value,
             } => {
-                let content = self.parse_rule(*content, is_token, diagnostics)?;
+                let content = self.parse_rule(*content, is_token, rule_name, diagnostics)?;
                 let value = self.intern(&value);
                 Ok(self.alias(content, value, named))
             }
@@ -345,6 +377,8 @@ impl RulePool {
                                 diagnostics.push(Diagnostic::UnsupportedRegexFlag {
                                     flag: c,
                                     pattern: value.as_str().into(),
+                                    rule: rule_name.map(Into::into),
+                                    source: None,
                                 });
                             }
                             false
@@ -358,7 +392,7 @@ impl RulePool {
             }
             RuleJSON::SYMBOL { name } => {
                 if is_token {
-                    Err(ParseGrammarError::UnexpectedRule(name.into()))?
+                    Err(name.into())
                 } else {
                     let sid = self.intern(&name);
                     Ok(self.named_symbol(sid))
@@ -367,20 +401,20 @@ impl RulePool {
             RuleJSON::CHOICE { members } => {
                 let members = members
                     .into_iter()
-                    .map(|m| self.parse_rule(m, is_token, diagnostics))
-                    .collect::<ParseGrammarResult<Vec<_>>>()?;
+                    .map(|m| self.parse_rule(m, is_token, rule_name, diagnostics))
+                    .collect::<Result<Vec<_>, _>>()?;
                 Ok(self.choice(&members))
             }
             RuleJSON::SEQ { members } => self.try_seq(members.into_iter(), |pool, m| {
-                pool.parse_rule(m, is_token, diagnostics)
+                pool.parse_rule(m, is_token, rule_name, diagnostics)
             }),
             RuleJSON::FIELD { name, content } => {
-                let content = self.parse_rule(*content, is_token, diagnostics)?;
+                let content = self.parse_rule(*content, is_token, rule_name, diagnostics)?;
                 let name = self.intern(&name);
                 Ok(self.field(name, content))
             }
             RuleJSON::REPEAT { content } => {
-                let content = self.parse_rule(*content, is_token, diagnostics)?;
+                let content = self.parse_rule(*content, is_token, rule_name, diagnostics)?;
                 let repeat = self.repeat(content);
                 let blank = self.blank();
                 // Neither element is a `Choice` or equal to one another, so we
@@ -389,42 +423,42 @@ impl RulePool {
                 Ok(self.push_node(Rule::Choice(range)))
             }
             RuleJSON::REPEAT1 { content } => {
-                let content = self.parse_rule(*content, is_token, diagnostics)?;
+                let content = self.parse_rule(*content, is_token, rule_name, diagnostics)?;
                 Ok(self.repeat(content))
             }
             RuleJSON::PREC { value, content } => {
-                let content = self.parse_rule(*content, is_token, diagnostics)?;
+                let content = self.parse_rule(*content, is_token, rule_name, diagnostics)?;
                 let value = value.intern(self);
                 Ok(self.prec(value, content))
             }
             RuleJSON::PREC_LEFT { value, content } => {
-                let content = self.parse_rule(*content, is_token, diagnostics)?;
+                let content = self.parse_rule(*content, is_token, rule_name, diagnostics)?;
                 let value = value.intern(self);
                 Ok(self.prec_left(value, content))
             }
             RuleJSON::PREC_RIGHT { value, content } => {
-                let content = self.parse_rule(*content, is_token, diagnostics)?;
+                let content = self.parse_rule(*content, is_token, rule_name, diagnostics)?;
                 let value = value.intern(self);
                 Ok(self.prec_right(value, content))
             }
             RuleJSON::PREC_DYNAMIC { value, content } => {
-                let content = self.parse_rule(*content, is_token, diagnostics)?;
+                let content = self.parse_rule(*content, is_token, rule_name, diagnostics)?;
                 Ok(self.prec_dynamic(value, content))
             }
             RuleJSON::RESERVED {
                 context_name,
                 content,
             } => {
-                let content = self.parse_rule(*content, is_token, diagnostics)?;
+                let content = self.parse_rule(*content, is_token, rule_name, diagnostics)?;
                 let ctx = self.intern(&context_name);
                 Ok(self.reserved(content, ctx))
             }
             RuleJSON::TOKEN { content } => {
-                let content = self.parse_rule(*content, true, diagnostics)?;
+                let content = self.parse_rule(*content, true, rule_name, diagnostics)?;
                 Ok(self.token(content))
             }
             RuleJSON::IMMEDIATE_TOKEN { content } => {
-                let content = self.parse_rule(*content, true, diagnostics)?;
+                let content = self.parse_rule(*content, true, rule_name, diagnostics)?;
                 Ok(self.immediate_token(content))
             }
             RuleJSON::STRING { value } => {

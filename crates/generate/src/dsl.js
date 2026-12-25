@@ -1,3 +1,128 @@
+/**
+ * @typedef {{ file: string, line: number, column: number }} SourceLocation
+ * @typedef {{
+ *   root?: SourceLocation,
+ *   word?: SourceLocation,
+ *   supertypes?: (SourceLocation | undefined)[],
+ *   inline?: (SourceLocation | undefined)[],
+ *   conflicts?: (SourceLocation | undefined)[][],
+ * }} GrammarMeta
+ */
+
+const captureSources = globalThis.native === true;
+const dslFile = "tree-sitter-dsl.js";
+/** @type {WeakMap<object, SourceLocation | null> | undefined} */
+const ruleSources = captureSources ? new WeakMap() : undefined;
+/** @type {WeakMap<object, GrammarMeta | null> | undefined} */
+const grammarMeta = captureSources ? new WeakMap() : undefined;
+
+/** @returns {SourceLocation | undefined} */
+function captureSource() {
+  if (!captureSources) return undefined;
+  const prev = Error.prepareStackTrace;
+  Error.prepareStackTrace = (_, sites) => sites;
+  try {
+    const holder = {};
+    Error.captureStackTrace(holder, captureSource);
+    for (const site of holder.stack || []) {
+      // Skip engine/C frames that have no JS source file.
+      if (site.isNative()) continue;
+      const file = site.getFileName();
+      const line = site.getLineNumber();
+      const column = site.getColumnNumber();
+      // Skip QuickJS pseudo filenames like "<eval>" or "<input>".
+      if (file && file !== dslFile && !file.startsWith("<") && line > 0 && column > 0) {
+        return { file, line, column };
+      }
+    }
+  } catch {
+    // Omit location if unavailable.
+  } finally {
+    Error.prepareStackTrace = prev;
+  }
+  return undefined;
+}
+
+/** @template {object} T @param {T} node @param {SourceLocation | null | undefined} [sourceOverride] @returns {T} */
+function withSource(node, sourceOverride) {
+  if (captureSources && node && typeof node === "object" && !ruleSources.has(node)) {
+    const source = sourceOverride !== undefined ? sourceOverride : captureSource();
+    ruleSources.set(node, source || null);
+  }
+  return node;
+}
+
+/** @param {Function} fn @returns {SourceLocation | undefined} */
+function findFunctionSource(fn) {
+  if (!captureSources || typeof fn !== "function") {
+    return undefined;
+  }
+  // QuickJS-NG exposes definition metadata directly on Function.prototype.
+  const file = /** @type {any} */ (fn).fileName;
+  const line = /** @type {any} */ (fn).lineNumber;
+  const column = /** @type {any} */ (fn).columnNumber;
+  if (
+    typeof file === "string" &&
+    file &&
+    file !== dslFile &&
+    !file.startsWith("<") &&
+    line > 0 &&
+    column > 0
+  ) {
+    return { file, line, column };
+  }
+  return undefined;
+}
+
+/**
+ * Mirror the finalized grammar object into a parallel source-location tree from the WeakMaps.
+ * @param {Record<string, any>} grammarObj
+ */
+function collectSources(grammarObj) {
+  /** @param {any} node */
+  const visitRule = (node) => {
+    /** @type {Record<string, any>} */
+    const out = {};
+    if (!node || typeof node !== "object") return out;
+    const loc = ruleSources.get(node);
+    if (loc) out.loc = loc;
+    if (node.content && typeof node.content === "object") {
+      out.content = visitRule(node.content);
+    }
+    if (Array.isArray(node.members)) {
+      out.members = node.members.map(visitRule);
+    }
+    return out;
+  };
+
+  const meta = grammarMeta.get(grammarObj);
+  /** @type {Record<string, any>} */
+  const rules = {};
+  for (const [name, rule] of Object.entries(grammarObj.rules || {})) {
+    rules[name] = visitRule(rule);
+  }
+  /** @type {Record<string, any>} */
+  const reserved = {};
+  for (const [name, list] of Object.entries(grammarObj.reserved || {})) {
+    if (Array.isArray(list)) reserved[name] = list.map(visitRule);
+  }
+
+  return {
+    root: meta?.root ?? null,
+    word: meta?.word ?? null,
+    supertypes: meta?.supertypes ?? [],
+    inline: meta?.inline ?? [],
+    conflicts: meta?.conflicts ?? [],
+    rules,
+    extras: (grammarObj.extras || []).map(visitRule),
+    externals: (grammarObj.externals || []).map(visitRule),
+    reserved,
+    precedences: (grammarObj.precedences || []).map(list =>
+      Array.isArray(list) ? list.map(visitRule) : []
+    ),
+  };
+}
+
 function alias(rule, value) {
   const result = {
     type: "ALIAS",
@@ -10,17 +135,17 @@ function alias(rule, value) {
     case String:
       result.named = false;
       result.value = value;
-      return result;
+      return withSource(result);
     case ReferenceError:
       result.named = true;
       result.value = value.symbol.name;
-      return result;
+      return withSource(result);
     case Object:
     case GrammarSymbol:
       if (typeof value.type === 'string' && value.type === 'SYMBOL') {
         result.named = true;
         result.value = value.name;
-        return result;
+        return withSource(result);
       }
   }
 
@@ -28,33 +153,33 @@ function alias(rule, value) {
 }
 
 function blank() {
-  return {
+  return withSource({
     type: "BLANK"
-  };
+  });
 }
 
 function eof() {
-  return {
+  return withSource({
     type: "EOF"
-  };
+  });
 }
 
 function field(name, rule) {
   if (typeof name !== "string" || !/^[a-zA-Z_][a-zA-Z0-9_]*$/.test(name)) {
     throw new Error(`Invalid field name '${name}': field names must start with a letter or underscore, followed by letters, digits, or underscores`);
   }
-  return {
+  return withSource({
     type: "FIELD",
     name,
     content: normalize(rule)
-  }
+  });
 }
 
 function choice(...elements) {
-  return {
+  return withSource({
     type: "CHOICE",
-    members: elements.map(normalize)
-  };
+    members: elements.map(e => normalize(e))
+  });
 }
 
 function optional(value) {
@@ -72,11 +197,11 @@ function prec(number, rule) {
     ' and a precedence argument'
   );
 
-  return {
+  return withSource({
     type: "PREC",
     value: number,
     content: normalize(rule)
-  };
+  });
 }
 
 prec.left = function (number, rule) {
@@ -94,11 +219,11 @@ prec.left = function (number, rule) {
     ' and an optional precedence argument'
   );
 
-  return {
+  return withSource({
     type: "PREC_LEFT",
     value: number,
     content: normalize(rule)
-  };
+  });
 }
 
 prec.right = function (number, rule) {
@@ -116,11 +241,11 @@ prec.right = function (number, rule) {
     ' and an optional precedence argument'
   );
 
-  return {
+  return withSource({
     type: "PREC_RIGHT",
     value: number,
     content: normalize(rule)
-  };
+  });
 }
 
 prec.dynamic = function (number, rule) {
@@ -133,34 +258,34 @@ prec.dynamic = function (number, rule) {
     ' and a precedence argument'
   );
 
-  return {
+  return withSource({
     type: "PREC_DYNAMIC",
     value: number,
     content: normalize(rule)
-  };
+  });
 }
 
 function repeat(rule) {
   checkArguments(arguments, arguments.length, repeat, 'repeat');
-  return {
+  return withSource({
     type: "REPEAT",
     content: normalize(rule)
-  };
+  });
 }
 
 function repeat1(rule) {
   checkArguments(arguments, arguments.length, repeat1, 'repeat1');
-  return {
+  return withSource({
     type: "REPEAT1",
     content: normalize(rule)
-  };
+  });
 }
 
 function seq(...elements) {
-  return {
+  return withSource({
     type: "SEQ",
-    members: elements.map(normalize)
-  };
+    members: elements.map(e => normalize(e))
+  });
 }
 
 class GrammarSymbol {
@@ -174,57 +299,61 @@ function reserved(wordset, rule) {
   if (typeof wordset !== 'string') {
     throw new Error('Invalid reserved word set name: ' + wordset)
   }
-  return {
+  return withSource({
     type: "RESERVED",
     content: normalize(rule),
     context_name: wordset,
-  }
+  });
 }
 
 function sym(name) {
-  return new GrammarSymbol(name);
+  return withSource(new GrammarSymbol(name));
 }
 
 function token(value) {
   checkArguments(arguments, arguments.length, token, 'token', '', 'literal');
-  return {
+  return withSource({
     type: "TOKEN",
     content: normalize(value)
-  };
+  });
 }
 
 token.immediate = function (value) {
   checkArguments(arguments, arguments.length, token.immediate, 'token.immediate', '', 'literal');
-  return {
+  return withSource({
     type: "IMMEDIATE_TOKEN",
     content: normalize(value)
-  };
+  });
 }
 
-function normalize(value) {
+/**
+  * @param {any} value
+  * @param {SourceLocation | null | undefined} [fallbackSource]
+  */
+function normalize(value, fallbackSource) {
   if (typeof value == "undefined")
     throw new Error("Undefined symbol");
 
   switch (value.constructor) {
     case String:
-      return {
+      return withSource({
         type: 'STRING',
         value
-      };
+      }, fallbackSource);
     case RegExp:
-      return value.flags ? {
+      return withSource(value.flags ? {
         type: 'PATTERN',
         value: value.source,
         flags: value.flags
       } : {
         type: 'PATTERN',
         value: value.source
-      };
+      }, fallbackSource);
     case RustRegex:
-      return {
+      return withSource({
         type: 'PATTERN',
         value: value.value
-      };
+      }, (captureSources && ruleSources.get(value)) || fallbackSource);
     case ReferenceError:
       throw value
     default:
@@ -253,6 +382,7 @@ function RuleBuilder(ruleMap) {
 }
 
 function grammar(baseGrammar, options) {
+  const grammarCallSource = captureSources ? captureSource() : undefined;
   let inherits = undefined;
 
   if (!options) {
@@ -260,7 +390,7 @@ function grammar(baseGrammar, options) {
     baseGrammar = {
       name: null,
       rules: {},
-      extras: [normalize(/\s/)],
+      extras: [normalize(/\s/, null)],
       conflicts: [],
       externals: [],
       inline: [],
@@ -272,6 +402,7 @@ function grammar(baseGrammar, options) {
     baseGrammar = baseGrammar.grammar;
     inherits = baseGrammar.name;
   }
+  const baseMeta = captureSources ? grammarMeta.get(baseGrammar) : undefined;
 
   let externals = baseGrammar.externals;
   if (options.externals) {
@@ -286,7 +417,8 @@ function grammar(baseGrammar, options) {
       throw new Error("Grammar's 'externals' property must return an array of rules.");
     }
 
-    externals = externalRules.map(normalize);
+    const fallback = findFunctionSource(options.externals);
+    externals = externalRules.map(rule => normalize(rule, fallback));
   }
 
   const ruleMap = {};
@@ -336,7 +468,7 @@ function grammar(baseGrammar, options) {
       if (rule === undefined) {
         throw new Error(`Rule '${ruleName}' returned undefined.`);
       }
-      rules[ruleName] = normalize(rule);
+      rules[ruleName] = normalize(rule, findFunctionSource(ruleFn));
     }
   }
 
@@ -358,7 +490,8 @@ function grammar(baseGrammar, options) {
         throw new Error(`Grammar's reserved word set functions must all return arrays of rules. '${reservedWordSetName}' does not.`);
       }
 
-      reserved[reservedWordSetName] = reservedTokens.map(normalize);
+      const fallback = findFunctionSource(reservedWordSetFn);
+      reserved[reservedWordSetName] = reservedTokens.map(token => normalize(token, fallback));
     }
   }
 
@@ -375,10 +508,12 @@ function grammar(baseGrammar, options) {
       throw new Error("Grammar's 'extras' function must return an array.")
     }
 
-    extras = extras.map(normalize);
+    const fallback = findFunctionSource(options.extras);
+    extras = extras.map(extra => normalize(extra, fallback));
   }
 
   let word = baseGrammar.word;
+  let wordSource = baseMeta?.word;
   if (options.word) {
     const wordRule = options.word.call(ruleBuilder, ruleBuilder);
     if (wordRule?.name === 'ReferenceError') {
@@ -390,9 +525,13 @@ function grammar(baseGrammar, options) {
     }
 
     word = wordRule.name;
+    if (captureSources) {
+      wordSource = ruleSources.get(wordRule) || findFunctionSource(options.word);
+    }
   }
 
   let conflicts = baseGrammar.conflicts;
+  let conflictSources = baseMeta?.conflicts;
   if (options.conflicts) {
     if (typeof options.conflicts !== "function") {
       throw new Error("Grammar's 'conflicts' property must be a function.");
@@ -405,22 +544,29 @@ function grammar(baseGrammar, options) {
       throw new Error("Grammar's conflicts must be an array of arrays of rules.");
     }
 
+    const fallback = findFunctionSource(options.conflicts);
+    conflictSources = captureSources ? [] : undefined;
     conflicts = conflictRules.map(conflictSet => {
       if (!Array.isArray(conflictSet)) {
         throw new Error("Grammar's conflicts must be an array of arrays of rules.");
       }
 
-      return conflictSet.map(symbol => {
-        const rule = normalize(symbol);
+      const setSources = captureSources ? [] : undefined;
+      const result = conflictSet.map(symbol => {
+        const rule = normalize(symbol, fallback);
         if (rule.type !== 'SYMBOL') {
           throw new Error("Grammar's conflicts must contain only named rules.");
         }
+        if (captureSources) setSources.push(ruleSources.get(rule) || fallback);
         return rule.name;
       });
+      if (captureSources) conflictSources.push(setSources);
+      return result;
     });
   }
 
   let inline = baseGrammar.inline;
+  let inlineSources = baseMeta?.inline;
   if (options.inline) {
     if (typeof options.inline !== "function") {
       throw new Error("Grammar's 'inline' property must be a function.");
@@ -433,7 +579,8 @@ function grammar(baseGrammar, options) {
       throw new Error("Grammar's inline must be an array of rules.");
     }
 
-    inline = inlineRules.filter((symbol, index, self) => {
+    const fallback = findFunctionSource(options.inline);
+    const filteredInline = inlineRules.filter((symbol, index, self) => {
       if (symbol?.name === 'ReferenceError') {
         console.log(`Warning: inline rule '${symbol.symbol.name}' is not defined.`);
         return false;
@@ -446,10 +593,15 @@ function grammar(baseGrammar, options) {
         return false;
       }
       return true;
-    }).map(symbol => symbol.name);
+    });
+    inline = filteredInline.map(symbol => symbol.name);
+    if (captureSources) {
+      inlineSources = filteredInline.map(symbol => ruleSources.get(symbol) || fallback);
+    }
   }
 
   let supertypes = baseGrammar.supertypes;
+  let supertypeSources = baseMeta?.supertypes;
   if (options.supertypes) {
     if (typeof options.supertypes !== "function") {
       throw new Error("Grammar's 'supertypes' property must be a function.");
@@ -462,6 +614,8 @@ function grammar(baseGrammar, options) {
       throw new Error("Grammar's supertypes must be an array of rules.");
     }
 
+    const fallback = findFunctionSource(options.supertypes);
+    supertypeSources = captureSources ? [] : undefined;
     supertypes = supertypeRules.map(symbol => {
       if (symbol?.name === 'ReferenceError') {
         throw new Error(`Supertype rule \`${symbol.symbol.name}\` is not defined.`);
@@ -469,6 +623,7 @@ function grammar(baseGrammar, options) {
       if (symbol?.type !== 'SYMBOL' || typeof symbol.name !== 'string') {
         throw new Error("Grammar's supertypes property must contain only named rules.");
       }
+      if (captureSources) supertypeSources.push(ruleSources.get(symbol) || fallback);
       return symbol.name;
     });
   }
@@ -482,12 +637,13 @@ function grammar(baseGrammar, options) {
     if (!Array.isArray(precedences)) {
       throw new Error("Grammar's precedences must be an array of arrays of rules.");
     }
+    const fallback = findFunctionSource(options.precedences);
     precedences = precedences.map(list => {
       if (!Array.isArray(list)) {
         throw new Error("Grammar's precedences must be an array of arrays of rules.");
       }
       return list.map(entry => {
-        const rule = normalize(entry);
+        const rule = normalize(entry, fallback);
         if (rule.type !== 'STRING' && rule.type !== 'SYMBOL') {
           throw new Error(
             "Grammar's precedences must contain only precedence names or named rules."
@@ -502,26 +658,35 @@ function grammar(baseGrammar, options) {
     throw new Error("Grammar must have at least one rule.");
   }
 
-  return {
-    grammar: {
-      name,
-      inherits,
-      word,
-      rules,
-      extras,
-      conflicts,
-      precedences,
-      externals,
-      inline,
-      supertypes,
-      reserved,
-    },
+  const grammarResult = {
+    name,
+    inherits,
+    word,
+    rules,
+    extras,
+    conflicts,
+    precedences,
+    externals,
+    inline,
+    supertypes,
+    reserved,
   };
+  if (captureSources) {
+    grammarMeta.set(grammarResult, {
+      root: grammarCallSource,
+      word: wordSource,
+      inline: inlineSources,
+      supertypes: supertypeSources,
+      conflicts: conflictSources,
+    });
+  }
+  return { grammar: grammarResult };
 }
 
 class RustRegex {
   constructor(value) {
     this.value = value;
+    withSource(this);
   }
 }
 
@@ -586,6 +751,7 @@ const output = JSON.stringify(object);
 
 if (globalThis.native) {
   globalThis.output = output;
+  globalThis.__ts_sources = JSON.stringify(collectSources(grammarObj));
 } else if (globalThis.process) { // Node/Bun
   process.stdout.write(output);
 } else if (globalThis.Deno) { // Deno

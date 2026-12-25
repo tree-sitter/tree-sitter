@@ -40,14 +40,14 @@ unless they are used only as the grammar's start rule.
     EmptyString(Box<str>),
     #[error(transparent)]
     Processing(ExpandTokensProcessingError),
-    #[error(transparent)]
+    #[error("Error processing `extras`: {0}")]
     ExpandRule(ExpandRuleError),
 }
 
 #[derive(Debug, Error, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ExpandTokensProcessingError {
-    rule: Box<str>,
-    error: ExpandRuleError,
+    pub rule: Box<str>,
+    pub error: ExpandRuleError,
 }
 
 impl std::fmt::Display for ExpandTokensProcessingError {
@@ -205,7 +205,11 @@ fn null_character(
         }
         _ => unreachable!(),
     };
-    Diagnostic::NullCharacter(source, location)
+    Diagnostic::NullCharacter {
+        kind: source,
+        location,
+        source: None,
+    }
 }
 
 fn build_separator(pool: &mut RulePool, separator_roots: &[RuleId]) -> RuleId {

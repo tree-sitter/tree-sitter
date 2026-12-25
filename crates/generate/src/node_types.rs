@@ -150,8 +150,8 @@ pub enum VariableInfoError {
 
 #[derive(Debug, Error, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InvalidSupertypeError {
-    supertype: Box<str>,
-    child: Option<Box<str>>,
+    pub supertype: Box<str>,
+    pub child: Option<Box<str>>,
 }
 
 impl std::fmt::Display for InvalidSupertypeError {
@@ -698,7 +698,7 @@ pub type SuperTypeCycleResult<T> = Result<T, SuperTypeCycleError>;
 
 #[derive(Debug, Error, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SuperTypeCycleError {
-    items: Box<[Box<str>]>,
+    pub items: Box<[Box<str>]>,
 }
 
 impl std::fmt::Display for SuperTypeCycleError {

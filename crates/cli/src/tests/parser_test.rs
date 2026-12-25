@@ -2950,7 +2950,7 @@ fn test_grammars_that_should_not_compile() {
         }
         "#,
     ) {
-        Err(GenerateError::Prepare(error)) => assert_eq!(
+        Err(GenerateError::Prepare { error, .. }) => assert_eq!(
             error,
             PrepareGrammarError::ExtractTokens(ExtractTokensError::EmptyString(
                 "source_file".into()
