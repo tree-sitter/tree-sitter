@@ -1,8 +1,6 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use rustc_hash::FxHashMap;
-#[cfg(feature = "load")]
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 #[cfg(feature = "load")]
 use serde::ser::{SerializeMap, SerializeSeq, SerializeStruct};
 use serde::{Deserialize, Serialize};
@@ -229,23 +227,66 @@ fn validate_supertype_aliases(
     inlines: &InlinedProductionMap,
     str_pool: &StrPool,
 ) -> VariableInfoResult<()> {
-    let aliases_by_symbol = get_aliases_by_symbol(syntax_grammar, default_aliases, inlines);
-    for supertype_symbol in &syntax_grammar.supertype_symbols {
-        let SymbolView::NonTerminal(index) = supertype_symbol.view() else {
-            unreachable!();
-        };
-        let supertype = &syntax_grammar.variables[usize::from(index)];
-        let collision = Alias {
-            value: supertype.name,
-            is_named: true,
-        };
-        if aliases_by_symbol
-            .values()
-            .any(|aliases| aliases.contains(&Some(collision)))
-        {
-            return Err(VariableInfoError::SupertypeAliasCollision(
-                str_pool.resolve(supertype.name).to_string().into(),
-            ));
+    if syntax_grammar.supertype_symbols.is_empty() {
+        return Ok(());
+    }
+
+    let supertype_names: FxHashSet<StrId> = syntax_grammar
+        .supertype_symbols
+        .iter()
+        .map(|symbol| {
+            let SymbolView::NonTerminal(index) = symbol.view() else {
+                unreachable!();
+            };
+            syntax_grammar.variables[usize::from(index)].name
+        })
+        .collect();
+
+    let mut is_inlined = vec![false; syntax_grammar.variables.len()];
+    for symbol in &syntax_grammar.variables_to_inline {
+        if let SymbolView::NonTerminal(index) = symbol.view() {
+            is_inlined[usize::from(index)] = true;
+        }
+    }
+    let mut colliding_names = FxHashSet::default();
+    for alias in default_aliases.values() {
+        if alias.is_named && supertype_names.contains(&alias.value) {
+            colliding_names.insert(alias.value);
+        }
+    }
+    for (i, &inlined) in is_inlined.iter().enumerate() {
+        if inlined {
+            continue;
+        }
+        for original_prod_id in syntax_grammar.variable_prod_ids(i) {
+            #[expect(clippy::or_fun_call, reason = "`from_ref` is just a cast")]
+            let production_ids = inlines
+                .fully_inlined_prod_ids(original_prod_id)
+                .unwrap_or(std::slice::from_ref(&original_prod_id));
+            for &prod_id in production_ids {
+                for step in syntax_grammar.production(prod_id).steps {
+                    if let Some(alias) = step.alias()
+                        && alias.is_named
+                        && supertype_names.contains(&alias.value)
+                    {
+                        colliding_names.insert(alias.value);
+                    }
+                }
+            }
+        }
+    }
+
+    if !colliding_names.is_empty() {
+        for supertype_symbol in &syntax_grammar.supertype_symbols {
+            let SymbolView::NonTerminal(index) = supertype_symbol.view() else {
+                unreachable!();
+            };
+            let supertype = &syntax_grammar.variables[usize::from(index)];
+            if colliding_names.contains(&supertype.name) {
+                return Err(VariableInfoError::SupertypeAliasCollision(
+                    str_pool.resolve(supertype.name).to_string().into(),
+                ));
+            }
         }
     }
 
@@ -262,251 +303,361 @@ fn compute_variable_info_fixed_point(
     default_aliases: &AliasMap,
     inlines: &InlinedProductionMap,
 ) -> Vec<VariableInfo> {
-    let child_type_is_visible = |t: &ChildType| {
-        variable_type_for_child_type(t, syntax_grammar, lexical_grammar) >= VariableType::Anonymous
-    };
+    VariableInfoBuilder::new(syntax_grammar, lexical_grammar, default_aliases, inlines).build()
+}
 
-    let child_type_is_named = |t: &ChildType| {
-        variable_type_for_child_type(t, syntax_grammar, lexical_grammar) == VariableType::Named
-    };
+struct VariableInfoBuilder<'a> {
+    syntax_grammar: &'a SyntaxGrammar,
+    lexical_grammar: &'a LexicalGrammar,
+    default_aliases: &'a AliasMap,
+    inlines: &'a InlinedProductionMap,
+    is_inlined: Vec<bool>,
+    is_supertype: Vec<bool>,
+    result: Vec<VariableInfo>,
+    dependents: Vec<Vec<usize>>,
+    self_dependent: Vec<bool>,
+    production_field_quantities: FxHashMap<StrId, ChildQuantity>,
+    merge_scratch: Vec<ChildType>,
+}
 
-    let mut did_change = true;
-    let mut all_initialized = false;
-    let mut result = vec![VariableInfo::default(); syntax_grammar.variables.len()];
-    while did_change {
-        did_change = false;
+impl<'a> VariableInfoBuilder<'a> {
+    fn new(
+        syntax_grammar: &'a SyntaxGrammar,
+        lexical_grammar: &'a LexicalGrammar,
+        default_aliases: &'a AliasMap,
+        inlines: &'a InlinedProductionMap,
+    ) -> Self {
+        let var_count = syntax_grammar.variables.len();
+        let mut is_inlined = vec![false; var_count];
+        for symbol in &syntax_grammar.variables_to_inline {
+            if let SymbolView::NonTerminal(index) = symbol.view() {
+                is_inlined[usize::from(index)] = true;
+            }
+        }
+        let mut is_supertype = vec![false; var_count];
+        for symbol in &syntax_grammar.supertype_symbols {
+            if let SymbolView::NonTerminal(index) = symbol.view() {
+                is_supertype[usize::from(index)] = true;
+            }
+        }
+        Self {
+            syntax_grammar,
+            lexical_grammar,
+            default_aliases,
+            inlines,
+            is_inlined,
+            is_supertype,
+            result: vec![VariableInfo::default(); var_count],
+            dependents: vec![Vec::new(); var_count],
+            self_dependent: vec![false; var_count],
+            production_field_quantities: FxHashMap::default(),
+            merge_scratch: Vec::new(),
+        }
+    }
 
-        for i in 0..syntax_grammar.variables.len() {
-            if syntax_grammar
-                .variables_to_inline
-                .contains(&Symbol::non_terminal(i))
-            {
+    fn build(mut self) -> Vec<VariableInfo> {
+        let var_count = self.result.len();
+        let mut changed_pass1 = vec![false; var_count];
+        let mut needs_pass2 = vec![false; var_count];
+
+        // Pass 1: initialize every non-inlined variable and record reverse dependencies
+        // on hidden/supertype children.
+        for i in 0..var_count {
+            if self.is_inlined[i] {
                 continue;
             }
-            let mut variable_info = result[i].clone();
+            let mut variable_info = VariableInfo::default();
+            let (var_changed, needs_revisit) = self.update_variable(i, &mut variable_info, false);
+            changed_pass1[i] = var_changed;
+            needs_pass2[i] = needs_revisit;
+            self.result[i] = variable_info;
+        }
 
-            // Examine each of the variable's productions. The variable's child types can be
-            // immediately combined across all productions, but the child quantities must be
-            // recorded separately for each production.
-            let mut production_field_quantities = FxHashMap::default();
-            for original_prod_id in syntax_grammar.variable_prod_ids(i) {
-                #[expect(clippy::or_fun_call, reason = "`from_ref` is just a cast")]
-                let production_ids = inlines
-                    .fully_inlined_prod_ids(original_prod_id)
-                    .unwrap_or(std::slice::from_ref(&original_prod_id));
-                for &prod_id in production_ids {
-                    production_field_quantities.clear();
-                    let production = syntax_grammar.production(prod_id);
-                    let mut production_children_quantity = ChildQuantity::zero();
-                    let mut production_children_without_fields_quantity = ChildQuantity::zero();
-                    let mut production_has_uninitialized_invisible_children = false;
+        // Pass 2+: dirty-driven worklist over variables that deferred quantity updates,
+        // discovered fields after their first production, or depend on a changed child.
+        let mut worklist = VecDeque::new();
+        let mut in_worklist = vec![false; var_count];
+        for (i, &needs) in needs_pass2.iter().enumerate() {
+            if needs {
+                in_worklist[i] = true;
+                worklist.push_back(i);
+            }
+        }
+        for (child, &changed) in changed_pass1.iter().enumerate() {
+            if changed {
+                for &parent in &self.dependents[child] {
+                    if !in_worklist[parent] {
+                        in_worklist[parent] = true;
+                        worklist.push_back(parent);
+                    }
+                }
+            }
+        }
 
-                    if production.steps.len() > 1 {
-                        variable_info.has_multi_step_production = true;
+        while let Some(i) = worklist.pop_front() {
+            in_worklist[i] = false;
+            let mut variable_info = if self.self_dependent[i] {
+                self.result[i].clone()
+            } else {
+                std::mem::take(&mut self.result[i])
+            };
+            let (var_changed, needs_revisit) = self.update_variable(i, &mut variable_info, true);
+            self.result[i] = variable_info;
+
+            if needs_revisit && !in_worklist[i] {
+                in_worklist[i] = true;
+                worklist.push_back(i);
+            }
+            if var_changed {
+                for &parent in &self.dependents[i] {
+                    if !in_worklist[parent] {
+                        in_worklist[parent] = true;
+                        worklist.push_back(parent);
+                    }
+                }
+            }
+        }
+
+        self.result
+    }
+
+    /// Re-evaluate variable `i`'s summary across its inlined productions.
+    /// Returns `(var_changed, needs_revisit)`.
+    fn update_variable(
+        &mut self,
+        i: usize,
+        variable_info: &mut VariableInfo,
+        initialized: bool,
+    ) -> (bool, bool) {
+        let mut var_changed = false;
+        let mut needs_revisit = false;
+        let mut prod_count = 0usize;
+
+        for original_prod_id in self.syntax_grammar.variable_prod_ids(i) {
+            #[expect(clippy::or_fun_call, reason = "`from_ref` is just a cast")]
+            let production_ids = self
+                .inlines
+                .fully_inlined_prod_ids(original_prod_id)
+                .unwrap_or(std::slice::from_ref(&original_prod_id));
+            for &prod_id in production_ids {
+                let prev_fields_len = variable_info.fields.len();
+                self.production_field_quantities.clear();
+                let production = self.syntax_grammar.production(prod_id);
+                let mut production_children_quantity = ChildQuantity::zero();
+                let mut production_children_without_fields_quantity = ChildQuantity::zero();
+                let mut production_has_uninitialized_invisible_children = false;
+
+                if production.steps.len() > 1 && !variable_info.has_multi_step_production {
+                    variable_info.has_multi_step_production = true;
+                    var_changed = true;
+                }
+
+                for step in production.steps {
+                    let child_symbol = step.symbol();
+                    let child_type = step.child_type(self.default_aliases);
+                    let child_var_type = variable_type_for_child_type(
+                        &child_type,
+                        self.syntax_grammar,
+                        self.lexical_grammar,
+                    );
+                    let child_nt = child_symbol.non_terminal_index().map(usize::from);
+                    let child_is_supertype = child_nt.is_some_and(|idx| self.is_supertype[idx]);
+                    let child_is_hidden =
+                        child_var_type < VariableType::Anonymous && !child_is_supertype;
+
+                    var_changed |= insert_sorted(&mut variable_info.children.types, &child_type);
+                    if !child_is_hidden {
+                        production_children_quantity.append(ChildQuantity::one());
                     }
 
-                    for step in production.steps {
-                        let child_symbol = step.symbol();
-                        let child_type = step.child_type(default_aliases);
+                    if let Some(field_name) = step.field() {
+                        let field_info = variable_info.fields.entry(field_name).or_default();
+                        var_changed |= insert_sorted(&mut field_info.types, &child_type);
 
-                        let child_is_hidden = !child_type_is_visible(&child_type)
-                            && !syntax_grammar.supertype_symbols.contains(&child_symbol);
+                        let production_field_quantity = self
+                            .production_field_quantities
+                            .entry(field_name)
+                            .or_insert_with(ChildQuantity::zero);
 
-                        // Maintain the set of all child types for this variable, and the quantity
-                        // of visible children in this production.
-                        did_change |=
-                            extend_sorted(&mut variable_info.children.types, Some(&child_type));
-                        if !child_is_hidden {
-                            production_children_quantity.append(ChildQuantity::one());
+                        if child_is_hidden && let Some(index) = child_nt {
+                            let child_variable_info = &self.result[index];
+                            var_changed |= merge_sorted(
+                                &mut field_info.types,
+                                &child_variable_info.children.types,
+                                &mut self.merge_scratch,
+                            );
+                            production_field_quantity.append(child_variable_info.children.quantity);
+                        } else {
+                            production_field_quantity.append(ChildQuantity::one());
                         }
+                    } else if child_var_type == VariableType::Named {
+                        production_children_without_fields_quantity.append(ChildQuantity::one());
+                        var_changed |= insert_sorted(
+                            &mut variable_info.children_without_fields.types,
+                            &child_type,
+                        );
+                    }
 
-                        // Maintain the set of child types associated with each field, and the
-                        // quantity of children associated with each field
-                        // in this production.
-                        if let Some(field_name) = step.field() {
-                            let field_info = variable_info.fields.entry(field_name).or_default();
-                            did_change |= extend_sorted(&mut field_info.types, Some(&child_type));
-
-                            let production_field_quantity = production_field_quantities
-                                .entry(field_name)
-                                .or_insert_with(ChildQuantity::zero);
-
-                            // Inherit the types and quantities of hidden children associated with
-                            // fields.
-                            if child_is_hidden
-                                && let SymbolView::NonTerminal(index) = child_symbol.view()
-                            {
-                                let child_variable_info = &result[usize::from(index)];
-                                did_change |= extend_sorted(
-                                    &mut field_info.types,
-                                    &child_variable_info.children.types,
-                                );
-                                production_field_quantity
-                                    .append(child_variable_info.children.quantity);
-                            } else {
-                                production_field_quantity.append(ChildQuantity::one());
+                    if child_is_hidden && let Some(index) = child_nt {
+                        if !initialized {
+                            if index == i {
+                                self.self_dependent[i] = true;
+                            }
+                            if self.dependents[index].last() != Some(&i) {
+                                self.dependents[index].push(i);
                             }
                         }
-                        // Maintain the set of named children without fields within this variable.
-                        else if child_type_is_named(&child_type) {
-                            production_children_without_fields_quantity
-                                .append(ChildQuantity::one());
-                            did_change |= extend_sorted(
-                                &mut variable_info.children_without_fields.types,
-                                Some(&child_type),
-                            );
+                        var_changed |= Self::inherit_hidden_child_info(
+                            &self.result[index],
+                            step.field().is_none(),
+                            variable_info,
+                            &mut self.production_field_quantities,
+                            &mut production_children_quantity,
+                            &mut production_children_without_fields_quantity,
+                            &mut self.merge_scratch,
+                        );
+                    } else if matches!(child_type, ChildType::Normal(_))
+                        && child_is_supertype
+                        && let Some(index) = child_nt
+                    {
+                        if !initialized {
+                            if index == i {
+                                self.self_dependent[i] = true;
+                            }
+                            if self.dependents[index].last() != Some(&i) {
+                                self.dependents[index].push(i);
+                            }
                         }
+                        var_changed |= Self::inherit_hidden_child_fields(
+                            &self.result[index],
+                            step.field(),
+                            variable_info,
+                            &mut self.production_field_quantities,
+                            &mut self.merge_scratch,
+                        );
+                    }
 
-                        // Inherit all child information from hidden children.
-                        if child_is_hidden
-                            && let SymbolView::NonTerminal(index) = child_symbol.view()
-                        {
-                            did_change |= inherit_hidden_child_info(
-                                &result[usize::from(index)],
-                                step.field().is_none(),
-                                &mut variable_info,
-                                &mut production_field_quantities,
-                                &mut production_children_quantity,
-                                &mut production_children_without_fields_quantity,
-                            );
-                        }
-                        // An unaliased supertype remains an abstract child type,
-                        // but its fields belong to the parent.
-                        else if matches!(child_type, ChildType::Normal(_))
-                            && syntax_grammar.supertype_symbols.contains(&child_symbol)
-                            && let SymbolView::NonTerminal(index) = child_symbol.view()
-                        {
-                            did_change |= inherit_hidden_child_fields(
-                                &result[usize::from(index)],
-                                step.field(),
-                                &mut variable_info,
-                                &mut production_field_quantities,
-                            );
-                        }
-
-                        // Note whether or not this production contains children whose summaries
-                        // have not yet been computed.
+                    if !initialized {
                         let child_index = match child_symbol.view() {
                             SymbolView::External(index) => u32::from(index),
                             SymbolView::Terminal(index) => u32::from(index),
                             SymbolView::NonTerminal(index) => u32::from(index),
                             SymbolView::End | SymbolView::EndOfNonTerminalExtra => unreachable!(),
                         };
-                        if child_index as usize >= i && !all_initialized {
+                        if child_index as usize >= i {
                             production_has_uninitialized_invisible_children = true;
                         }
                     }
+                }
 
-                    // If this production's children all have had their summaries initialized,
-                    // then expand the quantity information with all of the possibilities introduced
-                    // by this production.
-                    if !production_has_uninitialized_invisible_children {
-                        did_change |= variable_info
-                            .children
-                            .quantity
-                            .union(production_children_quantity);
-                        did_change |= variable_info
-                            .children_without_fields
-                            .quantity
-                            .union(production_children_without_fields_quantity);
+                if production_has_uninitialized_invisible_children {
+                    needs_revisit = true;
+                } else {
+                    var_changed |= variable_info
+                        .children
+                        .quantity
+                        .union(production_children_quantity);
+                    var_changed |= variable_info
+                        .children_without_fields
+                        .quantity
+                        .union(production_children_without_fields_quantity);
 
-                        for (field_name, info) in &mut variable_info.fields {
-                            did_change |= info.quantity.union(
-                                production_field_quantities
-                                    .get(field_name)
-                                    .copied()
-                                    .unwrap_or_else(ChildQuantity::zero),
-                            );
-                        }
+                    for (field_name, info) in &mut variable_info.fields {
+                        var_changed |= info.quantity.union(
+                            self.production_field_quantities
+                                .get(field_name)
+                                .copied()
+                                .unwrap_or_else(ChildQuantity::zero),
+                        );
                     }
                 }
-            }
 
-            result[i] = variable_info;
+                // If a later production discovered a new field, earlier productions didn't
+                // union `ChildQuantity::zero()` into it yet, so revisit `i` once more.
+                if prod_count > 0 && variable_info.fields.len() > prev_fields_len {
+                    needs_revisit = true;
+                }
+                prod_count += 1;
+            }
         }
 
-        all_initialized = true;
+        (var_changed, needs_revisit)
     }
 
-    result
-}
+    /// Propagate fields, children, and children-without-fields from a hidden
+    /// child variable into the parent variable info. Returns whether anything changed.
+    fn inherit_hidden_child_info(
+        child_variable_info: &VariableInfo,
+        step_has_no_field: bool,
+        variable_info: &mut VariableInfo,
+        production_field_quantities: &mut FxHashMap<StrId, ChildQuantity>,
+        production_children_quantity: &mut ChildQuantity,
+        production_children_without_fields_quantity: &mut ChildQuantity,
+        merge_scratch: &mut Vec<ChildType>,
+    ) -> bool {
+        let mut did_change = child_variable_info.has_multi_step_production
+            && !variable_info.has_multi_step_production;
+        if did_change {
+            variable_info.has_multi_step_production = true;
+        }
 
-/// Propagate fields, children, and children-without-fields from a hidden
-/// child variable into the parent variable info. This returns whether
-/// anything changed.
-fn inherit_hidden_child_info(
-    child_variable_info: &VariableInfo,
-    step_has_no_field: bool,
-    variable_info: &mut VariableInfo,
-    production_field_quantities: &mut FxHashMap<StrId, ChildQuantity>,
-    production_children_quantity: &mut ChildQuantity,
-    production_children_without_fields_quantity: &mut ChildQuantity,
-) -> bool {
-    let mut did_change = false;
+        did_change |= Self::inherit_hidden_child_fields(
+            child_variable_info,
+            None,
+            variable_info,
+            production_field_quantities,
+            merge_scratch,
+        );
 
-    // If a hidden child can have multiple children, then its parent node can
-    // appear to have multiple children.
-    if child_variable_info.has_multi_step_production {
-        variable_info.has_multi_step_production = true;
+        production_children_quantity.append(child_variable_info.children.quantity);
+        did_change |= merge_sorted(
+            &mut variable_info.children.types,
+            &child_variable_info.children.types,
+            merge_scratch,
+        );
+
+        if step_has_no_field {
+            let grandchildren_info = &child_variable_info.children_without_fields;
+            if !grandchildren_info.types.is_empty() {
+                production_children_without_fields_quantity
+                    .append(child_variable_info.children_without_fields.quantity);
+                did_change |= merge_sorted(
+                    &mut variable_info.children_without_fields.types,
+                    &child_variable_info.children_without_fields.types,
+                    merge_scratch,
+                );
+            }
+        }
+
+        did_change
     }
 
-    did_change |= inherit_hidden_child_fields(
-        child_variable_info,
-        None,
-        variable_info,
-        production_field_quantities,
-    );
+    fn inherit_hidden_child_fields(
+        child_variable_info: &VariableInfo,
+        skipped_field: Option<StrId>,
+        variable_info: &mut VariableInfo,
+        production_field_quantities: &mut FxHashMap<StrId, ChildQuantity>,
+        merge_scratch: &mut Vec<ChildType>,
+    ) -> bool {
+        let mut did_change = false;
 
-    // If a hidden child has children, then the parent node can appear to have
-    // those same children.
-    production_children_quantity.append(child_variable_info.children.quantity);
-    did_change |= extend_sorted(
-        &mut variable_info.children.types,
-        &child_variable_info.children.types,
-    );
-
-    // If a hidden child can have named children without fields, then the parent
-    // node can appear to have those same children.
-    if step_has_no_field {
-        let grandchildren_info = &child_variable_info.children_without_fields;
-        if !grandchildren_info.types.is_empty() {
-            production_children_without_fields_quantity
-                .append(child_variable_info.children_without_fields.quantity);
-            did_change |= extend_sorted(
-                &mut variable_info.children_without_fields.types,
-                &child_variable_info.children_without_fields.types,
+        for (&field_name, child_field_info) in &child_variable_info.fields {
+            if Some(field_name) == skipped_field {
+                continue;
+            }
+            production_field_quantities
+                .entry(field_name)
+                .or_insert_with(ChildQuantity::zero)
+                .append(child_field_info.quantity);
+            did_change |= merge_sorted(
+                &mut variable_info.fields.entry(field_name).or_default().types,
+                &child_field_info.types,
+                merge_scratch,
             );
         }
+
+        did_change
     }
-
-    did_change
-}
-
-fn inherit_hidden_child_fields(
-    child_variable_info: &VariableInfo,
-    skipped_field: Option<StrId>,
-    variable_info: &mut VariableInfo,
-    production_field_quantities: &mut FxHashMap<StrId, ChildQuantity>,
-) -> bool {
-    let mut did_change = false;
-
-    // If a hidden child has fields, then the parent node can appear to have
-    // those same fields.
-    for (&field_name, child_field_info) in &child_variable_info.fields {
-        if Some(field_name) == skipped_field {
-            continue;
-        }
-        production_field_quantities
-            .entry(field_name)
-            .or_insert_with(ChildQuantity::zero)
-            .append(child_field_info.quantity);
-        did_change |= extend_sorted(
-            &mut variable_info.fields.entry(field_name).or_default().types,
-            &child_field_info.types,
-        );
-    }
-
-    did_change
 }
 
 /// Verify that no supertype symbol has multi-step productions, which would
@@ -1273,18 +1424,79 @@ fn variable_type_for_child_type(
     }
 }
 
-fn extend_sorted<'a, T>(vec: &mut Vec<T>, values: impl IntoIterator<Item = &'a T>) -> bool
-where
-    T: 'a + Clone + Eq + Ord,
-{
-    values.into_iter().fold(false, |acc, value| {
-        if let Err(i) = vec.binary_search(value) {
-            vec.insert(i, value.clone());
-            true
-        } else {
-            acc
+#[inline]
+fn insert_sorted<T: Clone + Ord>(vec: &mut Vec<T>, value: &T) -> bool {
+    if let Some(last) = vec.last() {
+        match value.cmp(last) {
+            std::cmp::Ordering::Greater => {
+                vec.push(value.clone());
+                return true;
+            }
+            std::cmp::Ordering::Equal => return false,
+            std::cmp::Ordering::Less => {}
         }
-    })
+    } else {
+        vec.push(value.clone());
+        return true;
+    }
+    if let Err(i) = vec.binary_search(value) {
+        vec.insert(i, value.clone());
+        true
+    } else {
+        false
+    }
+}
+
+/// Merge two sorted slices (`vec` and `other`) into `vec`, returning whether any
+/// element from `other` was newly added.
+fn merge_sorted<T: Clone + Ord>(vec: &mut Vec<T>, other: &[T], scratch: &mut Vec<T>) -> bool {
+    if other.is_empty() {
+        return false;
+    }
+    if vec.is_empty() {
+        vec.extend_from_slice(other);
+        return true;
+    }
+    let mut i = 0;
+    let mut j = 0;
+    while i < vec.len() && j < other.len() {
+        match vec[i].cmp(&other[j]) {
+            std::cmp::Ordering::Less => i += 1,
+            std::cmp::Ordering::Equal => {
+                i += 1;
+                j += 1;
+            }
+            std::cmp::Ordering::Greater => break,
+        }
+    }
+    if j == other.len() {
+        return false;
+    }
+    scratch.clear();
+    scratch.reserve(vec.len() + (other.len() - j));
+    scratch.extend_from_slice(&vec[..i]);
+    while i < vec.len() && j < other.len() {
+        match vec[i].cmp(&other[j]) {
+            std::cmp::Ordering::Less => {
+                scratch.push(vec[i].clone());
+                i += 1;
+            }
+            std::cmp::Ordering::Equal => {
+                scratch.push(vec[i].clone());
+                i += 1;
+                j += 1;
+            }
+            std::cmp::Ordering::Greater => {
+                scratch.push(other[j].clone());
+                j += 1;
+            }
+        }
+    }
+    scratch.extend_from_slice(&vec[i..]);
+    scratch.extend_from_slice(&other[j..]);
+    std::mem::swap(vec, scratch);
+    scratch.clear();
+    true
 }
 
 #[cfg(feature = "load")]
