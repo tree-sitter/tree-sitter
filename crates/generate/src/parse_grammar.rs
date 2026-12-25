@@ -20,7 +20,7 @@ use crate::{
     clippy::upper_case_acronyms,
     reason = "variant names match JSON grammar format"
 )]
-enum RuleJSON {
+pub(crate) enum RuleJSON {
     ALIAS {
         content: Box<Self>,
         named: bool,
@@ -84,7 +84,7 @@ enum RuleJSON {
 
 #[derive(Deserialize)]
 #[serde(untagged)]
-enum PrecedenceValueJSON {
+pub(crate) enum PrecedenceValueJSON {
     Integer(i32),
     Name(String),
 }
@@ -378,6 +378,7 @@ impl RulePool {
                                     flag: c,
                                     pattern: value.as_str().into(),
                                     rule: rule_name.map(Into::into),
+                                    source: None,
                                 });
                             }
                             false

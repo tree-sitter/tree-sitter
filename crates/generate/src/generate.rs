@@ -26,6 +26,7 @@ mod prepare_grammar;
 mod quickjs;
 mod render;
 mod rules;
+mod source;
 mod strpool;
 mod tables;
 
@@ -46,6 +47,8 @@ pub use prepare_grammar::{
 };
 use render::render_c_code;
 pub use render::{ABI_VERSION_MAX, ABI_VERSION_MIN, RenderError};
+use source::render_opt;
+pub use source::{SourceLocation, SourceSnippet};
 
 use crate::{
     grammars::InputGrammar, prepare_grammar::PreparedGrammar, rules::AliasMap, strpool::StrPool,
@@ -89,21 +92,64 @@ pub enum GenerateError {
     LoadGrammarFile(#[from] LoadGrammarError),
     #[error("Grammar file `{0}` not found")]
     GrammarFileNotFound(PathBuf),
-    #[error(transparent)]
-    ParseGrammar(#[from] ParseGrammarError),
-    #[error(transparent)]
-    Prepare(#[from] PrepareGrammarError),
-    #[error(transparent)]
-    VariableInfo(#[from] VariableInfoError),
-    #[error(transparent)]
-    BuildTables(#[from] ParseTableBuilderError),
+    #[error("{}", render_opt(source.as_ref(), error))]
+    ParseGrammar {
+        #[source]
+        error: ParseGrammarError,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source: Option<SourceSnippet>,
+    },
+    #[error("{}", render_opt(source.as_ref(), error))]
+    Prepare {
+        #[source]
+        error: PrepareGrammarError,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source: Option<SourceSnippet>,
+    },
+    #[error("{}", render_opt(source.as_ref(), error))]
+    VariableInfo {
+        #[source]
+        error: VariableInfoError,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source: Option<SourceSnippet>,
+    },
+    #[error("{}", render_opt(source.as_ref(), error))]
+    BuildTables {
+        #[source]
+        error: ParseTableBuilderError,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source: Option<SourceSnippet>,
+    },
     #[error(transparent)]
     Render(#[from] RenderError),
     #[cfg(feature = "load")]
     #[error(transparent)]
     ParseVersion(#[from] ParseVersionError),
-    #[error(transparent)]
-    SuperTypeCycle(#[from] SuperTypeCycleError),
+    #[error("{}", render_opt(source.as_ref(), error))]
+    SuperTypeCycle {
+        #[source]
+        error: SuperTypeCycleError,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source: Option<SourceSnippet>,
+    },
+}
+
+macro_rules! impl_located_error_from {
+    ($($ty:ty => $variant:ident),* $(,)?) => {
+        $(impl From<$ty> for GenerateError {
+            fn from(error: $ty) -> Self {
+                Self::$variant { error, source: None }
+            }
+        })*
+    };
+}
+
+impl_located_error_from! {
+    ParseGrammarError => ParseGrammar,
+    PrepareGrammarError => Prepare,
+    VariableInfoError => VariableInfo,
+    ParseTableBuilderError => BuildTables,
+    SuperTypeCycleError => SuperTypeCycle,
 }
 
 #[derive(Debug, Error)]
@@ -180,14 +226,53 @@ pub type LoadGrammarFileResult<T> = Result<T, LoadGrammarError>;
 #[cfg(feature = "load")]
 #[derive(Debug, Error, Serialize, Deserialize, PartialEq, Eq)]
 pub enum LoadGrammarError {
-    #[error("Path to a grammar file with `.js` or `.json` extension is required")]
     InvalidPath,
-    #[error("Failed to load grammar.js -- {0}")]
     LoadJSGrammarFile(#[from] JSError),
-    #[error("Failed to load grammar.json -- {0}")]
     IO(IoError),
-    #[error("Unknown grammar file extension: {0:?}")]
     FileExtension(PathBuf),
+}
+
+#[cfg(feature = "load")]
+impl LoadGrammarError {
+    /// Source location associated with this error, if captured.
+    #[must_use]
+    pub const fn source(&self) -> Option<&SourceSnippet> {
+        cfg_select! {
+            feature = "qjs-rt" => match self {
+                Self::LoadJSGrammarFile(JSError::QuickJS(QuickJSError::Exception {
+                    source,
+                    ..
+                })) => source.as_ref(),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+}
+
+#[cfg(feature = "load")]
+impl std::fmt::Display for LoadGrammarError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidPath => {
+                write!(
+                    f,
+                    "Path to a grammar file with `.js` or `.json` extension is required"
+                )
+            }
+            Self::LoadJSGrammarFile(err) => {
+                if let Some(source) = self.source() {
+                    source.fmt_with(f, &format_args!("Failed to load grammar.js -- {err}"))
+                } else {
+                    write!(f, "Failed to load grammar.js -- {err}")
+                }
+            }
+            Self::IO(err) => write!(f, "Failed to load grammar.json -- {err}"),
+            Self::FileExtension(path) => {
+                write!(f, "Unknown grammar file extension: {}", path.display())
+            }
+        }
+    }
 }
 
 #[cfg(feature = "load")]
@@ -225,17 +310,65 @@ pub enum JSError {
     JSRuntimeRead { runtime: Box<str>, error: Box<str> },
     #[error(transparent)]
     IO(IoError),
-    #[cfg(feature = "qjs-rt")]
-    #[error("Failed to get relative path")]
-    RelativePath,
     #[error("Could not parse this package's version as semver -- {0}")]
     Semver(Box<str>),
     #[error("Failed to serialize grammar JSON -- {0}")]
     Serialization(Box<str>),
     #[cfg(feature = "qjs-rt")]
     #[error("QuickJS error: {0}")]
-    QuickJS(Box<str>),
+    QuickJS(#[from] QuickJSError),
 }
+
+#[cfg(feature = "qjs-rt")]
+#[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub enum QuickJSError {
+    Runtime(Box<str>),
+    Thrown(Box<str>),
+    Exception {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<Box<str>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        message: Option<Box<str>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stack: Option<Box<str>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source: Option<SourceSnippet>,
+    },
+}
+
+#[cfg(feature = "qjs-rt")]
+impl std::fmt::Display for QuickJSError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Runtime(msg) | Self::Thrown(msg) => write!(f, "{msg}"),
+            Self::Exception {
+                name,
+                message,
+                stack,
+                ..
+            } => {
+                let mut first = true;
+                for (label, value) in [
+                    ("Message", message.as_deref()),
+                    ("Stack", stack.as_deref()),
+                    ("Type", name.as_deref()),
+                ] {
+                    if let Some(value) = value {
+                        if !first {
+                            writeln!(f)?;
+                        }
+                        write!(f, "{label}: {value}")?;
+                        first = false;
+                    }
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+#[cfg(feature = "qjs-rt")]
+impl std::error::Error for QuickJSError {}
 
 #[cfg(feature = "load")]
 impl From<serde_json::Error> for JSError {
@@ -254,7 +387,7 @@ impl From<semver::Error> for JSError {
 #[cfg(feature = "qjs-rt")]
 impl From<rquickjs::Error> for JSError {
     fn from(value: rquickjs::Error) -> Self {
-        Self::QuickJS(value.to_string().into())
+        Self::QuickJS(QuickJSError::Runtime(value.to_string().into()))
     }
 }
 
@@ -276,40 +409,63 @@ pub enum Diagnostic {
     UnnecessaryConflicts(Box<[Box<[Box<str>]>]>),
     UnaryChoice {
         name: Option<Box<str>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source: Option<SourceSnippet>,
     },
     UnarySeq {
         name: Option<Box<str>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source: Option<SourceSnippet>,
     },
     UnsupportedRegexFlag {
         flag: char,
         pattern: Box<str>,
         rule: Option<Box<str>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source: Option<SourceSnippet>,
     },
     SupertypeInlined {
         name: Box<str>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source: Option<SourceSnippet>,
     },
     // TODO: Remove during the 0.29 release cycle, when the null character stops matching the end
     // of input.
-    NullCharacter(NullCharacterSource, Option<NullCharacterLocation>),
+    NullCharacter {
+        kind: NullCharacterSource,
+        location: Option<NullCharacterLocation>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source: Option<SourceSnippet>,
+    },
 }
 
-/// The string or pattern in a [`Diagnostic::NullCharacter`], as written in the grammar.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub enum NullCharacterSource {
-    String(Box<str>),
-    Pattern(Box<str>),
-}
+impl Diagnostic {
+    /// Source location associated with this diagnostic, if captured.
+    #[must_use]
+    pub const fn source(&self) -> Option<&SourceSnippet> {
+        match self {
+            Self::UnaryChoice { source, .. }
+            | Self::UnarySeq { source, .. }
+            | Self::UnsupportedRegexFlag { source, .. }
+            | Self::SupertypeInlined { source, .. }
+            | Self::NullCharacter { source, .. } => source.as_ref(),
+            Self::UnnecessaryConflicts(_) => None,
+        }
+    }
 
-/// Where the string or pattern in a [`Diagnostic::NullCharacter`] is, if it isn't a token on its
-/// own.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub enum NullCharacterLocation {
-    Rule(Box<str>),
-    Extras,
-}
+    #[cfg(feature = "qjs-rt")]
+    pub(crate) const fn source_mut(&mut self) -> Option<&mut Option<SourceSnippet>> {
+        match self {
+            Self::UnaryChoice { source, .. }
+            | Self::UnarySeq { source, .. }
+            | Self::UnsupportedRegexFlag { source, .. }
+            | Self::SupertypeInlined { source, .. }
+            | Self::NullCharacter { source, .. } => Some(source),
+            Self::UnnecessaryConflicts(_) => None,
+        }
+    }
 
-impl std::fmt::Display for Diagnostic {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    fn fmt_body(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::UnnecessaryConflicts(conflicts) => {
                 writeln!(f, "unnecessary conflicts:")?;
@@ -326,14 +482,14 @@ impl std::fmt::Display for Diagnostic {
                     }
                 }
             }
-            Self::UnaryChoice { name } => {
+            Self::UnaryChoice { name, .. } => {
                 write!(
                     f,
                     "rule {} contains a `choice` rule with a single element. this is unnecessary.",
                     name.as_deref().unwrap_or("<ANONYMOUS>")
                 )?;
             }
-            Self::UnarySeq { name } => {
+            Self::UnarySeq { name, .. } => {
                 write!(
                     f,
                     "rule {} contains a `seq` rule with a single element. this is unnecessary.",
@@ -344,20 +500,21 @@ impl std::fmt::Display for Diagnostic {
                 flag,
                 pattern,
                 rule,
+                ..
             } => {
                 write!(f, "unsupported regex flag `{flag}` in pattern `{pattern}`")?;
                 if let Some(rule) = rule {
                     write!(f, " in rule `{rule}`")?;
                 }
             }
-            Self::SupertypeInlined { name } => {
+            Self::SupertypeInlined { name, .. } => {
                 write!(
                     f,
                     "rule `{name}` is both a supertype and inlined. the supertype is ignored."
                 )?;
             }
-            Self::NullCharacter(source, location) => {
-                let verb = match source {
+            Self::NullCharacter { kind, location, .. } => {
+                let verb = match kind {
                     NullCharacterSource::String(string) => {
                         write!(f, "the string `'{string}'`")?;
                         "contains"
@@ -380,6 +537,33 @@ impl std::fmt::Display for Diagnostic {
             }
         }
         Ok(())
+    }
+}
+
+/// The string or pattern in a [`Diagnostic::NullCharacter`], as written in the grammar.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub enum NullCharacterSource {
+    String(Box<str>),
+    Pattern(Box<str>),
+}
+
+/// Where the string or pattern in a [`Diagnostic::NullCharacter`] is, if it isn't a token on its
+/// own.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub enum NullCharacterLocation {
+    Rule(Box<str>),
+    Extras,
+}
+
+impl std::fmt::Display for Diagnostic {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        struct Body<'a>(&'a Diagnostic);
+        impl std::fmt::Display for Body<'_> {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                self.0.fmt_body(f)
+            }
+        }
+        render_opt(self.source(), &Body(self)).fmt(f)
     }
 }
 
@@ -442,7 +626,26 @@ where
     };
 
     // Read the grammar file.
-    let grammar_json = load_grammar_file(&grammar_path, js_runtime)?;
+    let (grammar_json, mut native_sources) = cfg_select! {
+        feature = "qjs-rt" => {
+            if js_runtime == Some("native")
+                && grammar_path.extension().and_then(|e| e.to_str()) == Some("js")
+            {
+                let canonical = dunce::canonicalize(&grammar_path).map_err(|e| {
+                    LoadGrammarError::LoadJSGrammarFile(JSError::IO(IoError::new(
+                        e,
+                        Some(&grammar_path),
+                    )))
+                })?;
+                let native = quickjs::execute_native_runtime(&canonical)
+                    .map_err(LoadGrammarError::LoadJSGrammarFile)?;
+                (native.json, Some(native.source_context))
+            } else {
+                (load_grammar_file(&grammar_path, js_runtime)?, None)
+            }
+        }
+        _ => (load_grammar_file(&grammar_path, js_runtime)?, ()),
+    };
 
     let src_path = out_path.map_or_else(|| repo_path.join("src"), std::convert::Into::into);
     let header_path = src_path.join("tree_sitter");
@@ -456,40 +659,60 @@ where
             .map_err(|e| GenerateError::IO(IoError::new(e, Some(src_path.as_path()))))?;
     }
 
-    // If our job is only to generate `grammar.json` and not `parser.c`, stop here.
-    let input_grammar = parse_grammar(&grammar_json, diagnostics)?;
+    let diag_start = diagnostics.len();
+    #[cfg_attr(not(feature = "qjs-rt"), expect(unused_mut))]
+    let mut result = (|| -> GenerateResult<()> {
+        // If our job is only to generate `grammar.json` and not `parser.c`, stop here.
+        let input_grammar = parse_grammar(&grammar_json, diagnostics)?;
 
-    if !generate_parser {
-        let node_types_json =
-            generate_node_types_from_grammar(input_grammar, diagnostics)?.node_types_json;
+        if !generate_parser {
+            let node_types_json =
+                generate_node_types_from_grammar(input_grammar, diagnostics)?.node_types_json;
+            write_file(&src_path.join("node-types.json"), node_types_json)?;
+            return Ok(());
+        }
+
+        let semantic_version = read_grammar_version(&repo_path)?;
+
+        // Generate the parser and related files.
+        let GeneratedParser {
+            c_code,
+            node_types_json,
+        } = generate_parser_for_grammar_with_opts(
+            input_grammar,
+            abi_version,
+            semantic_version.map(|v| (v.major as u8, v.minor as u8, v.patch as u8)),
+            report_symbol_name,
+            optimizations,
+            diagnostics,
+        )?;
+
+        write_file(&src_path.join("parser.c"), c_code)?;
         write_file(&src_path.join("node-types.json"), node_types_json)?;
-        return Ok(());
+        fs::create_dir_all(&header_path)
+            .map_err(|e| GenerateError::IO(IoError::new(e, Some(header_path.as_path()))))?;
+        write_file(&header_path.join("alloc.h"), ALLOC_HEADER)?;
+        write_file(&header_path.join("array.h"), ARRAY_HEADER)?;
+        write_file(&header_path.join("parser.h"), PARSER_HEADER)?;
+
+        Ok(())
+    })();
+
+    cfg_select! {
+        feature = "qjs-rt" => {
+            if let Some(ref mut sources) = native_sources {
+                sources.enrich_diagnostics(&grammar_json, &mut diagnostics[diag_start..]);
+                if let Err(ref mut err) = result {
+                    sources.enrich_error(&grammar_json, err);
+                }
+            }
+        }
+        _ => {
+            let _ = (&mut native_sources, diag_start);
+        }
     }
 
-    let semantic_version = read_grammar_version(&repo_path)?;
-
-    // Generate the parser and related files.
-    let GeneratedParser {
-        c_code,
-        node_types_json,
-    } = generate_parser_for_grammar_with_opts(
-        input_grammar,
-        abi_version,
-        semantic_version.map(|v| (v.major as u8, v.minor as u8, v.patch as u8)),
-        report_symbol_name,
-        optimizations,
-        diagnostics,
-    )?;
-
-    write_file(&src_path.join("parser.c"), c_code)?;
-    write_file(&src_path.join("node-types.json"), node_types_json)?;
-    fs::create_dir_all(&header_path)
-        .map_err(|e| GenerateError::IO(IoError::new(e, Some(header_path.as_path()))))?;
-    write_file(&header_path.join("alloc.h"), ALLOC_HEADER)?;
-    write_file(&header_path.join("array.h"), ARRAY_HEADER)?;
-    write_file(&header_path.join("parser.h"), PARSER_HEADER)?;
-
-    Ok(())
+    result
 }
 
 pub fn generate_parser_for_grammar(
@@ -683,7 +906,7 @@ fn load_js_grammar_file(grammar_path: &Path, js_runtime: Option<&str>) -> JSResu
 
     #[cfg(feature = "qjs-rt")]
     if js_runtime == Some("native") {
-        return quickjs::execute_native_runtime(&grammar_path);
+        return quickjs::execute_native_runtime(&grammar_path).map(|native| native.json);
     }
 
     // The "file:///" prefix is incompatible with the quickjs runtime, but is required
