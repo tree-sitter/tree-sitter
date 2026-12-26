@@ -460,13 +460,6 @@ impl TerminalEntries {
         pool.get(self.symbols)
     }
 
-    pub fn iter_mut<'a>(
-        &'a mut self,
-        pool: &'a SymbolListPool,
-    ) -> impl Iterator<Item = (&'a Symbol, &'a mut ActionListId)> {
-        pool.get(self.symbols).iter().zip(&mut self.ids)
-    }
-
     #[must_use]
     pub fn contains_key(&self, pool: &SymbolListPool, symbol: Symbol) -> bool {
         self.keys(pool).binary_search(&symbol).is_ok()

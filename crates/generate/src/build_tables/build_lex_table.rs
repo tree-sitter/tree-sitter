@@ -9,7 +9,7 @@ use crate::{
     dedup::{SplitCriterion, split_state_id_groups},
     grammars::{LexicalGrammar, SyntaxGrammar},
     nfa::{CharacterSet, CharacterSetId, CharacterSetPool, NfaCursor, NfaState, NfaStateId},
-    rules::{Symbol, SymbolView, TokenSet},
+    rules::{Symbol, SymbolView, TerminalIndex, TokenSet},
     strpool::StrPool,
     tables::{AdvanceAction, LexState, LexStateId, LexTable, ParseStateId, ParseTable},
 };
@@ -47,6 +47,11 @@ pub fn build_lex_table(
     };
 
     let empty_tokens = EmptyTokens::new(lexical_grammar);
+    let incompatible_bits = build_incompatible_bits(
+        lexical_grammar.variables.len(),
+        token_conflict_map,
+        coincident_token_index,
+    );
 
     let mut parse_state_ids_by_token_set = Vec::<(TokenSet, Vec<ParseStateId>)>::new();
     // A token set that was seen before goes to the group that took it before.
@@ -80,13 +85,7 @@ pub fn build_lex_table(
 
         let group_id = if let Some(group_id) =
             parse_state_ids_by_token_set.iter_mut().position(|entry| {
-                merge_token_set(
-                    &mut entry.0,
-                    &tokens,
-                    &empty_tokens,
-                    token_conflict_map,
-                    coincident_token_index,
-                )
+                merge_token_set(&mut entry.0, &tokens, &empty_tokens, &incompatible_bits)
             }) {
             parse_state_ids_by_token_set[group_id].1.push(i as u32);
             group_id
@@ -507,35 +506,55 @@ fn contains_token(bits: &[u64], token: usize) -> bool {
         .is_some_and(|word| word & (1 << (token % 64)) != 0)
 }
 
-#[inline]
-fn check_token_conflicts(
-    i: usize,
-    set_without_terminal: &TokenSet,
+struct IncompatibleBits {
+    rows: Vec<u64>,
+    row_words: usize,
+}
+
+fn build_incompatible_bits(
+    n: usize,
     token_conflict_map: &TokenConflictMap,
     coincident_token_index: &CoincidentTokenIndex,
-) -> bool {
-    let wpr = token_conflict_map.row_words;
-    let row_start = i * wpr;
-    let set_bits = set_without_terminal.terminal_bits_words();
-
-    // Does terminal i conflict with or match-prefix any terminal in the set?
-    let conflict_row = &token_conflict_map.conflict_or_prefix_bits[row_start..row_start + wpr];
-    for (&c, &s) in conflict_row.iter().zip(set_bits) {
-        if c & s != 0 {
-            return true;
+) -> IncompatibleBits {
+    let row_words = n.div_ceil(64);
+    let mut rows = vec![0u64; n * row_words];
+    for i in 0..n {
+        let row_base = i * row_words;
+        let ti = TerminalIndex::new(i as u32);
+        for j in 0..n {
+            let incompatible = token_conflict_map.does_conflict(i, j)
+                || token_conflict_map.does_match_prefix(i, j)
+                || ((token_conflict_map.does_overlap(i, j)
+                    || token_conflict_map.does_overlap(j, i))
+                    && !coincident_token_index.contains(ti, TerminalIndex::new(j as u32)));
+            if incompatible {
+                rows[row_base + j / 64] |= 1u64 << (j % 64);
+            }
         }
     }
+    IncompatibleBits { rows, row_words }
+}
 
-    // Does terminal i overlap (in either direction) with any non-coincident terminal in the set?
-    let overlap_row = &token_conflict_map.overlap_either_bits[row_start..row_start + wpr];
-    let coincident_row = &coincident_token_index.row_bits[row_start..row_start + wpr];
-    for ((&o, &s), &c) in overlap_row.iter().zip(set_bits).zip(coincident_row) {
-        if o & s & !c != 0 {
-            return true;
-        }
+impl IncompatibleBits {
+    #[inline]
+    fn has_conflict_with(&self, i: usize, other_bits: &[u64]) -> bool {
+        let row = &self.rows[i * self.row_words..(i + 1) * self.row_words];
+        row.iter().zip(other_bits).any(|(&r, &s)| r & s != 0)
     }
 
-    false
+    fn diff_conflicts(&self, lhs: &[u64], rhs: &[u64]) -> bool {
+        for (w, &lw) in lhs.iter().enumerate() {
+            let mut diff = lw & !rhs.get(w).copied().unwrap_or(0);
+            while diff != 0 {
+                let bit = diff.trailing_zeros() as usize;
+                diff &= diff - 1;
+                if self.has_conflict_with(w * 64 + bit, rhs) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
 }
 
 /// The tokens that can match the empty string, and what decides whether they let two token sets
@@ -613,32 +632,15 @@ fn merge_token_set(
     tokens: &mut TokenSet,
     other: &TokenSet,
     empty_tokens: &EmptyTokens,
-    token_conflict_map: &TokenConflictMap,
-    coincident_token_index: &CoincidentTokenIndex,
+    incompatible_bits: &IncompatibleBits,
 ) -> bool {
     if empty_tokens.prevent_merge(tokens, other) {
         return false;
     }
 
-    if tokens
-        .terminals()
-        .map(usize::from)
-        .filter(|&index| !other.contains_terminal(index))
-        .any(|index| {
-            check_token_conflicts(index, other, token_conflict_map, coincident_token_index)
-        })
-    {
-        return false;
-    }
-
-    if other
-        .terminals()
-        .map(usize::from)
-        .filter(|&index| !tokens.contains_terminal(index))
-        .any(|index| {
-            check_token_conflicts(index, tokens, token_conflict_map, coincident_token_index)
-        })
-    {
+    let lhs = tokens.terminal_bits_words();
+    let rhs = other.terminal_bits_words();
+    if incompatible_bits.diff_conflicts(lhs, rhs) || incompatible_bits.diff_conflicts(rhs, lhs) {
         return false;
     }
 

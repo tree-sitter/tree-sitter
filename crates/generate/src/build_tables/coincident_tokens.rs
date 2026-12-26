@@ -8,85 +8,69 @@ use crate::{
 };
 
 pub struct CoincidentTokenIndex {
-    /// Word-aligned per-row bitsets, for [`contains()`](Self::contains) and intersection
-    /// checks. Row `a` spans `[a * row_words .. (a+1) * row_words]`. Bit `b` is set iff
-    /// tokens `a` and `b` are coincident in some parse state.
-    pub(crate) row_bits: Vec<u64>,
+    /// Word-aligned per-row bitsets. Row `a` spans `[a * row_words .. (a+1) * row_words]`.
+    /// Bit `b` is set iff tokens `a` and `b` are coincident in the some parse state.
+    row_bits: Vec<u64>,
     /// Rows like [`Self::row_bits`], for [`Self::all_coincident_states_have_word`] checks.
-    /// Bit `b` of row `a` is set iff tokens `a` and `b` are coincident in some parse state
-    /// where the grammar's word token is _not_ a valid lookahead. Allows for fast
-    /// answers to "do all states containing this pair also contain the word token?".
+    /// Only populated when `word_token` is a terminal.
     without_word_row_bits: Vec<u64>,
     row_words: usize,
 }
 
-impl<'a> CoincidentTokenIndex {
+impl CoincidentTokenIndex {
     #[must_use]
     pub fn new(
         table: &ParseTable,
-        lexical_grammar: &'a LexicalGrammar,
+        lexical_grammar: &LexicalGrammar,
         word_token: Option<Symbol>,
     ) -> Self {
         let n = lexical_grammar.variables.len();
         let row_words = n.div_ceil(64);
+        let word_terminal = word_token.and_then(Symbol::terminal_index).map(usize::from);
         let mut result = Self {
             row_bits: vec![0u64; n * row_words],
-            without_word_row_bits: vec![0u64; n * row_words],
+            without_word_row_bits: if word_terminal.is_some() {
+                vec![0u64; n * row_words]
+            } else {
+                Vec::new()
+            },
             row_words,
         };
-        // The terminals of the state being recorded, as a row.
         let mut state_bits = vec![0u64; row_words];
-        // Pre-collect terminal indices up front rather than continuously recomputing within the
-        // loop below.
         let mut terminal_indices = Vec::new();
-        // The index only records which terminals share some state, so a state adds nothing if a
-        // state with the same terminals was already recorded, with/without the word token.
-        let mut recorded_with_word = FxHashSet::default();
-        let mut recorded_without_word = FxHashSet::default();
+        // When `word_terminal` is a terminal or `None`, `has_word` is already a bit in
+        // `state_bits`, so a single set suffices to deduplicate terminal sets.
+        let mut recorded: FxHashSet<Vec<u64>> = FxHashSet::default();
         let mut seen_lists = vec![0_u64; table.symbol_lists.len().div_ceil(64)];
         for state in &table.states {
-            {
-                let index = state.terminal_entries.symbols().index();
-                let word = &mut seen_lists[index / 64];
-                let mask = 1 << (index % 64);
-                let was_seen = *word & mask != 0;
-                *word |= mask;
-                if was_seen {
-                    continue;
-                }
-            }
-            terminal_indices.clear();
-            terminal_indices.extend(
-                state
-                    .terminal_entries
-                    .keys(&table.symbol_lists)
-                    .iter()
-                    .filter_map(|s| match s.view() {
-                        SymbolView::Terminal(index) => Some(u32::from(index)),
-                        _ => None,
-                    }),
-            );
-            let has_word = word_token
-                .is_some_and(|w| state.terminal_entries.contains_key(&table.symbol_lists, w));
-            let recorded = if has_word {
-                &mut recorded_with_word
-            } else {
-                &mut recorded_without_word
-            };
-            if recorded.contains(terminal_indices.as_slice()) {
+            let index = state.terminal_entries.symbols().index();
+            let word = &mut seen_lists[index / 64];
+            let mask = 1 << (index % 64);
+            if *word & mask != 0 {
                 continue;
             }
-            recorded.insert(terminal_indices.clone());
-            // Every pair of the state's terminals is coincident: each terminal's row gets all
-            // of them.
+            *word |= mask;
+
+            terminal_indices.clear();
             state_bits.fill(0);
-            for &a in &terminal_indices {
-                state_bits[a as usize / 64] |= 1u64 << (a % 64);
+            for s in state.terminal_entries.keys(&table.symbol_lists) {
+                if let SymbolView::Terminal(idx) = s.view() {
+                    let idx = usize::from(idx);
+                    terminal_indices.push(idx);
+                    state_bits[idx / 64] |= 1u64 << (idx % 64);
+                }
             }
+            if recorded.contains(state_bits.as_slice()) {
+                continue;
+            }
+            recorded.insert(state_bits.clone());
+
+            let recorded_without_word =
+                word_terminal.is_some_and(|w| state_bits[w / 64] & (1u64 << (w % 64)) == 0);
             for &a in &terminal_indices {
-                let row = a as usize * row_words..(a as usize + 1) * row_words;
+                let row = a * row_words..(a + 1) * row_words;
                 Self::add_to_row(&mut result.row_bits[row.clone()], &state_bits);
-                if !has_word {
+                if recorded_without_word {
                     Self::add_to_row(&mut result.without_word_row_bits[row], &state_bits);
                 }
             }
@@ -96,6 +80,7 @@ impl<'a> CoincidentTokenIndex {
 
     #[must_use]
     pub fn all_coincident_states_have_word(&self, a: TerminalIndex, b: TerminalIndex) -> bool {
+        debug_assert_ne!(self.without_word_row_bits, [] as [u64; 0]);
         !self.has_bit(&self.without_word_row_bits, a, b)
     }
 

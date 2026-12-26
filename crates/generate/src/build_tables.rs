@@ -12,7 +12,6 @@ pub use build_lex_table::LARGE_CHARACTER_RANGE_COUNT;
 use build_parse_table::BuildTableResult;
 pub use build_parse_table::{AmbiguousExtraError, ConflictError, ParseTableBuilderError};
 use log::{debug, info};
-use rustc_hash::FxHashMap;
 
 use self::{
     build_lex_table::build_lex_table,
@@ -25,9 +24,11 @@ use self::{
 };
 use crate::{
     Diagnostic, OptLevel,
+    bitvec::{BitVec, SetBitsIter},
     grammars::{InlinedProductionMap, LexicalGrammar, SyntaxGrammar},
     nfa::{CharacterSet, CharacterSetPool, NfaCursor},
     node_types::VariableInfo,
+    nonmax::NonMaxU32,
     rules::{AliasMap, Symbol, SymbolView, TerminalIndex, TokenSet},
     strpool::StrPool,
     tables::{ActionListId, LexTable, ParseAction, ParseTable},
@@ -140,7 +141,7 @@ pub fn build_tables(
         report_symbol_name.is_some(),
         diagnostics,
     )?;
-    let token_conflict_map = TokenConflictMap::new(lexical_grammar, following_tokens);
+    let token_conflict_map = TokenConflictMap::new(lexical_grammar, &following_tokens);
     let coincident_token_index =
         CoincidentTokenIndex::new(&parse_table, lexical_grammar, syntax_grammar.word_token);
     let keywords = identify_keywords(
@@ -392,33 +393,41 @@ fn populate_used_symbols(
 }
 
 fn populate_external_lex_states(parse_table: &mut ParseTable, syntax_grammar: &SyntaxGrammar) {
-    let mut external_tokens_by_corresponding_internal_token = FxHashMap::default();
+    // Ensure that external lex state 0 represents the absence of any
+    // valid external tokens.
+    parse_table.external_lex_states.push(TokenSet::new());
+    if syntax_grammar.external_tokens.is_empty() {
+        return;
+    }
+
+    let mut external_by_internal: Vec<Option<Symbol>> = Vec::new();
     for (i, external_token) in syntax_grammar.external_tokens.iter().enumerate() {
         if let Some(SymbolView::Terminal(index)) = external_token
             .corresponding_internal_token
             .map(Symbol::view)
         {
-            external_tokens_by_corresponding_internal_token.insert(index, i);
+            let idx = usize::from(index);
+            if idx >= external_by_internal.len() {
+                external_by_internal.resize(idx + 1, None);
+            }
+            external_by_internal[idx] = Some(Symbol::external(i));
         }
     }
 
-    // Ensure that external lex state 0 represents the absence of any
-    // external tokens.
-    parse_table.external_lex_states.push(TokenSet::new());
-
-    for i in 0..parse_table.states.len() {
+    let mut state_id_by_list: Vec<Option<NonMaxU32>> = vec![None; parse_table.symbol_lists.len()];
+    for state in &mut parse_table.states {
+        let list_index = state.terminal_entries.symbols().index();
+        if let Some(cached) = state_id_by_list[list_index] {
+            state.external_lex_state_id = cached.get();
+            continue;
+        }
         let mut external_tokens = TokenSet::new();
-        for token in parse_table.states[i]
-            .terminal_entries
-            .keys(&parse_table.symbol_lists)
-        {
+        for token in state.terminal_entries.keys(&parse_table.symbol_lists) {
             match token.view() {
                 SymbolView::External(_) => external_tokens.insert(*token),
                 SymbolView::Terminal(token_index) => {
-                    if let Some(index) =
-                        external_tokens_by_corresponding_internal_token.get(&token_index)
-                    {
-                        external_tokens.insert(Symbol::external(*index));
+                    if let Some(&Some(ext)) = external_by_internal.get(usize::from(token_index)) {
+                        external_tokens.insert(ext);
                     }
                 }
                 SymbolView::End | SymbolView::EndOfNonTerminalExtra => {}
@@ -426,7 +435,7 @@ fn populate_external_lex_states(parse_table: &mut ParseTable, syntax_grammar: &S
             }
         }
 
-        parse_table.states[i].external_lex_state_id = parse_table
+        let id = parse_table
             .external_lex_states
             .iter()
             .position(|tokens| *tokens == external_tokens)
@@ -434,6 +443,8 @@ fn populate_external_lex_states(parse_table: &mut ParseTable, syntax_grammar: &S
                 parse_table.external_lex_states.push(external_tokens);
                 parse_table.external_lex_states.len() - 1
             }) as u32;
+        state_id_by_list[list_index] = NonMaxU32::new(id);
+        state.external_lex_state_id = id;
     }
 }
 
@@ -582,27 +593,47 @@ fn mark_fragile_tokens(
 
     let mut valid_terminals = vec![0u64; row_words];
     let symbol_lists = &parse_table.symbol_lists;
+    // Cache fragile positions per distinct `SymbolListId`.
+    let mut fragile_by_list: Vec<Option<BitVec>> = vec![None; symbol_lists.len()];
     for state in &mut parse_table.states {
-        valid_terminals.fill(0);
-        for token in state.terminal_entries.keys(symbol_lists) {
-            if let SymbolView::Terminal(index) = token.view() {
-                let index = usize::from(index);
-                valid_terminals[index / 64] |= 1 << (index % 64);
-            }
-        }
-        for (token, id) in state.terminal_entries.iter_mut(symbol_lists) {
-            if let SymbolView::Terminal(index) = token.view() {
-                // Some lex state keeps separators before such a token as its content, and others
-                // skip them. So the token may not start where lexing it here would.
-                if tokens_lexed_with_separators.contains_terminal(usize::from(index)) {
-                    id.set_reusable(false);
-                    continue;
-                }
-                let row = &overlapping_tokens[usize::from(index) * row_words..][..row_words];
-                if row.iter().zip(&valid_terminals).any(|(o, v)| o & v != 0) {
-                    id.set_reusable(false);
+        let list_index = state.terminal_entries.symbols().index();
+        let fragile = fragile_by_list[list_index].get_or_insert_with(|| {
+            let keys = state.terminal_entries.keys(symbol_lists);
+            valid_terminals.fill(0);
+            for token in keys {
+                if let SymbolView::Terminal(index) = token.view() {
+                    let index = usize::from(index);
+                    valid_terminals[index / 64] |= 1 << (index % 64);
                 }
             }
+            let mut bits = BitVec::with_capacity(keys.len());
+            for (pos, token) in keys.iter().enumerate() {
+                let is_fragile = match token.view() {
+                    SymbolView::Terminal(index) => {
+                        let idx = usize::from(index);
+                        // Some lex state keeps separators before such a token as its content,
+                        // and others skip them. So the token may not start where lexing it here
+                        // would.
+                        tokens_lexed_with_separators.contains_terminal(idx)
+                            || overlapping_tokens[idx * row_words..][..row_words]
+                                .iter()
+                                .zip(&valid_terminals)
+                                .any(|(o, v)| o & v != 0)
+                    }
+                    SymbolView::External(_)
+                    | SymbolView::End
+                    | SymbolView::EndOfNonTerminalExtra => false,
+                    SymbolView::NonTerminal(_) => unreachable!(),
+                };
+                if is_fragile {
+                    bits.set(pos, true);
+                }
+            }
+            bits
+        });
+        let ids = state.terminal_entries.ids_mut();
+        for pos in SetBitsIter::new(fragile.as_slice()) {
+            ids[pos].set_reusable(false);
         }
     }
 }
