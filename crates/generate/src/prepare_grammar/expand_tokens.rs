@@ -217,21 +217,10 @@ fn build_separator(pool: &mut RulePool, separator_roots: &[RuleId]) -> RuleId {
     if separator_roots.is_empty() {
         return blank;
     }
-    let mut elements = Vec::with_capacity(separator_roots.len() + 1);
-    let mut stack = Vec::with_capacity(separator_roots.len() + 1);
-    stack.push(blank);
-    stack.extend(separator_roots.iter().rev().copied());
-    while let Some(id) = stack.pop() {
-        if let Rule::Choice(range) = pool.node(id) {
-            let base = stack.len();
-            stack.extend_from_slice(pool.child_slice(range));
-            stack[base..].reverse();
-        } else if !elements.iter().any(|&e| pool.subtree_eq(e, id)) {
-            elements.push(id);
-        }
-    }
-    let range = pool.push_children(&elements);
-    let choice = pool.push_node(Rule::Choice(range));
+    let mut roots = Vec::with_capacity(separator_roots.len() + 1);
+    roots.extend_from_slice(separator_roots);
+    roots.push(blank);
+    let choice = pool.choice(&roots);
     pool.push_node(Rule::Repeat(choice))
 }
 
@@ -346,12 +335,7 @@ impl NfaBuilder {
                         alternative_state_ids.push(next_state_id);
                     }
                 }
-                alternative_state_ids.sort_unstable();
-                alternative_state_ids.dedup();
-                alternative_state_ids.retain(|i| *i != self.nfa.last_state_id());
-                for alternative_state_id in alternative_state_ids {
-                    self.push_split(alternative_state_id);
-                }
+                self.finish_alternatives(alternative_state_ids);
                 Ok(did_expand)
             }
             Rule::Seq(range) => {
@@ -364,21 +348,9 @@ impl NfaBuilder {
                 }
                 Ok(result)
             }
-            Rule::Repeat(rule) => {
-                self.nfa.states.push(NfaState::Accept {
-                    variable_index: 0,
-                    precedence: 0,
-                }); // Placeholder for split
-                let split_state_id = self.nfa.last_state_id();
-                if self.expand_rule(pool, rule, split_state_id)? {
-                    self.nfa.states[split_state_id.index()] =
-                        NfaState::Split(self.nfa.last_state_id(), next_state_id);
-                    Ok(true)
-                } else {
-                    self.nfa.states.pop();
-                    Ok(false)
-                }
-            }
+            Rule::Repeat(rule) => self.expand_one_or_more_with(next_state_id, |builder, next| {
+                builder.expand_rule(pool, rule, next)
+            }),
             Rule::Metadata { params, rule } => {
                 let has_precedence =
                     if let Precedence::Integer(precedence) = pool.params(params).precedence {
@@ -506,14 +478,39 @@ impl NfaBuilder {
                         alternative_state_ids.push(next_state_id);
                     }
                 }
-                alternative_state_ids.sort_unstable();
-                alternative_state_ids.dedup();
-                alternative_state_ids.retain(|i| *i != self.nfa.last_state_id());
-                for alternative_state_id in alternative_state_ids {
-                    self.push_split(alternative_state_id);
-                }
+                self.finish_alternatives(alternative_state_ids);
                 Ok(true)
             }
+        }
+    }
+
+    fn finish_alternatives(&mut self, mut alternative_state_ids: Vec<NfaStateId>) {
+        alternative_state_ids.sort_unstable();
+        alternative_state_ids.dedup();
+        let last_state_id = self.nfa.last_state_id();
+        alternative_state_ids.retain(|&id| id != last_state_id);
+        for alternative_state_id in alternative_state_ids {
+            self.push_split(alternative_state_id);
+        }
+    }
+
+    fn expand_one_or_more_with<E>(
+        &mut self,
+        next_state_id: NfaStateId,
+        expand: impl FnOnce(&mut Self, NfaStateId) -> Result<bool, E>,
+    ) -> Result<bool, E> {
+        self.nfa.states.push(NfaState::Accept {
+            variable_index: 0,
+            precedence: 0,
+        }); // Placeholder for split
+        let split_state_id = self.nfa.last_state_id();
+        if expand(self, split_state_id)? {
+            self.nfa.states[split_state_id.index()] =
+                NfaState::Split(self.nfa.last_state_id(), next_state_id);
+            Ok(true)
+        } else {
+            self.nfa.states.pop();
+            Ok(false)
         }
     }
 
@@ -522,19 +519,9 @@ impl NfaBuilder {
         hir: &Hir,
         next_state_id: NfaStateId,
     ) -> ExpandRegexResult<bool> {
-        self.nfa.states.push(NfaState::Accept {
-            variable_index: 0,
-            precedence: 0,
-        }); // Placeholder for split
-        let split_state_id = self.nfa.last_state_id();
-        if self.expand_regex(hir, split_state_id)? {
-            self.nfa.states[split_state_id.index()] =
-                NfaState::Split(self.nfa.last_state_id(), next_state_id);
-            Ok(true)
-        } else {
-            self.nfa.states.pop();
-            Ok(false)
-        }
+        self.expand_one_or_more_with(next_state_id, |builder, next| {
+            builder.expand_regex(hir, next)
+        })
     }
 
     fn expand_zero_or_one(

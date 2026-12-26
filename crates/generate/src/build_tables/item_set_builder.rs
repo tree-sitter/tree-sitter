@@ -230,14 +230,18 @@ enum EofNullable {
 
 /// By non-terminal index, where each non-terminal can match nothing.
 fn eof_nullable_non_terminals(syntax_grammar: &SyntaxGrammar) -> Vec<EofNullable> {
+    let mut is_inlined = vec![false; syntax_grammar.variables.len()];
+    for symbol in &syntax_grammar.variables_to_inline {
+        if let SymbolView::NonTerminal(index) = symbol.view() {
+            is_inlined[usize::from(index)] = true;
+        }
+    }
     let mut result = vec![EofNullable::No; syntax_grammar.variables.len()];
     let mut changed = true;
     while changed {
         changed = false;
         for i in 0..result.len() {
-            let inlined = syntax_grammar
-                .variables_to_inline
-                .contains(&Symbol::non_terminal(i));
+            let inlined = is_inlined[i];
             for prod_id in syntax_grammar.variable_prod_ids(i) {
                 let production = syntax_grammar.production(prod_id);
                 let nullable = if !steps_are_eof_nullable(&result, production.steps) {
@@ -557,8 +561,10 @@ impl<'a> ParseItemSetBuilder<'a> {
         let n_terminals = lexical_grammar.variables.len();
         let n_externals = syntax_grammar.external_tokens.len();
 
-        for i in 0..n_terminals {
-            let symbol = Symbol::terminal(i);
+        for symbol in (0..n_terminals)
+            .map(Symbol::terminal)
+            .chain((0..n_externals).map(Symbol::external))
+        {
             let mut set = TokenSet::with_capacity(n_terminals, n_externals);
             set.insert(symbol);
             result.first_sets.insert(symbol, set.clone());
@@ -568,79 +574,58 @@ impl<'a> ParseItemSetBuilder<'a> {
                 .insert(symbol, ReservedWordSetId::default());
         }
 
-        for i in 0..n_externals {
-            let symbol = Symbol::external(i);
-            let mut set = TokenSet::with_capacity(n_terminals, n_externals);
-            set.insert(symbol);
-            result.first_sets.insert(symbol, set.clone());
-            result.last_sets.insert(symbol, set);
-            result
-                .reserved_first_sets
-                .insert(symbol, ReservedWordSetId::default());
-        }
-
-        // The FIRST set of a non-terminal `i` is the union of the FIRST sets
-        // of all the symbols that appear at the beginnings of i's productions. Some
-        // of these symbols may themselves be non-terminals, so this is a recursive
-        // definition.
-        //
+        // The FIRST (and LAST) set of a non-terminal `i` is the union of the sets
+        // of all the symbols that appear at the beginning (or end) of i's productions.
         // Rather than computing these sets using recursion, we use an explicit stack
         // called `symbols_to_process`.
         let mut symbols_to_process = Vec::new();
         let mut processed_non_terminals = FxHashSet::<NonTerminalIndex>::default();
+        let mut populate_edge_set = |root_index: NonTerminalIndex,
+                                     target_set: &mut TokenSet,
+                                     mut reserved: Option<&mut ReservedWordSetId>,
+                                     select_step: fn(
+            &[ProductionStep],
+        ) -> Option<&ProductionStep>| {
+            processed_non_terminals.clear();
+            symbols_to_process.clear();
+            symbols_to_process.push(root_index);
+            while let Some(index) = symbols_to_process.pop() {
+                for prod_id in syntax_grammar.variable_prod_ids(usize::from(index)) {
+                    if let Some(step) = select_step(syntax_grammar.production(prod_id).steps) {
+                        let symbol = step.symbol();
+                        match symbol.view() {
+                            SymbolView::Terminal(_) | SymbolView::External(_) => {
+                                target_set.insert(symbol);
+                            }
+                            SymbolView::NonTerminal(index) => {
+                                if processed_non_terminals.insert(index) {
+                                    symbols_to_process.push(index);
+                                }
+                            }
+                            SymbolView::End | SymbolView::EndOfNonTerminalExtra => unreachable!(),
+                        }
+                        if let Some(reserved_set) = reserved.as_deref_mut() {
+                            *reserved_set =
+                                (*reserved_set).max(ReservedWordSetId(u32::from(step.reserved)));
+                        }
+                    }
+                }
+            }
+        };
         for i in 0..syntax_grammar.variables.len() {
             let root_index = NonTerminalIndex::new(i as u32);
             let symbol = Symbol::non_terminal(i);
             let first_set = result.first_sets.entry(symbol).or_default();
             let reserved_first_set = result.reserved_first_sets.entry(symbol).or_default();
+            populate_edge_set(
+                root_index,
+                first_set,
+                Some(reserved_first_set),
+                <[ProductionStep]>::first,
+            );
 
-            processed_non_terminals.clear();
-            symbols_to_process.clear();
-            symbols_to_process.push(root_index);
-            while let Some(index) = symbols_to_process.pop() {
-                for prod_id in syntax_grammar.variable_prod_ids(usize::from(index)) {
-                    if let Some(step) = syntax_grammar.production(prod_id).steps.first() {
-                        let symbol = step.symbol();
-                        match symbol.view() {
-                            SymbolView::Terminal(_) | SymbolView::External(_) => {
-                                first_set.insert(symbol);
-                            }
-                            SymbolView::NonTerminal(index) => {
-                                if processed_non_terminals.insert(index) {
-                                    symbols_to_process.push(index);
-                                }
-                            }
-                            SymbolView::End | SymbolView::EndOfNonTerminalExtra => unreachable!(),
-                        }
-                        *reserved_first_set =
-                            (*reserved_first_set).max(ReservedWordSetId(u32::from(step.reserved)));
-                    }
-                }
-            }
-
-            // The LAST set is defined in a similar way to the FIRST set.
             let last_set = result.last_sets.entry(symbol).or_default();
-            processed_non_terminals.clear();
-            symbols_to_process.clear();
-            symbols_to_process.push(root_index);
-            while let Some(index) = symbols_to_process.pop() {
-                for prod_id in syntax_grammar.variable_prod_ids(usize::from(index)) {
-                    if let Some(step) = syntax_grammar.production(prod_id).steps.last() {
-                        let symbol = step.symbol();
-                        match symbol.view() {
-                            SymbolView::Terminal(_) | SymbolView::External(_) => {
-                                last_set.insert(symbol);
-                            }
-                            SymbolView::NonTerminal(index) => {
-                                if processed_non_terminals.insert(index) {
-                                    symbols_to_process.push(index);
-                                }
-                            }
-                            SymbolView::End | SymbolView::EndOfNonTerminalExtra => unreachable!(),
-                        }
-                    }
-                }
-            }
+            populate_edge_set(root_index, last_set, None, <[ProductionStep]>::last);
         }
 
         // Intern each FIRST set so closure propagation can union by id.
