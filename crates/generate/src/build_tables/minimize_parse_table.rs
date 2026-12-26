@@ -1170,28 +1170,42 @@ impl Minimizer<'_> {
                     )
                 });
 
+                let nonterminal_entries = &state.nonterminal_entries;
+                let unit_target = |target: ParseStateId| -> Option<ParseStateId> {
+                    let symbol = unit_reduction_symbols_by_state.get(&target)?;
+                    match nonterminal_entries.get(*symbol) {
+                        Some(GotoAction::Goto(new_target)) if *new_target != target => {
+                            Some(*new_target)
+                        }
+                        _ => None,
+                    }
+                };
+
                 for id in state.terminal_entries.ids_mut() {
-                    let mut actions = ActionList::from_slice(action_lists.get(*id));
-                    let mut changed = false;
+                    let current_actions = action_lists.get(*id);
+                    if !current_actions.iter().any(|action| {
+                        matches!(
+                            action,
+                            ParseAction::Shift { state, .. } if unit_target(*state).is_some()
+                        )
+                    }) {
+                        continue;
+                    }
+
+                    // A Shift onto a unit-reduction state (one whose only action reduces a
+                    // single `symbol`) can skip it. Shift then reduce then goto is equivalent
+                    // to shifting straight to the goto target for `symbol` in this case.
+                    let mut actions = ActionList::from_slice(current_actions);
                     for action in &mut *actions {
-                        // A Shift onto a unit-reduction state (one whose only action reduces a
-                        // single `symbol`) can skip it. Shift then reduce then goto is equivalent
-                        // to shifting straight to the the goto target for `symbol` in this case.
                         if let ParseAction::Shift { state: target, .. } = action
-                            && let Some(symbol) = unit_reduction_symbols_by_state.get(target)
-                            && let Some(GotoAction::Goto(new_target)) =
-                                state.nonterminal_entries.get(*symbol)
-                            && *new_target != *target
+                            && let Some(new_target) = unit_target(*target)
                         {
-                            *target = *new_target;
-                            changed = true;
+                            *target = new_target;
                             done = false;
                         }
                     }
-                    if changed {
-                        let index = action_lists.intern(&mut action_list_ids, &actions);
-                        *id = ActionListId::new(index, id.reusable());
-                    }
+                    let index = action_lists.intern(&mut action_list_ids, &actions);
+                    *id = ActionListId::new(index, id.reusable());
                 }
             }
         }
@@ -1278,19 +1292,17 @@ impl Minimizer<'_> {
                 removed_predecessor_count += 1;
             }
         }
-        let mut state_id = 0;
         let mut original_state_id = 0;
-        while state_id < self.parse_table.states.len() {
-            if state_usage_map[original_state_id] {
-                self.parse_table.states[state_id].update_nonterminal_references(
-                    |other_state_id, _| state_replacement_map[other_state_id as usize],
-                );
-                state_id += 1;
-            } else {
-                self.parse_table.states.remove(state_id);
-            }
+        self.parse_table.states.retain_mut(|state| {
+            let used = state_usage_map[original_state_id];
             original_state_id += 1;
-        }
+            if used {
+                state.update_nonterminal_references(|other_state_id, _| {
+                    state_replacement_map[other_state_id as usize]
+                });
+            }
+            used
+        });
         self.parse_table
             .remap_terminal_references(|state_id| state_replacement_map[state_id as usize]);
     }
