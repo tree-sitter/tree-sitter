@@ -57,8 +57,9 @@ impl TokenConflictMap {
         // The NFA's pool can't be changed here, and the sets this analysis creates aren't needed
         // once the map is built. So they go into a copy of the pool, in which the NFA's ids stay
         // valid, and which is dropped at the end.
-        let char_sets = &mut grammar.nfa.char_sets.clone();
-        let starting_chars = get_starting_chars(&mut cursor, grammar, char_sets);
+        let char_sets = grammar.nfa.char_sets.clone();
+        let (starting_chars, completes_at_start) =
+            get_starting_chars(&mut cursor, grammar, &char_sets);
         let following_chars = get_following_chars(&starting_chars, &following_tokens);
 
         // Pre-compute O(1) lookup: NFA state ID->owning variable index.
@@ -71,21 +72,25 @@ impl TokenConflictMap {
 
         let n = grammar.variables.len();
         let mut status_matrix = vec![TokenConflictStatus::empty(); n * n];
-        for i in 0..grammar.variables.len() {
+        let mut analyzer = ConflictAnalyzer {
+            cursor,
+            grammar,
+            char_sets,
+            starting_chars: &starting_chars,
+            completes_at_start: &completes_at_start,
+            following_chars: &following_chars,
+            nfa_state_to_var,
+            visited_state_sets: FxHashSet::default(),
+            state_set_queue: Vec::with_capacity(4),
+        };
+        for i in 0..n {
             for j in 0..i {
-                let status = compute_conflict_status(
-                    &mut cursor,
-                    grammar,
-                    char_sets,
-                    &following_chars,
-                    &nfa_state_to_var,
-                    i,
-                    j,
-                );
+                let status = analyzer.compute_status(i, j);
                 status_matrix[matrix_index(n, i, j)] = status.0;
                 status_matrix[matrix_index(n, j, i)] = status.1;
             }
         }
+        drop(analyzer);
 
         // Precompute per-row bitsets for vectorized check_token_conflicts.
         let row_words = n.div_ceil(64);
@@ -309,17 +314,19 @@ fn get_starting_chars(
     cursor: &mut NfaCursor,
     grammar: &LexicalGrammar,
     char_sets: &CharacterSetPool,
-) -> Vec<CharacterSet> {
+) -> (Vec<CharacterSet>, Vec<bool>) {
     let mut result = Vec::with_capacity(grammar.variables.len());
+    let mut completes_at_start = Vec::with_capacity(grammar.variables.len());
     for variable in &grammar.variables {
         cursor.reset(vec![variable.start_state]);
+        completes_at_start.push(cursor.completions().next().is_some());
         let mut all_chars = CharacterSet::empty();
         for (chars, _) in cursor.transition_chars() {
             all_chars = all_chars.add(char_sets.get(chars));
         }
         result.push(all_chars);
     }
-    result
+    (result, completes_at_start)
 }
 
 fn get_following_chars(
@@ -356,164 +363,195 @@ fn hash_state_set(states: &[NfaStateId]) -> u64 {
     h.finish()
 }
 
-fn compute_conflict_status(
-    cursor: &mut NfaCursor,
-    grammar: &LexicalGrammar,
-    char_sets: &mut CharacterSetPool,
-    following_chars: &[CharacterSet],
-    nfa_state_to_var: &[usize],
-    i: usize,
-    j: usize,
-) -> (TokenConflictStatus, TokenConflictStatus) {
-    let mut visited_state_sets = FxHashSet::<u64>::default();
-    let mut state_set_queue = Vec::with_capacity(4);
-    state_set_queue.push(vec![
-        grammar.variables[i].start_state,
-        grammar.variables[j].start_state,
-    ]);
-    let mut result = (TokenConflictStatus::empty(), TokenConflictStatus::empty());
+struct ConflictAnalyzer<'a> {
+    cursor: NfaCursor<'a>,
+    grammar: &'a LexicalGrammar,
+    char_sets: CharacterSetPool,
+    starting_chars: &'a [CharacterSet],
+    completes_at_start: &'a [bool],
+    following_chars: &'a [CharacterSet],
+    nfa_state_to_var: Vec<usize>,
+    visited_state_sets: FxHashSet<u64>,
+    state_set_queue: Vec<Vec<NfaStateId>>,
+}
 
-    while let Some(state_set) = state_set_queue.pop() {
-        // If only one of the two tokens could possibly match from this state, then
-        // there is no reason to analyze any of its successors. Just record the fact
-        // that the token matches a string that the other token does not match.
-        let first_live_variable_index = nfa_state_to_var[state_set[0].index()];
-        if state_set
-            .iter()
-            .all(|&s| nfa_state_to_var[s.index()] == first_live_variable_index)
+impl ConflictAnalyzer<'_> {
+    fn compute_status(&mut self, i: usize, j: usize) -> (TokenConflictStatus, TokenConflictStatus) {
+        if !self.completes_at_start[i]
+            && !self.completes_at_start[j]
+            && !self.starting_chars[i].does_intersect(&self.starting_chars[j])
         {
-            if first_live_variable_index == i {
-                result
-                    .0
-                    .insert(TokenConflictStatus::MATCHES_DIFFERENT_STRING);
+            let s0 = if self.starting_chars[i].is_empty() {
+                TokenConflictStatus::empty()
             } else {
-                result
-                    .1
-                    .insert(TokenConflictStatus::MATCHES_DIFFERENT_STRING);
-            }
-            continue;
+                TokenConflictStatus::MATCHES_DIFFERENT_STRING
+            };
+            let s1 = if self.starting_chars[j].is_empty() {
+                TokenConflictStatus::empty()
+            } else {
+                TokenConflictStatus::MATCHES_DIFFERENT_STRING
+            };
+            return (s0, s1);
         }
 
-        // Don't pursue states where there's no potential for conflict.
-        cursor.reset(state_set);
+        self.visited_state_sets.clear();
+        self.state_set_queue.clear();
+        self.state_set_queue.push(vec![
+            self.grammar.variables[i].start_state,
+            self.grammar.variables[j].start_state,
+        ]);
+        let mut result = (TokenConflictStatus::empty(), TokenConflictStatus::empty());
 
-        // Compute lazily: most BFS states have no completions, so
-        // `within_separator` is never needed in those iterations.
-        let mut within_separator: Option<bool> = None;
-
-        // Examine each possible completed token in this state.
-        let mut completion = None;
-        for (id, precedence) in cursor.completions() {
-            let sep = *within_separator
-                .get_or_insert_with(|| cursor.transition_chars().any(|(_, sep)| sep));
-            if sep {
-                if id == i {
-                    result.0.insert(TokenConflictStatus::DOES_MATCH_SEPARATORS);
+        while let Some(state_set) = self.state_set_queue.pop() {
+            // If only one of the two tokens could possibly match from this state, then
+            // there is no reason to analyze any of its successors. Just record the fact
+            // that the token matches a string that the other token does not match.
+            let first_live_variable_index = self.nfa_state_to_var[state_set[0].index()];
+            if state_set
+                .iter()
+                .all(|&s| self.nfa_state_to_var[s.index()] == first_live_variable_index)
+            {
+                if first_live_variable_index == i {
+                    result
+                        .0
+                        .insert(TokenConflictStatus::MATCHES_DIFFERENT_STRING);
                 } else {
-                    result.1.insert(TokenConflictStatus::DOES_MATCH_SEPARATORS);
+                    result
+                        .1
+                        .insert(TokenConflictStatus::MATCHES_DIFFERENT_STRING);
                 }
+                continue;
             }
 
-            // If the other token has already completed, then this is
-            // a same-string conflict.
-            if let Some((prev_id, prev_precedence)) = completion {
-                if id == prev_id {
-                    continue;
+            // Don't pursue states where there's no potential for conflict.
+            self.cursor.reset(state_set);
+
+            // Compute lazily: most BFS states have no completions, so
+            // `within_separator` is never needed in those iterations.
+            let mut within_separator: Option<bool> = None;
+
+            // Examine each possible completed token in this state.
+            let mut completion = None;
+            for (id, precedence) in self.cursor.completions() {
+                let sep = *within_separator
+                    .get_or_insert_with(|| self.cursor.transition_chars().any(|(_, sep)| sep));
+                if sep {
+                    if id == i {
+                        result.0.insert(TokenConflictStatus::DOES_MATCH_SEPARATORS);
+                    } else {
+                        result.1.insert(TokenConflictStatus::DOES_MATCH_SEPARATORS);
+                    }
                 }
 
-                // Determine which of the two tokens is preferred.
-                let preferred_id;
-                if TokenConflictMap::prefer_token(
-                    grammar,
-                    (prev_precedence, prev_id),
-                    (precedence, id),
-                ) {
-                    preferred_id = prev_id;
-                } else {
-                    preferred_id = id;
-                    completion = Some((id, precedence));
-                }
-
-                if preferred_id == i {
-                    result.0.insert(TokenConflictStatus::MATCHES_SAME_STRING);
-                } else {
-                    result.1.insert(TokenConflictStatus::MATCHES_SAME_STRING);
-                }
-            } else {
-                completion = Some((id, precedence));
-            }
-        }
-
-        // Examine each possible transition from this state to detect substring conflicts.
-        for transition in cursor.transitions(char_sets) {
-            let mut can_advance = true;
-
-            // If there is already a completed token in this state, then determine
-            // if the next state can also match the completed token. If so, then
-            // this is *not* a conflict.
-            if let Some((completed_id, completed_precedence)) = completion {
-                let mut advanced_id = None;
-                let mut successor_contains_completed_id = false;
-                let mut prev_var = None;
-                for &state_id in &transition.states {
-                    let var_id = nfa_state_to_var[state_id.index()];
-                    if prev_var == Some(var_id) {
+                // If the other token has already completed, then this is
+                // a same-string conflict.
+                if let Some((prev_id, prev_precedence)) = completion {
+                    if id == prev_id {
                         continue;
                     }
-                    prev_var = Some(var_id);
-                    if var_id == completed_id {
-                        successor_contains_completed_id = true;
-                        break;
-                    }
-                    advanced_id = Some(var_id);
-                }
 
-                // Determine which action is preferred: matching the already complete
-                // token, or continuing on to try and match the other longer token.
-                if let (Some(advanced_id), false) = (advanced_id, successor_contains_completed_id) {
-                    if TokenConflictMap::prefer_transition(
-                        grammar,
-                        &transition,
-                        completed_id,
-                        completed_precedence,
-                        within_separator.unwrap_or(false),
+                    // Determine which of the two tokens is preferred.
+                    let preferred_id;
+                    if TokenConflictMap::prefer_token(
+                        self.grammar,
+                        (prev_precedence, prev_id),
+                        (precedence, id),
                     ) {
-                        can_advance = true;
-                        if advanced_id == i {
-                            result
-                                .0
-                                .insert(TokenConflictStatus::DOES_MATCH_CONTINUATION);
-                            if char_sets
-                                .get(transition.characters)
-                                .does_intersect(&following_chars[j])
-                            {
-                                result.0.insert(TokenConflictStatus::DOES_MATCH_VALID_CONT);
-                            }
-                        } else {
-                            result
-                                .1
-                                .insert(TokenConflictStatus::DOES_MATCH_CONTINUATION);
-                            if char_sets
-                                .get(transition.characters)
-                                .does_intersect(&following_chars[i])
-                            {
-                                result.1.insert(TokenConflictStatus::DOES_MATCH_VALID_CONT);
-                            }
-                        }
-                    } else if completed_id == i {
-                        result.0.insert(TokenConflictStatus::MATCHES_PREFIX);
+                        preferred_id = prev_id;
                     } else {
-                        result.1.insert(TokenConflictStatus::MATCHES_PREFIX);
+                        preferred_id = id;
+                        completion = Some((id, precedence));
                     }
+
+                    if preferred_id == i {
+                        result.0.insert(TokenConflictStatus::MATCHES_SAME_STRING);
+                    } else {
+                        result.1.insert(TokenConflictStatus::MATCHES_SAME_STRING);
+                    }
+                } else {
+                    completion = Some((id, precedence));
                 }
             }
 
-            if can_advance && visited_state_sets.insert(hash_state_set(&transition.states)) {
-                state_set_queue.push(transition.states);
+            // Examine each possible transition from this state to detect substring conflicts.
+            for transition in self.cursor.transitions(&mut self.char_sets) {
+                let mut can_advance = true;
+
+                // If there is already a completed token in this state, then determine
+                // if the next state can also match the completed token. If so, then
+                // this is *not* a conflict.
+                if let Some((completed_id, completed_precedence)) = completion {
+                    let mut advanced_id = None;
+                    let mut successor_contains_completed_id = false;
+                    let mut prev_var = None;
+                    for &state_id in &transition.states {
+                        let var_id = self.nfa_state_to_var[state_id.index()];
+                        if prev_var == Some(var_id) {
+                            continue;
+                        }
+                        prev_var = Some(var_id);
+                        if var_id == completed_id {
+                            successor_contains_completed_id = true;
+                            break;
+                        }
+                        advanced_id = Some(var_id);
+                    }
+
+                    // Determine which action is preferred: matching the already complete
+                    // token, or continuing on to try and match the other longer token.
+                    if let (Some(advanced_id), false) =
+                        (advanced_id, successor_contains_completed_id)
+                    {
+                        if TokenConflictMap::prefer_transition(
+                            self.grammar,
+                            &transition,
+                            completed_id,
+                            completed_precedence,
+                            within_separator.unwrap_or(false),
+                        ) {
+                            can_advance = true;
+                            if advanced_id == i {
+                                result
+                                    .0
+                                    .insert(TokenConflictStatus::DOES_MATCH_CONTINUATION);
+                                if self
+                                    .char_sets
+                                    .get(transition.characters)
+                                    .does_intersect(&self.following_chars[j])
+                                {
+                                    result.0.insert(TokenConflictStatus::DOES_MATCH_VALID_CONT);
+                                }
+                            } else {
+                                result
+                                    .1
+                                    .insert(TokenConflictStatus::DOES_MATCH_CONTINUATION);
+                                if self
+                                    .char_sets
+                                    .get(transition.characters)
+                                    .does_intersect(&self.following_chars[i])
+                                {
+                                    result.1.insert(TokenConflictStatus::DOES_MATCH_VALID_CONT);
+                                }
+                            }
+                        } else if completed_id == i {
+                            result.0.insert(TokenConflictStatus::MATCHES_PREFIX);
+                        } else {
+                            result.1.insert(TokenConflictStatus::MATCHES_PREFIX);
+                        }
+                    }
+                }
+
+                if can_advance
+                    && self
+                        .visited_state_sets
+                        .insert(hash_state_set(&transition.states))
+                {
+                    self.state_set_queue.push(transition.states);
+                }
             }
         }
+        result
     }
-    result
 }
 
 #[cfg(test)]
