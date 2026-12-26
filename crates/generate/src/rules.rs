@@ -754,7 +754,7 @@ impl Ord for TokenSet {
 
 impl TokenSet {
     #[must_use]
-    pub const fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             terminal_bits: BitVec::new(),
             external_bits: BitVec::new(),
@@ -818,7 +818,7 @@ impl TokenSet {
     /// Raw u64 word slice backing the terminal bitset.
     #[inline]
     #[must_use]
-    pub const fn terminal_bits_words(&self) -> &[u64] {
+    pub fn terminal_bits_words(&self) -> &[u64] {
         self.terminal_bits.as_slice()
     }
 
@@ -866,9 +866,6 @@ impl TokenSet {
         };
         if other_index < vec.len() && vec[other_index] {
             vec.set(other_index, false);
-            while vec.last() == Some(false) {
-                vec.pop();
-            }
             return true;
         }
         false

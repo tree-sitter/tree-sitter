@@ -369,7 +369,7 @@ struct EmptyMatches<'a> {
 }
 
 impl<'a> EmptyMatches<'a> {
-    const fn new(lexical_grammar: &'a LexicalGrammar, productions: &'a ProductionStore) -> Self {
+    fn new(lexical_grammar: &'a LexicalGrammar, productions: &'a ProductionStore) -> Self {
         Self {
             lexical_grammar,
             productions,
@@ -405,7 +405,7 @@ impl<'a> EmptyMatches<'a> {
     /// A rule that's still being checked counts as not matching, which cuts cycles. If it
     /// turns out to match, answers found while it was open are dropped and rechecked.
     fn rule(&mut self, index: usize) -> bool {
-        if self.checked_rules.len() == 0 {
+        if self.checked_rules.is_empty() {
             let rules = self.productions.var_prods.len();
             self.checked_rules.resize(rules, false);
             self.empty_rules.resize(rules, false);
