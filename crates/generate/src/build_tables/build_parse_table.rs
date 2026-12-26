@@ -3,10 +3,11 @@ use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     hash::{Hash as _, Hasher as _},
     num::NonZeroU32,
+    ops::Range,
 };
 
 use hashbrown::{HashTable, hash_table};
-use rustc_hash::{FxHashMap, FxHashSet, FxHasher};
+use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet, FxHasher};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -23,7 +24,7 @@ use crate::{
     node_types::VariableInfo,
     nonmax::NonMaxU32,
     rules::{Associativity, NonTerminalIndex, Precedence, Symbol, SymbolView, TokenSet},
-    strpool::StrPool,
+    strpool::{StrId, StrPool},
     tables::{
         ActionList, ActionListId, ActionListInterner, ActionListPool, CoreId, FieldLocation,
         GotoAction, NonterminalEntries, ParseAction, ParseState, ParseStateId, ParseTable,
@@ -574,6 +575,306 @@ struct ParseStateQueueEntry<'a> {
     preceding_symbols: SymbolSequence,
 }
 
+#[derive(Clone, Copy)]
+struct PrecedenceOccurrence {
+    list: u32,
+    rank: u32,
+}
+
+/// Precomputed index over `SyntaxGrammar::precedence_orderings` mapping each
+/// named precedence (`PrecedenceEntry::Name`) and each non-terminal matching a
+/// `PrecedenceEntry::Symbol` to its sorted `(list, rank)` occurrences.
+struct PrecedenceIndex {
+    entries: Vec<PrecedenceOccurrence>,
+    by_name: FxHashMap<StrId, Range<u32>>,
+    by_symbol: Vec<Range<u32>>,
+}
+
+impl PrecedenceIndex {
+    fn new(grammar: &SyntaxGrammar) -> Self {
+        if grammar.precedence_orderings.is_empty() {
+            return Self {
+                entries: Vec::new(),
+                by_name: FxHashMap::default(),
+                by_symbol: Vec::new(),
+            };
+        }
+
+        let mut name_lists: FxHashMap<StrId, Vec<PrecedenceOccurrence>> = FxHashMap::default();
+        let mut sym_name_lists: FxHashMap<StrId, Vec<PrecedenceOccurrence>> = FxHashMap::default();
+        for (list_idx, list) in grammar.precedence_orderings.iter().enumerate() {
+            let list_idx = list_idx as u32;
+            for (rank, entry) in list.iter().enumerate() {
+                let occ = PrecedenceOccurrence {
+                    list: list_idx,
+                    rank: rank as u32,
+                };
+                match *entry {
+                    PrecedenceEntry::Name(n) => name_lists.entry(n).or_default().push(occ),
+                    PrecedenceEntry::Symbol(n) => sym_name_lists.entry(n).or_default().push(occ),
+                }
+            }
+        }
+
+        let mut entries = Vec::new();
+        let mut by_name = FxHashMap::with_capacity_and_hasher(name_lists.len(), FxBuildHasher);
+        for (name, list) in name_lists {
+            let start = entries.len() as u32;
+            entries.extend_from_slice(&list);
+            by_name.insert(name, start..entries.len() as u32);
+        }
+
+        let mut sym_name_ranges =
+            FxHashMap::with_capacity_and_hasher(sym_name_lists.len(), FxBuildHasher);
+        for (name, list) in sym_name_lists {
+            let start = entries.len() as u32;
+            entries.extend_from_slice(&list);
+            sym_name_ranges.insert(name, start..entries.len() as u32);
+        }
+
+        let by_symbol = grammar
+            .variables
+            .iter()
+            .map(|v| sym_name_ranges.get(&v.name).cloned().unwrap_or(0..0))
+            .collect();
+
+        Self {
+            entries,
+            by_name,
+            by_symbol,
+        }
+    }
+
+    #[inline]
+    fn name_entries(&self, name: StrId) -> &[PrecedenceOccurrence] {
+        match self.by_name.get(&name) {
+            Some(range) => &self.entries[range.start as usize..range.end as usize],
+            None => &[],
+        }
+    }
+
+    #[inline]
+    fn symbol_entries(&self, index: NonTerminalIndex) -> &[PrecedenceOccurrence] {
+        let range = &self.by_symbol[usize::from(index)];
+        &self.entries[range.start as usize..range.end as usize]
+    }
+
+    #[inline]
+    fn slice_has_list(entries: &[PrecedenceOccurrence], list_idx: u32) -> bool {
+        entries.iter().any(|occ| occ.list == list_idx)
+    }
+
+    fn compare_in_list(
+        grammar: &SyntaxGrammar,
+        list: &[PrecedenceEntry],
+        left: Precedence,
+        left_symbol: Option<Symbol>,
+        right: Precedence,
+        right_symbols: &[Symbol],
+    ) -> Option<Ordering> {
+        let precedence_entry_matches =
+            |entry: &PrecedenceEntry, precedence: Precedence, symbols: &[Symbol]| -> bool {
+                match entry {
+                    PrecedenceEntry::Name(n) => {
+                        if let Precedence::Name(p) = precedence {
+                            *n == p
+                        } else {
+                            false
+                        }
+                    }
+                    PrecedenceEntry::Symbol(n) => symbols.iter().any(|s| match s.view() {
+                        SymbolView::NonTerminal(index) => {
+                            &grammar.variables[usize::from(index)].name == n
+                        }
+                        _ => false,
+                    }),
+                }
+            };
+
+        let mut saw_left = false;
+        let mut saw_right = false;
+        for entry in list {
+            let matches_left = precedence_entry_matches(entry, left, left_symbol.as_slice());
+            let matches_right = precedence_entry_matches(entry, right, right_symbols);
+            if matches_left {
+                saw_left = true;
+                if saw_right {
+                    return Some(Ordering::Less);
+                }
+            } else if matches_right {
+                saw_right = true;
+                if saw_left {
+                    return Some(Ordering::Greater);
+                }
+            }
+        }
+        None
+    }
+
+    #[inline]
+    fn compare(
+        &self,
+        grammar: &SyntaxGrammar,
+        left: Precedence,
+        left_symbol: Option<Symbol>,
+        right: Precedence,
+        right_symbols: &[Symbol],
+    ) -> Ordering {
+        match (left, right) {
+            // Integer precedences can be compared to other integer precedences,
+            // and to the default precedence, which is zero.
+            (Precedence::Integer(l), Precedence::Integer(r)) if l != 0 || r != 0 => {
+                return l.cmp(&r);
+            }
+            (Precedence::Integer(l), Precedence::None) if l != 0 => return l.cmp(&0),
+            (Precedence::None, Precedence::Integer(r)) if r != 0 => return 0.cmp(&r),
+            _ => {}
+        }
+
+        if self.entries.is_empty() {
+            return Ordering::Equal;
+        }
+
+        self.compare_named(grammar, left, left_symbol, right, right_symbols)
+    }
+
+    #[inline(never)]
+    fn compare_named(
+        &self,
+        grammar: &SyntaxGrammar,
+        left: Precedence,
+        left_symbol: Option<Symbol>,
+        right: Precedence,
+        right_symbols: &[Symbol],
+    ) -> Ordering {
+        let left_name = match left {
+            Precedence::Name(n) => self.name_entries(n),
+            _ => &[],
+        };
+        let left_sym = left_symbol
+            .and_then(Symbol::non_terminal_index)
+            .map_or(&[][..], |idx| self.symbol_entries(idx));
+        if left_name.is_empty() && left_sym.is_empty() {
+            return Ordering::Equal;
+        }
+
+        let right_name = match right {
+            Precedence::Name(n) => self.name_entries(n),
+            _ => &[],
+        };
+
+        // Fast path: each side comes from a single entry slice (no multi-symbol or mixed match).
+        if right_symbols.len() <= 1 {
+            let right_sym = right_symbols
+                .first()
+                .and_then(|s| s.non_terminal_index())
+                .map_or(&[][..], |idx| self.symbol_entries(idx));
+            if right_name.is_empty() && right_sym.is_empty() {
+                return Ordering::Equal;
+            }
+            if (left_name.is_empty() || left_sym.is_empty())
+                && (right_name.is_empty() || right_sym.is_empty())
+            {
+                let la = if left_name.is_empty() {
+                    left_sym
+                } else {
+                    left_name
+                };
+                let ra = if right_name.is_empty() {
+                    right_sym
+                } else {
+                    right_name
+                };
+                let (mut i, mut j) = (0, 0);
+                while i < la.len() && j < ra.len() {
+                    let l = la[i];
+                    let r = ra[j];
+                    match l.list.cmp(&r.list) {
+                        Ordering::Less => i += 1,
+                        Ordering::Greater => j += 1,
+                        Ordering::Equal => {
+                            let l_multi = la.get(i + 1).is_some_and(|next| next.list == l.list);
+                            let r_multi = ra.get(j + 1).is_some_and(|next| next.list == r.list);
+                            if !l_multi && !r_multi {
+                                if l.rank != r.rank {
+                                    return r.rank.cmp(&l.rank);
+                                }
+                                i += 1;
+                                j += 1;
+                            } else {
+                                if let Some(ord) = Self::compare_in_list(
+                                    grammar,
+                                    &grammar.precedence_orderings[l.list as usize],
+                                    left,
+                                    left_symbol,
+                                    right,
+                                    right_symbols,
+                                ) {
+                                    return ord;
+                                }
+                                while i < la.len() && la[i].list == l.list {
+                                    i += 1;
+                                }
+                                while j < ra.len() && ra[j].list == r.list {
+                                    j += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+                return Ordering::Equal;
+            }
+        }
+
+        // General path: walk distinct list indices present on the left in ascending order,
+        // evaluating only lists also touched on the right.
+        let right_has_list = |list_idx: u32| -> bool {
+            Self::slice_has_list(right_name, list_idx)
+                || right_symbols.iter().any(|s| {
+                    s.non_terminal_index()
+                        .is_some_and(|idx| Self::slice_has_list(self.symbol_entries(idx), list_idx))
+                })
+        };
+
+        let (mut i, mut j) = (0, 0);
+        let mut last_checked = None;
+        while i < left_name.len() || j < left_sym.len() {
+            let list_idx = match (left_name.get(i), left_sym.get(j)) {
+                (Some(a), Some(b)) if a.list <= b.list => {
+                    i += 1;
+                    a.list
+                }
+                (_, Some(b)) => {
+                    j += 1;
+                    b.list
+                }
+                (Some(a), None) => {
+                    i += 1;
+                    a.list
+                }
+                (None, None) => break,
+            };
+            if last_checked == Some(list_idx) {
+                continue;
+            }
+            last_checked = Some(list_idx);
+            if right_has_list(list_idx)
+                && let Some(ord) = Self::compare_in_list(
+                    grammar,
+                    &grammar.precedence_orderings[list_idx as usize],
+                    left,
+                    left_symbol,
+                    right,
+                    right_symbols,
+                )
+            {
+                return ord;
+            }
+        }
+        Ordering::Equal
+    }
+}
+
 struct ParseTableBuilder<'a> {
     item_set_builder: ParseItemSetBuilder<'a>,
     syntax_grammar: &'a SyntaxGrammar,
@@ -611,6 +912,8 @@ struct ParseTableBuilder<'a> {
     /// Scratch for `add_actions`: The reductions on each lookahead of the state currently being
     /// built.
     reduction_infos: ReductionInfos,
+    /// Precomputed index over `syntax_grammar.precedence_orderings`.
+    precedence_index: PrecedenceIndex,
 }
 
 pub type BuildTableResult<T> = Result<T, ParseTableBuilderError>;
@@ -840,6 +1143,7 @@ impl<'a> ParseTableBuilder<'a> {
             expansion_cache_offsets: Vec::new(),
             exclusive_successors: Vec::new(),
             reduction_infos: ReductionInfos::new(symbol_indexer),
+            precedence_index: PrecedenceIndex::new(syntax_grammar),
         }
     }
 
@@ -1128,7 +1432,7 @@ impl<'a> ParseTableBuilder<'a> {
                         reduction_info.clear();
                         table_entry.actions.push(action);
                     } else {
-                        match Self::compare_precedence(
+                        match self.precedence_index.compare(
                             self.syntax_grammar,
                             precedence,
                             symbol,
@@ -1501,7 +1805,7 @@ impl<'a> ParseTableBuilder<'a> {
             let mut shift_is_equal = false;
             let mut shift_is_more = false;
             for p in shift_precedence {
-                match Self::compare_precedence(
+                match self.precedence_index.compare(
                     self.syntax_grammar,
                     p.0,
                     Some(p.1),
@@ -1726,68 +2030,6 @@ impl<'a> ParseTableBuilder<'a> {
         self.actual_conflicts.insert(actual_conflict);
 
         Err(conflict_error)?
-    }
-
-    fn compare_precedence(
-        grammar: &SyntaxGrammar,
-        left: Precedence,
-        left_symbol: Option<Symbol>,
-        right: Precedence,
-        right_symbols: &[Symbol],
-    ) -> Ordering {
-        let precedence_entry_matches =
-            |entry: &PrecedenceEntry, precedence: Precedence, symbols: &[Symbol]| -> bool {
-                match entry {
-                    PrecedenceEntry::Name(n) => {
-                        if let Precedence::Name(p) = precedence {
-                            *n == p
-                        } else {
-                            false
-                        }
-                    }
-                    PrecedenceEntry::Symbol(n) => symbols.iter().any(|s| match s.view() {
-                        SymbolView::NonTerminal(index) => {
-                            &grammar.variables[usize::from(index)].name == n
-                        }
-                        _ => false,
-                    }),
-                }
-            };
-
-        match (left, right) {
-            // Integer precedences can be compared to other integer precedences,
-            // and to the default precedence, which is zero.
-            (Precedence::Integer(l), Precedence::Integer(r)) if l != 0 || r != 0 => l.cmp(&r),
-            (Precedence::Integer(l), Precedence::None) if l != 0 => l.cmp(&0),
-            (Precedence::None, Precedence::Integer(r)) if r != 0 => 0.cmp(&r),
-
-            // Named precedences can be compared to other named precedences.
-            _ => grammar
-                .precedence_orderings
-                .iter()
-                .find_map(|list| {
-                    let mut saw_left = false;
-                    let mut saw_right = false;
-                    for entry in list {
-                        let matches_left =
-                            precedence_entry_matches(entry, left, left_symbol.as_slice());
-                        let matches_right = precedence_entry_matches(entry, right, right_symbols);
-                        if matches_left {
-                            saw_left = true;
-                            if saw_right {
-                                return Some(Ordering::Less);
-                            }
-                        } else if matches_right {
-                            saw_right = true;
-                            if saw_left {
-                                return Some(Ordering::Greater);
-                            }
-                        }
-                    }
-                    None
-                })
-                .unwrap_or(Ordering::Equal),
-        }
     }
 
     fn get_production_id(&mut self, item: &ParseItem) -> ProductionInfoId {
