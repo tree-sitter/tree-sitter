@@ -20,7 +20,8 @@ use super::{
     rules::{Alias, AliasMap, Symbol, SymbolType, SymbolView, TokenSet},
     strpool::{StrId, StrPool},
     tables::{
-        AdvanceAction, FieldLocation, LexState, LexTable, ParseAction, ParseStateId, ParseTable,
+        AdvanceAction, FieldLocation, LexState, LexTable, ParseAction, ParseState, ParseStateId,
+        ParseTable,
     },
 };
 use crate::tables::{ActionListId, ActionListPool};
@@ -98,7 +99,6 @@ struct Generator {
     syntax_grammar: SyntaxGrammar,
     lexical_grammar: LexicalGrammar,
     default_aliases: AliasMap,
-    symbol_order: FxHashMap<Symbol, usize>,
     symbol_ids: FxHashMap<Symbol, String>,
     alias_ids: FxHashMap<Alias, String>,
     unique_aliases: Vec<Alias>,
@@ -457,11 +457,9 @@ impl Generator {
     fn add_symbol_enum(&mut self) {
         add_line!(self, "enum ts_symbol_identifiers {{");
         indent!(self);
-        self.symbol_order.insert(Symbol::End, 0);
         let mut i = 1;
         for symbol in &self.parse_table.symbols {
             if *symbol != Symbol::End {
-                self.symbol_order.insert(*symbol, i);
                 add_line!(self, "{} = {i},", self.symbol_ids[symbol]);
                 i += 1;
             }
@@ -1342,6 +1340,53 @@ impl Generator {
         add_line!(self, "");
     }
 
+    /// Collects `state`'s terminal entries into `out` in generated symbol order
+    /// (`EndOfNonTerminalExtra`, `End`, `word_token` if terminal, other terminals, externals).
+    ///
+    /// `state.terminal_entries` is already sorted by `Symbol` (`External`, `End`,
+    /// `EndOfNonTerminalExtra`, `Terminal`), so reordering is a single linear pass.
+    fn collect_terminal_entries_in_symbol_order(
+        &self,
+        state: &ParseState,
+        out: &mut Vec<(Symbol, ActionListId)>,
+    ) {
+        out.clear();
+        let keys = state.terminal_entries.keys(&self.parse_table.symbol_lists);
+        let ids = state.terminal_entries.ids();
+        let ext_end = keys.partition_point(|s| s.kind() == SymbolType::External);
+        let term_start =
+            ext_end + keys[ext_end..].partition_point(|s| s.kind() != SymbolType::Terminal);
+        debug_assert!(keys[ext_end..term_start].iter().all(|s| matches!(
+            s.kind(),
+            SymbolType::End | SymbolType::EndOfNonTerminalExtra
+        )));
+        let word_token = self
+            .syntax_grammar
+            .word_token
+            .filter(|s| s.kind() == SymbolType::Terminal);
+
+        // `EndOfNonTerminalExtra` sorts before `End` (absent from `parse_table.symbols`).
+        for idx in (ext_end..term_start).rev() {
+            out.push((keys[idx], ids[idx]));
+        }
+        if let Some(word) = word_token
+            && let Ok(rel) = keys[term_start..].binary_search(&word)
+        {
+            let word_idx = term_start + rel;
+            out.push((keys[word_idx], ids[word_idx]));
+            for idx in (term_start..word_idx).chain((word_idx + 1)..keys.len()) {
+                out.push((keys[idx], ids[idx]));
+            }
+        } else {
+            for idx in term_start..keys.len() {
+                out.push((keys[idx], ids[idx]));
+            }
+        }
+        for idx in 0..ext_end {
+            out.push((keys[idx], ids[idx]));
+        }
+    }
+
     fn add_parse_table(&mut self) -> RenderResult<()> {
         let mut parse_table_entries = FxHashMap::default();
         let mut next_parse_action_list_index = 0u32;
@@ -1373,10 +1418,7 @@ impl Generator {
             add_line!(self, "[STATE({i})] = {{");
             indent!(self);
 
-            // Emit terminals in generated symbol order.
-            terminal_entries.clear();
-            terminal_entries.extend(state.terminal_entries.iter(&self.parse_table.symbol_lists));
-            terminal_entries.sort_unstable_by_key(|e| self.symbol_order.get(e.0));
+            self.collect_terminal_entries_in_symbol_order(state, &mut terminal_entries);
 
             for (symbol, action) in state.nonterminal_entries.iter() {
                 add_line!(
@@ -1389,7 +1431,7 @@ impl Generator {
 
             for (symbol, id) in &terminal_entries {
                 let entry_id = Self::get_parse_action_list_id(
-                    **id,
+                    *id,
                     &self.parse_table.action_lists,
                     &mut parse_table_entries,
                     &mut next_parse_action_list_index,
@@ -1463,17 +1505,14 @@ impl Generator {
 
                 symbols_by_value.clear();
 
-                terminal_entries.clear();
-                terminal_entries
-                    .extend(state.terminal_entries.iter(&self.parse_table.symbol_lists));
-                terminal_entries.sort_unstable_by_key(|e| self.symbol_order.get(e.0));
+                self.collect_terminal_entries_in_symbol_order(state, &mut terminal_entries);
 
                 // In a given parse state, many lookahead symbols have the same actions.
                 // So in the "small state" representation, group symbols by their action
                 // in order to avoid repeating the action.
                 for (symbol, entry) in &terminal_entries {
                     let entry_id = Self::get_parse_action_list_id(
-                        **entry,
+                        *entry,
                         &self.parse_table.action_lists,
                         &mut parse_table_entries,
                         &mut next_parse_action_list_index,
@@ -1481,7 +1520,7 @@ impl Generator {
                     symbols_by_value
                         .entry((entry_id, SymbolType::Terminal))
                         .or_default()
-                        .push(**symbol);
+                        .push(*symbol);
                 }
                 for (symbol, action) in state.nonterminal_entries.iter() {
                     let target_state = action.target_state(state_id);

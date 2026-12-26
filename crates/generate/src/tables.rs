@@ -460,13 +460,6 @@ impl TerminalEntries {
         pool.get(self.symbols)
     }
 
-    pub fn iter<'a>(
-        &'a self,
-        pool: &'a SymbolListPool,
-    ) -> impl Iterator<Item = (&'a Symbol, &'a ActionListId)> {
-        self.keys(pool).iter().zip(&self.ids)
-    }
-
     pub fn iter_mut<'a>(
         &'a mut self,
         pool: &'a SymbolListPool,
