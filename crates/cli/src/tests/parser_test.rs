@@ -1,5 +1,7 @@
 use std::{
+    mem::transmute_copy,
     ops::ControlFlow,
+    slice,
     sync::{
         atomic::{AtomicUsize, Ordering},
         mpsc,
@@ -9,7 +11,8 @@ use std::{
 };
 
 use tree_sitter::{
-    Decode, IncludedRangesError, InputEdit, LogType, ParseOptions, ParseState, Parser, Point, Range,
+    Decode, IncludedRangesError, InputEdit, LogType, ParseOptions, ParseState, Parser, Point,
+    Range, ffi,
 };
 use tree_sitter_generate::{
     ExtractTokensError, GenerateError, PrepareGrammarError, load_grammar_file,
@@ -2063,6 +2066,99 @@ fn test_parsing_error_in_invalid_included_ranges() {
         }])
         .unwrap_err();
     assert_eq!(error, IncludedRangesError(0));
+}
+
+#[test]
+fn test_parsing_with_aliased_included_ranges() {
+    let language = get_language("javascript");
+    let source = "/*0*/a;/*1*/b;/*2*/c;/*3*/d;";
+    let make_range = |start: usize, end: usize| Range {
+        start_byte: start,
+        end_byte: end,
+        start_point: Point::new(0, start),
+        end_point: Point::new(0, end),
+    };
+    let all_ranges = [
+        make_range(5, 7),
+        make_range(12, 14),
+        make_range(19, 21),
+        make_range(26, 28),
+    ];
+    let raw_ranges: Vec<ffi::TSRange> = all_ranges.iter().copied().map(Into::into).collect();
+
+    unsafe {
+        let parser = ffi::ts_parser_new();
+        // `Language` is `#[repr(transparent)]` over `*const ffi::TSLanguage`.
+        let raw_language: *const ffi::TSLanguage = transmute_copy(&language);
+        assert!(ffi::ts_parser_set_language(parser, raw_language));
+        assert!(ffi::ts_parser_set_included_ranges(
+            parser,
+            raw_ranges.as_ptr(),
+            raw_ranges.len() as u32,
+        ));
+
+        let check_ranges_and_parse = |expected: &[Range]| {
+            let mut count = 0;
+            let ptr = ffi::ts_parser_included_ranges(parser, &raw mut count);
+            let actual: Vec<Range> = slice::from_raw_parts(ptr, count as usize)
+                .iter()
+                .copied()
+                .map(Into::into)
+                .collect();
+            assert_eq!(actual, expected);
+
+            let tree = ffi::ts_parser_parse_string(
+                parser,
+                std::ptr::null(),
+                source.as_ptr().cast(),
+                source.len() as u32,
+            );
+            assert!(!tree.is_null());
+            let root = ffi::ts_tree_root_node(tree);
+            assert_eq!(ffi::ts_node_named_child_count(root), expected.len() as u32);
+            for (i, range) in expected.iter().enumerate() {
+                let child = ffi::ts_node_named_child(root, i as u32);
+                assert_eq!(ffi::ts_node_start_byte(child) as usize, range.start_byte);
+                assert_eq!(ffi::ts_node_end_byte(child) as usize, range.end_byte);
+                assert_eq!(
+                    Point::from(ffi::ts_node_start_point(child)),
+                    range.start_point
+                );
+            }
+            ffi::ts_tree_delete(tree);
+        };
+
+        // Exact self-alias (`ranges == self->included_ranges`, same count).
+        let mut count = 0;
+        let ranges = ffi::ts_parser_included_ranges(parser, &raw mut count);
+        assert!(ffi::ts_parser_set_included_ranges(parser, ranges, count));
+        check_ranges_and_parse(&all_ranges);
+
+        // Shifted shrinking subslice (`ranges + 1`, drops the first range).
+        let ranges = ffi::ts_parser_included_ranges(parser, &raw mut count);
+        assert!(ffi::ts_parser_set_included_ranges(
+            parser,
+            ranges.add(1),
+            count - 1,
+        ));
+        check_ranges_and_parse(&all_ranges[1..]);
+
+        // Prefix shrinking subslice (`ranges`, drops the last range).
+        let ranges = ffi::ts_parser_included_ranges(parser, &raw mut count);
+        assert!(ffi::ts_parser_set_included_ranges(
+            parser,
+            ranges,
+            count - 1,
+        ));
+        check_ranges_and_parse(&all_ranges[1..3]);
+
+        // Single-element shifted subslice (`ranges + 1`, count 1).
+        let ranges = ffi::ts_parser_included_ranges(parser, &raw mut count);
+        assert!(ffi::ts_parser_set_included_ranges(parser, ranges.add(1), 1));
+        check_ranges_and_parse(&all_ranges[2..3]);
+
+        ffi::ts_parser_delete(parser);
+    }
 }
 
 #[test]
