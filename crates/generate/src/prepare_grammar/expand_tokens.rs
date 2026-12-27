@@ -601,8 +601,8 @@ mod tests {
     };
 
     fn simulate_nfa<'a>(grammar: &'a LexicalGrammar, s: &'a str) -> Option<(usize, &'a str)> {
-        let start_states = grammar.variables.iter().map(|v| v.start_state).collect();
-        let mut cursor = NfaCursor::new(&grammar.nfa, start_states);
+        let start_states: Vec<_> = grammar.variables.iter().map(|v| v.start_state).collect();
+        let mut cursor = NfaCursor::new(&grammar.nfa, &start_states);
         let mut char_sets = grammar.nfa.char_sets.clone();
 
         let mut result = None;
@@ -623,7 +623,7 @@ mod tests {
             }) = cursor.transitions(&mut char_sets).into_iter().find(|t| {
                 char_sets.get(t.characters).contains(c) && t.precedence >= result_precedence
             }) {
-                cursor.reset(states);
+                cursor.reset(&states);
                 end_char += c.len_utf8();
                 if is_separator {
                     start_char = end_char;

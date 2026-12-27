@@ -38,7 +38,7 @@ impl TokenConflictMap {
     /// them in a matrix.
     #[must_use]
     pub fn new(grammar: &LexicalGrammar, following_tokens: &[TokenSet]) -> Self {
-        let mut cursor = NfaCursor::new(&grammar.nfa, Vec::new());
+        let mut cursor = NfaCursor::new(&grammar.nfa, &[]);
         // The NFA's pool can't be changed here, and the sets this analysis creates aren't needed
         // once the map is built. So they go into a copy of the pool, in which the NFA's ids stay
         // valid, and which is dropped at the end.
@@ -211,7 +211,7 @@ impl std::fmt::Debug for TokenConflictMapDisplay<'_> {
         writeln!(f, "TokenConflictMap {{")?;
 
         let syntax_grammar = SyntaxGrammar::default();
-        let mut cursor = NfaCursor::new(&self.1.nfa, Vec::new());
+        let mut cursor = NfaCursor::new(&self.1.nfa, &[]);
         let (starting_chars, _) = get_starting_chars(&mut cursor, self.1, &self.1.nfa.char_sets);
         let following_chars = get_following_chars(&starting_chars, self.2);
 
@@ -278,7 +278,7 @@ fn get_starting_chars(
     let mut result = Vec::with_capacity(grammar.variables.len());
     let mut completes_at_start = Vec::with_capacity(grammar.variables.len());
     for variable in &grammar.variables {
-        cursor.reset(vec![variable.start_state]);
+        cursor.reset(&[variable.start_state]);
         completes_at_start.push(cursor.completions().next().is_some());
         let mut all_chars = CharacterSet::empty();
         for (chars, _) in cursor.transition_chars() {
@@ -384,7 +384,7 @@ impl ConflictAnalyzer<'_> {
             }
 
             // Don't pursue states where there's no potential for conflict.
-            self.cursor.reset(state_set);
+            self.cursor.reset(&state_set);
 
             // Compute lazily: most BFS states have no completions, so
             // `within_separator` is never needed in those iterations.
@@ -543,7 +543,7 @@ mod tests {
         ];
         let grammar = expand_tokens(&mut pool, &vars, &[], &mut Vec::new()).unwrap();
 
-        let mut cursor = NfaCursor::new(&grammar.nfa, Vec::new());
+        let mut cursor = NfaCursor::new(&grammar.nfa, &[]);
         let (starting_chars, _) = get_starting_chars(&mut cursor, &grammar, &grammar.nfa.char_sets);
         assert_eq!(
             starting_chars[0],

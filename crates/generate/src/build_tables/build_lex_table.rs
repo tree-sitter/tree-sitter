@@ -214,7 +214,7 @@ impl<'a> LexTableBuilder<'a> {
         Self {
             lexical_grammar,
             char_sets,
-            cursor: NfaCursor::new(&lexical_grammar.nfa, vec![]),
+            cursor: NfaCursor::new(&lexical_grammar.nfa, &[]),
             table: LexTable::default(),
             next_state_id: 0,
             nfa_states_pool: Vec::new(),
@@ -283,7 +283,7 @@ impl<'a> LexTableBuilder<'a> {
                         }
                     }
                 }
-                let only_separators = separators.difference(content);
+                let only_separators = separators.difference(&content);
                 if !only_separators.is_empty() {
                     separator_only_chars.push((token, only_separators));
                 }
@@ -355,7 +355,7 @@ impl<'a> LexTableBuilder<'a> {
     }
 
     fn add_state_for_tokens(&mut self, tokens: &TokenSet, str_pool: &StrPool) -> LexStateId {
-        let nfa_states = tokens
+        let nfa_states: Vec<_> = tokens
             .iter()
             .filter_map(|token| match token.view() {
                 SymbolView::Terminal(index) => {
@@ -369,7 +369,7 @@ impl<'a> LexTableBuilder<'a> {
                 }
             })
             .collect();
-        let (state_id, is_new) = self.add_state(nfa_states);
+        let (state_id, is_new) = self.add_state(&nfa_states);
 
         if is_new {
             debug!(
@@ -399,7 +399,7 @@ impl<'a> LexTableBuilder<'a> {
         state_id
     }
 
-    fn add_state(&mut self, nfa_states: Vec<NfaStateId>) -> (LexStateId, bool) {
+    fn add_state(&mut self, nfa_states: &[NfaStateId]) -> (LexStateId, bool) {
         self.cursor.reset(nfa_states);
         let nfa_states = &self.cursor.state_ids;
         let pool = &self.nfa_states_pool;
@@ -488,7 +488,7 @@ impl<'a> LexTableBuilder<'a> {
                     next_nfa_states.pop();
                 }
             }
-            let (next_state_id, _) = self.add_state(next_nfa_states);
+            let (next_state_id, _) = self.add_state(&next_nfa_states);
             self.table.states[state_id as usize].advance_actions.push((
                 transition.characters,
                 AdvanceAction {

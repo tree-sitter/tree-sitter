@@ -1,4 +1,5 @@
 use std::{
+    borrow::Cow,
     cmp,
     collections::{BTreeMap, BTreeSet},
     fmt::Write,
@@ -15,7 +16,7 @@ use super::{
     LANGUAGE_VERSION,
     build_tables::Tables,
     grammars::{LexicalGrammar, SyntaxGrammar, VariableType},
-    nfa::{CharacterSet, CharacterSetPool},
+    nfa::{CharacterSet, CharacterSetPool, CharacterSlice},
     node_types::ChildType,
     rules::{Alias, AliasMap, Symbol, SymbolType, SymbolView, TokenSet},
     strpool::{StrId, StrPool},
@@ -981,10 +982,12 @@ impl Generator {
                 // Prefer the last candidate on ties. Searching backwards lets
                 // us stop as soon as a match needs no additional checks.
                 for (ix, (_, set)) in self.large_character_sets.iter().enumerate().rev() {
-                    chars_copy.assign(&simplified_chars);
-                    large_set.assign(set);
-                    let intersection = chars_copy.remove_intersection(&mut large_set);
-                    if !intersection.is_empty() {
+                    if *simplified_chars == **set {
+                        best_large_char_set =
+                            Some((ix, CharacterSet::empty(), CharacterSet::empty()));
+                        break;
+                    }
+                    if simplified_chars.symmetric_split(set, &mut chars_copy, &mut large_set) {
                         let additions = chars_copy.simplify_ignoring(&ruled_out_chars);
                         let removals = large_set.simplify_ignoring(&ruled_out_chars);
                         let total_range_count = additions.range_count() + removals.range_count();
@@ -1000,7 +1003,8 @@ impl Generator {
                                 continue;
                             }
                         }
-                        best_large_char_set = Some((ix, additions, removals));
+                        best_large_char_set =
+                            Some((ix, additions.into_owned(), removals.into_owned()));
                         if total_range_count == 0 {
                             break;
                         }
@@ -1016,7 +1020,7 @@ impl Generator {
             let mut asserted_chars = simplified_chars;
             let mut negated_chars = CharacterSet::empty();
             if let Some((char_set_ix, additions, removals)) = best_large_char_set {
-                asserted_chars = additions;
+                asserted_chars = Cow::Owned(additions);
                 negated_chars = removals;
                 large_char_set_ix = Some(char_set_ix);
             }
@@ -1071,7 +1075,7 @@ impl Generator {
                     // A null character in the set matches a null byte, but not the end of input,
                     // where the lookahead is also 0. Without one, the negation excludes both.
                     let check_eof = asserted_chars.contains('\0');
-                    let excluded = asserted_chars.negate();
+                    let excluded = asserted_chars.into_owned().negate();
                     if excluded.is_empty() {
                         // Every character, so only the end of input is ruled out.
                         add!(self, "!eof");
@@ -1107,7 +1111,7 @@ impl Generator {
 
     fn add_character_range_conditions(
         &mut self,
-        characters: &CharacterSet,
+        characters: &CharacterSlice,
         is_included: bool,
         line_break: &str,
     ) {

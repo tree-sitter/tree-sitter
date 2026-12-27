@@ -464,7 +464,7 @@ fn identify_keywords(
             unreachable!()
         }
     };
-    let mut cursor = NfaCursor::new(&lexical_grammar.nfa, Vec::new());
+    let mut cursor = NfaCursor::new(&lexical_grammar.nfa, &[]);
     let mut reached = Vec::new();
     let word_token_skips_separators = lexical_grammar.can_skip_separators(
         lexical_grammar.variables[word_token_index].start_state,
@@ -478,7 +478,7 @@ fn identify_keywords(
         .iter()
         .enumerate()
         .filter_map(|(i, variable)| {
-            cursor.reset(vec![variable.start_state]);
+            cursor.reset(&[variable.start_state]);
             if all_chars_are_alphabetical(&cursor, &lexical_grammar.nfa.char_sets)
                 && token_conflict_map.does_match_same_string(i, word_token_index)
                 && !token_conflict_map.does_match_different_string(i, word_token_index)

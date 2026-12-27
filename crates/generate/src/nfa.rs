@@ -1,4 +1,5 @@
 use std::{
+    borrow::Cow,
     cmp::{Ordering, max},
     hash::{BuildHasher as _, Hash, Hasher},
     iter::ExactSizeIterator,
@@ -45,6 +46,14 @@ struct CharacterSetSpan {
     hash: u64,
 }
 
+/// Reusable range buffers for [`CharacterSetPool::split`] and [`CharacterSetPool::union`].
+#[derive(Clone, Default)]
+struct PoolScratch {
+    left: Vec<Range<u32>>,
+    right: Vec<Range<u32>>,
+    both: Vec<Range<u32>>,
+}
+
 /// Character sets, each distinct one stored once under a [`CharacterSetId`]. Splitting and
 /// joining sets by id is memoized.
 #[derive(Clone)]
@@ -59,6 +68,8 @@ pub struct CharacterSetPool {
     split_memo: FxHashMap<(CharacterSetId, CharacterSetId), [CharacterSetId; 3]>,
     /// [`Self::union`]'s results, keyed with the smaller id first.
     union_memo: FxHashMap<(CharacterSetId, CharacterSetId), CharacterSetId>,
+    /// Reusable range buffers for [`Self::split`] and [`Self::union`].
+    scratch: PoolScratch,
 }
 
 /// The id of a state in an [`Nfa`], its index in [`Nfa::states`].
@@ -140,62 +151,6 @@ pub struct NfaTransition {
 
 const END: u32 = char::MAX as u32 + 1;
 
-/// Rewrites a set's ranges as they're read in order: once finished, the ranges that were read
-/// are replaced by the ones that were kept.
-struct RangeRewriter<'a> {
-    /// The ranges of the set being rewritten
-    ranges: &'a mut Vec<Range<u32>>,
-    /// How many ranges have been kept. They are at the front of [`Self::ranges`].
-    kept: usize,
-    /// The index of the first range not read yet. Always >= [`Self::kept`].
-    read: usize,
-}
-
-impl<'a> RangeRewriter<'a> {
-    /// Starts reading at `ranges[start]`, keeping the ranges before it where they are.
-    const fn new(ranges: &'a mut Vec<Range<u32>>, start: usize) -> Self {
-        Self {
-            ranges,
-            kept: start,
-            read: start,
-        }
-    }
-
-    /// The next range, if any.
-    #[inline]
-    fn next(&mut self) -> Option<Range<u32>> {
-        let range = self.ranges.get(self.read)?.clone();
-        self.read += 1;
-        Some(range)
-    }
-
-    /// Keeps a range, after the ones kept so far.
-    #[inline]
-    fn keep(&mut self, range: Range<u32>) {
-        if self.kept < self.read {
-            self.ranges[self.kept] = range;
-        } else {
-            debug_assert_eq!(self.kept, self.read);
-            // Splitting a range can keep more ranges than were read.
-            self.ranges.insert(self.kept, range);
-            self.read += 1;
-        }
-        self.kept += 1;
-    }
-
-    /// Keeps `current`, the partly read range, if any, and every range not read yet.
-    #[inline]
-    fn finish(mut self, current: Option<Range<u32>>) {
-        if let Some(range) = current {
-            self.keep(range);
-        }
-        debug_assert!(self.kept <= self.read);
-        if self.kept < self.read {
-            self.ranges.drain(self.kept..self.read);
-        }
-    }
-}
-
 impl CharacterSet {
     /// Create a character set with a single character.
     #[must_use]
@@ -276,11 +231,6 @@ impl CharacterSet {
         self
     }
 
-    pub fn assign(&mut self, other: &CharacterSlice) {
-        self.ranges.clear();
-        self.ranges.extend_from_slice(&other.ranges);
-    }
-
     fn add_int_range(&mut self, mut i: usize, start: u32, end: u32) -> usize {
         // Regex character classes provide sorted, disjoint ranges.
         if self.ranges.last().is_none_or(|range| range.end < start) {
@@ -311,94 +261,6 @@ impl CharacterSet {
         self.ranges.push(start..end);
         i
     }
-
-    /// Get the set of characters that are present in both this set
-    /// and the other set. Remove those common characters from both
-    /// of the operands.
-    #[allow(clippy::return_self_not_must_use)]
-    pub fn remove_intersection(&mut self, other: &mut Self) -> Self {
-        // The ranges before the first overlap stay where they are.
-        let Some((left_start, right_start)) = self.first_overlap(other) else {
-            return Self::empty();
-        };
-        let mut intersection = Vec::new();
-        let mut left = RangeRewriter::new(&mut self.ranges, left_start);
-        let mut right = RangeRewriter::new(&mut other.ranges, right_start);
-        let mut left_range = left.next();
-        let mut right_range = right.next();
-        while let (Some(l), Some(r)) = (&mut left_range, &mut right_range) {
-            if l.end <= r.start {
-                // [ L ]
-                //     [ R ]
-                left.keep(l.clone());
-                left_range = left.next();
-            } else if r.end <= l.start {
-                //     [ L ]
-                // [ R ]
-                right.keep(r.clone());
-                right_range = right.next();
-            } else {
-                // The ranges overlap. Either one can start first, or both together, and either
-                // one can end first, or both together. The starts are handled first, then the
-                // ends.
-                //
-                // Up to the later start, the characters are only in the range that starts
-                // first, so that part stays in its set.
-                //
-                // [ L ...            [ L ...
-                //   [ R ...    or  [ R ...
-                if l.start < r.start {
-                    left.keep(l.start..r.start);
-                    l.start = r.start;
-                } else if r.start < l.start {
-                    right.keep(r.start..l.start);
-                    r.start = l.start;
-                }
-
-                // Both ranges now start together, and up to the earlier end, the characters
-                // are in both sets. A range that ends there is used up, so the next range from
-                // its set takes its place, and the rest of the other range is compared with it.
-                //
-                // [ L ]            [ L ]          [  L  ]
-                // [  R  ]    or    [ R ]    or    [ R ]
-                let end = l.end.min(r.end);
-                intersection.push(l.start..end);
-                l.start = end;
-                r.start = end;
-                if l.start == l.end {
-                    left_range = left.next();
-                }
-                if r.start == r.end {
-                    right_range = right.next();
-                }
-            }
-        }
-        left.finish(left_range);
-        right.finish(right_range);
-        Self {
-            ranges: intersection,
-        }
-    }
-
-    /// Produces a `CharacterSet` containing every character in `self` that is not present in
-    /// `other`.
-    #[allow(
-        clippy::must_use_candidate,
-        clippy::return_self_not_must_use,
-        dead_code
-    )]
-    pub fn difference(mut self, mut other: Self) -> Self {
-        self.remove_intersection(&mut other);
-        self
-    }
-
-    /// Produces a `CharacterSet` containing every character that is in _exactly one_ of `self` or
-    /// `other`, but is not present in both sets.
-    #[cfg(test)]
-    fn symmetric_difference(mut self, mut other: Self) -> Self {
-        self.remove_intersection(&mut other);
-        self.add(&other)
-    }
 }
 
 impl Ord for CharacterSet {
@@ -419,6 +281,49 @@ impl std::fmt::Debug for CharacterSet {
     }
 }
 
+trait RangeSink {
+    fn clear(&mut self);
+    fn push(&mut self, range: Range<u32>);
+    fn extend_from_slice(&mut self, slice: &[Range<u32>]);
+    fn extend_iter(&mut self, iter: impl Iterator<Item = Range<u32>>);
+}
+
+impl RangeSink for Vec<Range<u32>> {
+    #[inline]
+    fn clear(&mut self) {
+        Self::clear(self);
+    }
+
+    #[inline]
+    fn push(&mut self, range: Range<u32>) {
+        Self::push(self, range);
+    }
+
+    #[inline]
+    fn extend_from_slice(&mut self, slice: &[Range<u32>]) {
+        Self::extend_from_slice(self, slice);
+    }
+
+    #[inline]
+    fn extend_iter(&mut self, iter: impl Iterator<Item = Range<u32>>) {
+        self.extend(iter);
+    }
+}
+
+impl RangeSink for () {
+    #[inline]
+    fn clear(&mut self) {}
+
+    #[inline]
+    fn push(&mut self, _range: Range<u32>) {}
+
+    #[inline]
+    fn extend_from_slice(&mut self, _slice: &[Range<u32>]) {}
+
+    #[inline]
+    fn extend_iter(&mut self, _iter: impl Iterator<Item = Range<u32>>) {}
+}
+
 impl CharacterSlice {
     const fn new(ranges: &[Range<u32>]) -> &Self {
         // SAFETY: `CharacterSlice` is a transparent `[Range<u32>]`.
@@ -431,13 +336,26 @@ impl CharacterSlice {
         self.ranges.iter().map(ExactSizeIterator::len).sum()
     }
 
-    /// The characters only in `self`, the characters only in `other`, and the characters in both.
-    fn split(&self, other: &Self) -> [CharacterSet; 3] {
-        let mut left_only = Vec::new();
-        let mut right_only = Vec::new();
-        let mut both = Vec::new();
-        let mut left_ranges = self.ranges.iter();
-        let mut right_ranges = other.ranges.iter();
+    /// Splits `self` and `other` into characters only in `self`, and optionally only in `other`
+    /// and/or in both (pass `&mut ()` to discard an output). Returns `false` (without modifying
+    /// the output buffers) if the sets are disjoint.
+    fn split_into(
+        &self,
+        other: &Self,
+        left_only: &mut Vec<Range<u32>>,
+        right_only: &mut impl RangeSink,
+        both: &mut impl RangeSink,
+    ) -> bool {
+        let Some((left_start, right_start)) = self.first_overlap(other) else {
+            return false;
+        };
+        left_only.clear();
+        left_only.extend_from_slice(&self.ranges[..left_start]);
+        right_only.clear();
+        right_only.extend_from_slice(&other.ranges[..right_start]);
+        both.clear();
+        let mut left_ranges = self.ranges[left_start..].iter();
+        let mut right_ranges = other.ranges[right_start..].iter();
         let mut left = left_ranges.next().cloned();
         let mut right = right_ranges.next().cloned();
         while let (Some(l), Some(r)) = (&mut left, &mut right) {
@@ -469,17 +387,39 @@ impl CharacterSlice {
         }
         left_only.extend(left);
         left_only.extend(left_ranges.cloned());
-        right_only.extend(right);
-        right_only.extend(right_ranges.cloned());
-        [
-            CharacterSet { ranges: left_only },
-            CharacterSet { ranges: right_only },
-            CharacterSet { ranges: both },
-        ]
+        right_only.extend_iter(right.into_iter().chain(right_ranges.cloned()));
+        true
     }
 
-    /// The characters in either set.
-    fn union(&self, other: &Self) -> CharacterSet {
+    /// Splits `self` and `other` into characters only in `self` and only in `other`.
+    /// Returns `false` if the sets are disjoint.
+    pub fn symmetric_split(
+        &self,
+        other: &Self,
+        left_only: &mut CharacterSet,
+        right_only: &mut CharacterSet,
+    ) -> bool {
+        self.split_into(
+            other,
+            &mut left_only.ranges,
+            &mut right_only.ranges,
+            &mut (),
+        )
+    }
+
+    /// Produces a `CharacterSet` containing every character in `self` that is not in `other`.
+    #[must_use]
+    pub fn difference(&self, other: &Self) -> CharacterSet {
+        let mut ranges = Vec::new();
+        if self.split_into(other, &mut ranges, &mut (), &mut ()) {
+            CharacterSet { ranges }
+        } else {
+            self.to_owned()
+        }
+    }
+
+    /// Writes the characters in either set into `out`.
+    fn union_into(&self, other: &Self, out: &mut Vec<Range<u32>>) {
         // Large sets are often joined with small ones, so each of the smaller set's ranges finds
         // its place in the larger set by a binary search, and the larger set's ranges in between
         // are copied as they are.
@@ -488,11 +428,12 @@ impl CharacterSlice {
         } else {
             (&other.ranges, &self.ranges)
         };
-        let mut ranges = Vec::<Range<u32>>::with_capacity(large.len() + small.len());
+        out.clear();
+        out.reserve(large.len() + small.len());
         for range in small {
             // The larger set's ranges before this one, not touching it.
             let before = large.partition_point(|r| r.end < range.start);
-            ranges.extend_from_slice(&large[..before]);
+            out.extend_from_slice(&large[..before]);
             large = &large[before..];
             // The ones that overlap or touch it are merged into it.
             let touching = large.partition_point(|r| r.start <= range.end);
@@ -503,28 +444,23 @@ impl CharacterSlice {
             }
             large = &large[touching..];
             // So is the previous range, if it reaches this one.
-            match ranges.last_mut() {
+            match out.last_mut() {
                 Some(last) if last.end >= range.start => last.end = last.end.max(range.end),
-                _ => ranges.push(range),
+                _ => out.push(range),
             }
         }
-        ranges.extend_from_slice(large);
-        CharacterSet { ranges }
+        out.extend_from_slice(large);
     }
 
     /// Orders two sets with the same number of characters, like [`Ord`].
     fn cmp_ranges(&self, other: &Self) -> Ordering {
         for (left_range, right_range) in self.ranges.iter().zip(other.ranges.iter()) {
-            let cmp = left_range.len().cmp(&right_range.len());
+            let cmp = left_range
+                .len()
+                .cmp(&right_range.len())
+                .then_with(|| left_range.start.cmp(&right_range.start));
             if cmp != Ordering::Equal {
                 return cmp;
-            }
-
-            for (left, right) in left_range.clone().zip(right_range.clone()) {
-                let cmp = left.cmp(&right);
-                if cmp != Ordering::Equal {
-                    return cmp;
-                }
             }
         }
         Ordering::Equal
@@ -586,35 +522,24 @@ impl CharacterSlice {
     /// Get a reduced list of character ranges, assuming that a given
     /// set of characters can be safely ignored.
     #[must_use]
-    pub fn simplify_ignoring(&self, ruled_out_characters: &Self) -> CharacterSet {
-        let mut prev_range: Option<Range<u32>> = None;
-        CharacterSet {
-            ranges: self
-                .ranges
-                .iter()
-                .map(|range| Some(range.clone()))
-                .chain([None])
-                .filter_map(move |range| {
-                    if let Some(range) = &range {
-                        if ruled_out_characters.contains_codepoint_range(range.clone()) {
-                            return None;
-                        }
-
-                        if let Some(prev_range) = &mut prev_range
-                            && ruled_out_characters
-                                .contains_codepoint_range(prev_range.end..range.start)
-                        {
-                            prev_range.end = range.end;
-                            return None;
-                        }
-                    }
-
-                    let result = prev_range.clone();
-                    prev_range = range;
-                    result
-                })
-                .collect(),
+    pub fn simplify_ignoring(&self, ruled_out_characters: &Self) -> Cow<'_, Self> {
+        if ruled_out_characters.is_empty() {
+            return Cow::Borrowed(self);
         }
+        let mut ranges = Vec::<Range<u32>>::with_capacity(self.ranges.len());
+        for range in &self.ranges {
+            if ruled_out_characters.contains_codepoint_range(range.clone()) {
+                continue;
+            }
+            if let Some(prev) = ranges.last_mut()
+                && ruled_out_characters.contains_codepoint_range(prev.end..range.start)
+            {
+                prev.end = range.end;
+                continue;
+            }
+            ranges.push(range.clone());
+        }
+        Cow::Owned(CharacterSet { ranges })
     }
 
     #[must_use]
@@ -706,6 +631,7 @@ impl Default for CharacterSetPool {
             ids: HashTable::new(),
             split_memo: FxHashMap::default(),
             union_memo: FxHashMap::default(),
+            scratch: PoolScratch::default(),
         };
         let empty = pool.intern(&CharacterSet::empty());
         debug_assert_eq!(empty, CharacterSetId::EMPTY);
@@ -768,7 +694,7 @@ impl CharacterSetPool {
     }
 
     /// Splits two sets into the characters only in `left`, the characters only in `right`, and
-    /// the characters in both, like [`CharacterSet::remove_intersection`].
+    /// the characters in both.
     pub fn split(&mut self, left: CharacterSetId, right: CharacterSetId) -> [CharacterSetId; 3] {
         if left == right {
             return [CharacterSetId::EMPTY, CharacterSetId::EMPTY, left];
@@ -783,17 +709,22 @@ impl CharacterSetPool {
         let [first_only, second_only, both] = if let Some(&result) = self.split_memo.get(&key) {
             result
         } else {
-            let (first, second) = (self.get(key.0), self.get(key.1));
-            let result = if first.does_intersect(second) {
-                let [first_only, second_only, both] = first.split(second);
+            let mut scratch = std::mem::take(&mut self.scratch);
+            let result = if self.get(key.0).split_into(
+                self.get(key.1),
+                &mut scratch.left,
+                &mut scratch.right,
+                &mut scratch.both,
+            ) {
                 [
-                    self.intern(&first_only),
-                    self.intern(&second_only),
-                    self.intern(&both),
+                    self.intern(CharacterSlice::new(&scratch.left)),
+                    self.intern(CharacterSlice::new(&scratch.right)),
+                    self.intern(CharacterSlice::new(&scratch.both)),
                 ]
             } else {
                 [key.0, key.1, CharacterSetId::EMPTY]
             };
+            self.scratch = scratch;
             self.split_memo.insert(key, result);
             result
         };
@@ -816,8 +747,10 @@ impl CharacterSetPool {
         if let Some(&id) = self.union_memo.get(&key) {
             return id;
         }
-        let set = self.get(key.0).union(self.get(key.1));
-        let id = self.intern(&set);
+        let mut buf = std::mem::take(&mut self.scratch.left);
+        self.get(key.0).union_into(self.get(key.1), &mut buf);
+        let id = self.intern(CharacterSlice::new(&buf));
+        self.scratch.left = buf;
         self.union_memo.insert(key, id);
         id
     }
@@ -867,7 +800,7 @@ impl std::fmt::Debug for Nfa {
 
 impl<'a> NfaCursor<'a> {
     #[must_use]
-    pub fn new(nfa: &'a Nfa, states: Vec<NfaStateId>) -> Self {
+    pub fn new(nfa: &'a Nfa, states: &[NfaStateId]) -> Self {
         let mut result = Self {
             nfa,
             state_ids: Vec::new(),
@@ -879,20 +812,20 @@ impl<'a> NfaCursor<'a> {
     }
 
     /// Sets the cursor to the given states and every state their splits lead to.
-    pub fn reset(&mut self, mut states: Vec<NfaStateId>) {
+    pub fn reset(&mut self, states: &[NfaStateId]) {
+        self.state_ids.clear();
         // Without a split, the states are their own closure.
         if !states
             .iter()
             .any(|&id| matches!(self.nfa.states[id.index()], NfaState::Split(..)))
         {
-            states.sort_unstable();
-            states.dedup();
-            self.state_ids = states;
+            self.state_ids.extend_from_slice(states);
+            self.state_ids.sort_unstable();
+            self.state_ids.dedup();
             return;
         }
-        self.state_ids.clear();
         self.reached.clear();
-        for state_id in states {
+        for &state_id in states {
             self.reach(state_id);
         }
         for i in 0.. {
@@ -973,8 +906,9 @@ impl<'a> NfaCursor<'a> {
     ) -> Vec<NfaTransition> {
         let mut result = Vec::<NfaTransition>::new();
         for (mut chars, is_sep, prec, state) in iter {
+            let existing_len = result.len();
             let mut i = 0;
-            while i < result.len() && chars != CharacterSetId::EMPTY {
+            while i < existing_len && chars != CharacterSetId::EMPTY {
                 let [left, right, intersection] = char_sets.split(result[i].characters, chars);
                 if intersection != CharacterSetId::EMPTY {
                     result[i].characters = left;
@@ -1488,59 +1422,80 @@ mod tests {
         ];
 
         for (i, row) in rows.iter().enumerate() {
-            let mut left = row.left.clone();
-            let mut right = row.right.clone();
+            let (mut left_only, mut right_only, mut intersection) =
+                (Vec::new(), Vec::new(), Vec::new());
+            let hit = row.left.split_into(
+                &row.right,
+                &mut left_only,
+                &mut right_only,
+                &mut intersection,
+            );
+            let (lo, ro, inter) = if hit {
+                (
+                    CharacterSet { ranges: left_only },
+                    CharacterSet { ranges: right_only },
+                    CharacterSet {
+                        ranges: intersection,
+                    },
+                )
+            } else {
+                (row.left.clone(), row.right.clone(), CharacterSet::empty())
+            };
             assert_eq!(
-                left.remove_intersection(&mut right),
-                row.intersection,
+                inter, row.intersection,
                 "row {i}a: {:?} && {:?}",
-                row.left,
-                row.right
+                row.left, row.right
             );
             assert_eq!(
-                left, row.left_only,
+                lo, row.left_only,
                 "row {i}a: {:?} - {:?}",
                 row.left, row.right
             );
             assert_eq!(
-                right, row.right_only,
+                ro, row.right_only,
                 "row {i}a: {:?} - {:?}",
                 row.right, row.left
             );
 
-            let mut left = row.left.clone();
-            let mut right = row.right.clone();
+            let (mut left_only, mut right_only, mut intersection) =
+                (Vec::new(), Vec::new(), Vec::new());
+            let hit = row.right.split_into(
+                &row.left,
+                &mut right_only,
+                &mut left_only,
+                &mut intersection,
+            );
+            let (lo, ro, inter) = if hit {
+                (
+                    CharacterSet { ranges: left_only },
+                    CharacterSet { ranges: right_only },
+                    CharacterSet {
+                        ranges: intersection,
+                    },
+                )
+            } else {
+                (row.left.clone(), row.right.clone(), CharacterSet::empty())
+            };
             assert_eq!(
-                right.remove_intersection(&mut left),
-                row.intersection,
+                inter, row.intersection,
                 "row {i}b: {:?} && {:?}",
-                row.left,
-                row.right
+                row.left, row.right
             );
             assert_eq!(
-                left, row.left_only,
+                lo, row.left_only,
                 "row {i}b: {:?} - {:?}",
                 row.left, row.right
             );
             assert_eq!(
-                right, row.right_only,
+                ro, row.right_only,
                 "row {i}b: {:?} - {:?}",
                 row.right, row.left
             );
 
             assert_eq!(
-                row.left.clone().difference(row.right.clone()),
+                row.left.difference(&row.right),
                 row.left_only,
-                "row {i}b: {:?} -- {:?}",
-                row.left,
-                row.right
-            );
-
-            let symm_difference = row.left_only.clone().add(&row.right_only);
-            assert_eq!(
-                row.left.clone().symmetric_difference(row.right.clone()),
-                symm_difference,
-                "row {i}b: {:?} ~~ {:?}",
+                "row {i}c: {:?} -- {:?}",
                 row.left,
                 row.right
             );
@@ -1668,7 +1623,7 @@ mod tests {
                     set.add_range(range.start, range.end)
                 });
             assert_eq!(
-                actual, expected,
+                &*actual, &*expected,
                 "chars: {chars:?}, ruled out chars: {ruled_out_chars:?}"
             );
         }
