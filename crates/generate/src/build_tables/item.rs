@@ -10,17 +10,17 @@ use rustc_hash::{FxHashMap, FxHasher};
 
 use crate::{
     grammars::{LexicalGrammar, ProdRef, ProductionStep, ReservedWordSetId, SyntaxGrammar},
-    rules::{Associativity, Precedence, Symbol, SymbolType, SymbolView, TokenSet},
+    rules::{Associativity, Precedence, Symbol, SymbolView, TokenSet},
     strpool::{StrId, StrPool},
 };
 
 const START_STEPS: [ProductionStep; 1] = [ProductionStep {
-    sym_index: 0,
+    symbol: Symbol::non_terminal(0),
     prec_val: 0,
-    alias: 0,
-    field: 0,
+    alias: None,
+    field: None,
     reserved: ProductionStep::NO_RESERVED_WORDS,
-    flags: SymbolType::NonTerminal as u8,
+    flags: 0,
 }];
 
 pub const START_PRODUCTION_ID: u32 = u32::MAX;
@@ -87,7 +87,7 @@ impl ItemKeyMap {
             for dot in 0..=steps_len {
                 let (prec, assoc) = if dot > 0 {
                     let prev = steps[dot - 1];
-                    has_prefix_meta |= prev.alias != 0 || prev.field != 0;
+                    has_prefix_meta |= prev.alias.is_some() || prev.field.is_some();
                     (str_ranks.prec(prev), prev.associativity())
                 } else {
                     (RankedPrec::None, None)

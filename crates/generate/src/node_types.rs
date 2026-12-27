@@ -3939,7 +3939,7 @@ mod tests {
         lexical_grammar
     }
 
-    fn step(symbol: Symbol, field: Option<StrId>) -> ProductionStep {
+    const fn step(symbol: Symbol, field: Option<StrId>) -> ProductionStep {
         ProductionStep::pack(
             symbol,
             Precedence::None,
