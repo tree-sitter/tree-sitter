@@ -397,6 +397,28 @@ describe('Tree', () => {
       otherTree.delete();
     });
 
+    it('returns a cursor that can be reset to itself', () => {
+      tree = parser.parse('a.b();')!;
+      cursor = tree.walk();
+      cursor.gotoFirstChild();
+      cursor.gotoFirstChild();
+      cursor.gotoFirstChild();
+      cursor.gotoLastChild();
+      expect(cursor.nodeType).toBe('property_identifier');
+      expect(cursor.currentFieldName).toBe('property');
+      expect(cursor.currentDepth).toBe(4);
+
+      cursor.resetTo(cursor);
+      expect(cursor.nodeType).toBe('property_identifier');
+      expect(cursor.currentFieldName).toBe('property');
+      expect(cursor.currentDepth).toBe(4);
+
+      expect(cursor.gotoParent()).toBe(true);
+      expect(cursor.nodeType).toBe('member_expression');
+      expect(cursor.gotoParent()).toBe(true);
+      expect(cursor.nodeType).toBe('call_expression');
+    });
+
     it('returns a cursor that can be copied after using another cursor', () => {
       tree = parser.parse('a * b + c / d')!;
       cursor = tree.walk();

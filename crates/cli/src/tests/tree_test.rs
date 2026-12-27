@@ -1,6 +1,6 @@
-use std::io::Write as _;
+use std::{ffi::CStr, io::Write as _, mem::transmute};
 
-use tree_sitter::{InputEdit, Node, Parser, Point, Range, Tree};
+use tree_sitter::{InputEdit, Node, Parser, Point, Range, Tree, ffi};
 
 use super::helpers::fixtures::get_language;
 use crate::{
@@ -379,6 +379,61 @@ fn test_tree_cursor() {
 
     assert!(copy.goto_parent());
     assert_eq!(copy.node().kind(), "struct_item");
+}
+
+#[test]
+fn test_tree_cursor_reset_to_self() {
+    let mut parser = Parser::new();
+    parser.set_language(&get_language("javascript")).unwrap();
+    let tree = parser.parse("a.b();", None).unwrap();
+
+    unsafe {
+        // `Node` is `#[repr(transparent)]` over `ffi::TSNode`.
+        let root: ffi::TSNode = transmute::<Node<'_>, ffi::TSNode>(tree.root_node());
+        let mut cursor = ffi::ts_tree_cursor_new(root);
+
+        assert!(ffi::ts_tree_cursor_goto_first_child(&raw mut cursor));
+        assert!(ffi::ts_tree_cursor_goto_first_child(&raw mut cursor));
+        assert!(ffi::ts_tree_cursor_goto_first_child(&raw mut cursor));
+        assert!(ffi::ts_tree_cursor_goto_last_child(&raw mut cursor));
+
+        let check_current = |cursor: &ffi::TSTreeCursor| {
+            let node = ffi::ts_tree_cursor_current_node(cursor);
+            let kind = CStr::from_ptr(ffi::ts_node_type(node)).to_str().unwrap();
+            let field = CStr::from_ptr(ffi::ts_tree_cursor_current_field_name(cursor))
+                .to_str()
+                .unwrap();
+            assert_eq!(kind, "property_identifier");
+            assert_eq!(field, "property");
+            assert_eq!(ffi::ts_tree_cursor_current_depth(cursor), 4);
+        };
+        check_current(&cursor);
+
+        // Exact self-reset (`dst == src`).
+        ffi::ts_tree_cursor_reset_to(&raw mut cursor, &raw const cursor);
+        check_current(&cursor);
+
+        // Distinct structs sharing stack storage (mirrors Wasm cursor unmarshaling).
+        let alias = cursor;
+        ffi::ts_tree_cursor_reset_to(&raw mut cursor, &raw const alias);
+        check_current(&cursor);
+
+        // Parent chain remains intact after both resets.
+        for expected in [
+            "member_expression",
+            "call_expression",
+            "expression_statement",
+            "program",
+        ] {
+            assert!(ffi::ts_tree_cursor_goto_parent(&raw mut cursor));
+            let node = ffi::ts_tree_cursor_current_node(&raw const cursor);
+            let kind = CStr::from_ptr(ffi::ts_node_type(node)).to_str().unwrap();
+            assert_eq!(kind, expected);
+        }
+        assert!(!ffi::ts_tree_cursor_goto_parent(&raw mut cursor));
+
+        ffi::ts_tree_cursor_delete(&raw mut cursor);
+    }
 }
 
 #[test]
