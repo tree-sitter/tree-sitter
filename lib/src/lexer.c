@@ -1,11 +1,13 @@
 #include "./attributes.h"
 #include "./length.h"
 #include "./lexer.h"
+#include "./ts_assert.h"
 #include "./unicode.h"
 
 #include "tree_sitter/api.h"
 
 #include <stdarg.h>
+#include <stdint.h>
 #include <stdio.h>
 
 static TS_COLD void ts_lexer__log_advance(Lexer *self, bool skip) {
@@ -516,19 +518,32 @@ bool ts_lexer_set_included_ranges(
     }
   }
 
-  size_t size = count * sizeof(TSRange);
-  self->included_ranges = ts_realloc(self->included_ranges, size);
-  memcpy(self->included_ranges, ranges, size);
+  const size_t size = (size_t)count * sizeof(TSRange);
+  const size_t old_size = (size_t)self->included_range_count * sizeof(TSRange);
+  const uintptr_t src_offset = (uintptr_t)ranges - (uintptr_t)self->included_ranges;
+  if (src_offset < old_size) {
+    ts_assert(size <= old_size - src_offset);
+    if (src_offset > 0) {
+      memmove(self->included_ranges, (const char *)self->included_ranges + src_offset, size);
+    }
+    if (count != self->included_range_count) {
+      self->included_ranges = ts_realloc(self->included_ranges, size);
+    }
+  } else {
+    self->included_ranges = ts_realloc(self->included_ranges, size);
+    memcpy(self->included_ranges, ranges, size);
+  }
   self->included_range_count = count;
 
   // For each range, the length of the text before it that no range includes.
-  self->excluded_before = ts_realloc(self->excluded_before, count * sizeof(Length));
+  self->excluded_before = ts_realloc(self->excluded_before, (size_t)count * sizeof(Length));
   Length excluded = length_zero(), previous_end = length_zero();
   for (uint32_t i = 0; i < count; i++) {
-    Length start = {.extent = ranges[i].start_point, .bytes = ranges[i].start_byte};
+    const TSRange *range = &self->included_ranges[i];
+    Length start = {.extent = range->start_point, .bytes = range->start_byte};
     excluded = length_add(excluded, length_sub(start, previous_end));
     self->excluded_before[i] = excluded;
-    previous_end = (Length) {.extent = ranges[i].end_point, .bytes = ranges[i].end_byte};
+    previous_end = (Length) {.extent = range->end_point, .bytes = range->end_byte};
   }
 
   ts_lexer__invalidate_column_data(self);
