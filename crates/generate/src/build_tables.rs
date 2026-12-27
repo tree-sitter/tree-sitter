@@ -213,14 +213,21 @@ pub fn build_tables(
     diagnostics: &mut Vec<Diagnostic>,
 ) -> BuildTableResult<Tables> {
     let item_key_map = ItemKeyMap::new(syntax_grammar, str_pool);
-    let item_set_builder = ParseItemSetBuilder::new(
+    let (item_set_builder, first_sets, last_sets) = ParseItemSetBuilder::new(
         syntax_grammar,
         lexical_grammar,
         inlines,
         &item_key_map,
         variable_info,
     );
-    let following_tokens = get_following_tokens(syntax_grammar, lexical_grammar, &item_set_builder);
+    let following_tokens = get_following_tokens(
+        syntax_grammar,
+        lexical_grammar,
+        &item_set_builder,
+        &first_sets,
+        &last_sets,
+    );
+    drop((first_sets, last_sets));
     let (mut parse_table, parse_state_info) = build_parse_table(
         syntax_grammar,
         lexical_grammar,
@@ -308,26 +315,26 @@ fn get_following_tokens(
     syntax_grammar: &SyntaxGrammar,
     lexical_grammar: &LexicalGrammar,
     builder: &ParseItemSetBuilder,
+    first_sets: &[TokenSet],
+    last_sets: &[TokenSet],
 ) -> Vec<TokenSet> {
     let n_terminals = lexical_grammar.variables.len();
-    let n_externals = syntax_grammar.external_tokens.len();
-    let mut result = vec![TokenSet::with_capacity(n_terminals, n_externals); n_terminals];
+    let mut result = vec![TokenSet::with_capacity(n_terminals, 0); n_terminals];
     let all_tokens = (0..result.len())
         .map(Symbol::terminal)
         .collect::<TokenSet>();
+    let indexer = SymbolIndexer::new(syntax_grammar, lexical_grammar);
     for production in &syntax_grammar.productions {
         let steps = &syntax_grammar.steps[production.step_range()];
         for i in 1..steps.len() {
-            let left_tokens = builder.last_set(steps[i - 1].symbol());
-            let right_tokens = builder.first_set(steps[i].symbol());
+            let left_tokens = &last_sets[indexer.index(steps[i - 1].symbol())];
+            let right_tokens = &first_sets[indexer.index(steps[i].symbol())];
             let right_reserved_tokens = builder.reserved_first_set(steps[i].symbol());
-            for left_token in left_tokens.iter() {
-                if let SymbolView::Terminal(index) = left_token.view() {
-                    let index = usize::from(index);
-                    result[index].insert_all_terminals(right_tokens);
-                    if let Some(reserved_tokens) = right_reserved_tokens {
-                        result[index].insert_all_terminals(reserved_tokens);
-                    }
+            for left_index in left_tokens.terminals() {
+                let index = usize::from(left_index);
+                result[index].insert_all_terminals(right_tokens);
+                if let Some(reserved_tokens) = right_reserved_tokens {
+                    result[index].insert_all_terminals(reserved_tokens);
                 }
             }
         }

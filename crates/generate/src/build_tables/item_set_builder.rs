@@ -1,7 +1,7 @@
 use std::hash::{BuildHasher as _, Hash};
 
 use hashbrown::{HashTable, hash_table};
-use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
+use rustc_hash::{FxBuildHasher, FxHashMap};
 
 use super::{
     SymbolIndexer,
@@ -81,11 +81,11 @@ struct FollowSetInfo {
 
 pub struct ParseItemSetBuilder<'a> {
     syntax_grammar: &'a SyntaxGrammar,
-    first_sets: FxHashMap<Symbol, TokenSet>,
-    /// Each FIRST set interned, for closure propagation by id
-    first_set_ids: FxHashMap<Symbol, LookaheadSetId>,
-    reserved_first_sets: FxHashMap<Symbol, ReservedWordSetId>,
-    last_sets: FxHashMap<Symbol, TokenSet>,
+    /// Each FIRST set interned, indexed by `self.indexer.index(symbol)`.
+    first_set_ids: Vec<LookaheadSetId>,
+    reserved_first_sets: Vec<ReservedWordSetId>,
+    // TODO: BitVec?
+    is_inlined: Vec<bool>,
     /// By non-terminal index, where it can match nothing.
     eof_nullable: Vec<EofNullable>,
     /// By non-terminal index, whether it is hidden and has fields that a parent inherits.
@@ -229,13 +229,10 @@ enum EofNullable {
 }
 
 /// By non-terminal index, where each non-terminal can match nothing.
-fn eof_nullable_non_terminals(syntax_grammar: &SyntaxGrammar) -> Vec<EofNullable> {
-    let mut is_inlined = vec![false; syntax_grammar.variables.len()];
-    for symbol in &syntax_grammar.variables_to_inline {
-        if let SymbolView::NonTerminal(index) = symbol.view() {
-            is_inlined[usize::from(index)] = true;
-        }
-    }
+fn eof_nullable_non_terminals(
+    syntax_grammar: &SyntaxGrammar,
+    is_inlined: &[bool],
+) -> Vec<EofNullable> {
     let mut result = vec![EofNullable::No; syntax_grammar.variables.len()];
     let mut changed = true;
     while changed {
@@ -351,10 +348,6 @@ impl FirstStepRanks {
         (Self(map), rank_items)
     }
 
-    fn len(&self) -> usize {
-        self.0.len()
-    }
-
     /// The rank of `item`, which must be one of the items these were built from.
     fn rank(&self, item: &ParseItem) -> FirstStepRank {
         // INVARIANT: every item at its first step has a rank
@@ -368,11 +361,10 @@ impl FirstStepRanks {
 /// Items are ordered by `step_index` first, so the items at their first step come before
 /// all the others. Most of a closure's items are at their first step, and each of those has
 /// a [`FirstStepRank`] and a slot for its entry. The rest are kernel items past their first
-/// step, which are found by hash and sorted.
+/// step, which are passed through directly when no kernel item is inlined, or merged via `later`
+/// when inlining occurs.
 #[derive(Default)]
 struct ClosureEntries<'a> {
-    /// The rank of every item that can be in `first_step`.
-    ranks: FirstStepRanks,
     /// The constant [`ParseItem`] for each first-step rank (read-only after init).
     first_step_items: Box<[ParseItem<'a>]>,
     /// The mutable per-closure lookahead/reserved fields for each first-step rank.
@@ -383,7 +375,7 @@ struct ClosureEntries<'a> {
     occupied_summary: Vec<u64>,
     /// The number of entries in `first_step`.
     first_step_len: usize,
-    /// The entries of the items past their first step, in the order they were added.
+    /// The entries of kernel items when inlining occurs in this closure.
     later: Vec<ParseItemSetEntry<'a>>,
     /// The positions of `later`'s entries, by the hash of their items.
     later_indices: HashTable<u32>,
@@ -392,12 +384,11 @@ struct ClosureEntries<'a> {
 impl<'a> ClosureEntries<'a> {
     const WORD_BITS: usize = u64::BITS as usize;
 
-    fn new(ranks: FirstStepRanks, first_step_items: Box<[ParseItem<'a>]>) -> Self {
-        let len = ranks.len();
+    fn new(first_step_items: Box<[ParseItem<'a>]>) -> Self {
+        let len = first_step_items.len();
         let word_count = len.div_ceil(Self::WORD_BITS);
         let summary_count = word_count.div_ceil(Self::WORD_BITS);
         Self {
-            ranks,
             first_step_items,
             first_step_slots: vec![FirstStepSlot::default(); len],
             occupied_words: vec![0; word_count],
@@ -405,32 +396,6 @@ impl<'a> ClosureEntries<'a> {
             first_step_len: 0,
             later: Vec::new(),
             later_indices: HashTable::new(),
-        }
-    }
-
-    /// The mutable slot of `addition`'s item, initialized if it's new in this closure.
-    #[inline]
-    fn addition_slot(&mut self, addition: &TransitiveClosureAddition) -> &mut FirstStepSlot {
-        self.first_step_slot(addition.rank)
-    }
-
-    /// The mutable lookahead and reserved-word-set fields of `item`, from the closure's kernel,
-    /// added if it's new.
-    fn kernel_entry_fields(
-        &mut self,
-        item: ParseItem<'a>,
-    ) -> (&mut LookaheadSetId, &mut ReservedWordSetId) {
-        // A kernel's items are past their first step, except for the start item.
-        if item.step_index == 0 {
-            let rank = self.ranks.rank(&item);
-            let slot = self.first_step_slot(rank);
-            (&mut slot.lookaheads, &mut slot.following_reserved_word_set)
-        } else {
-            let entry = self.later_entry(item);
-            (
-                &mut entry.lookaheads,
-                &mut entry.following_reserved_word_set,
-            )
         }
     }
 
@@ -464,25 +429,24 @@ impl<'a> ClosureEntries<'a> {
             hash_table::Entry::Vacant(entry) => {
                 let index = later.len() as u32;
                 entry.insert(index);
-                later.push(Self::new_entry(item));
+                later.push(ParseItemSetEntry {
+                    item,
+                    lookaheads: LookaheadSetPool::EMPTY,
+                    following_reserved_word_set: ReservedWordSetId::default(),
+                });
                 index
             }
         };
         &mut later[index as usize]
     }
 
-    /// An entry for `item`, with no lookaheads yet.
-    fn new_entry(item: ParseItem<'a>) -> ParseItemSetEntry<'a> {
-        ParseItemSetEntry {
-            item,
-            lookaheads: LookaheadSetPool::EMPTY,
-            following_reserved_word_set: ReservedWordSetId::default(),
-        }
-    }
-
     /// Takes the entries out in item order, leaving this empty for the next closure.
-    fn take_item_set(&mut self) -> ParseItemSet<'a> {
-        let mut entries = Vec::with_capacity(self.first_step_len + self.later.len());
+    fn take_item_set(
+        &mut self,
+        passthrough_kernel: Option<&[ParseItemSetEntry<'a>]>,
+    ) -> ParseItemSet<'a> {
+        let tail_len = passthrough_kernel.map_or(self.later.len(), <[ParseItemSetEntry]>::len);
+        let mut entries = Vec::with_capacity(self.first_step_len + tail_len);
         for (sum_idx, sum_word) in self.occupied_summary.iter_mut().enumerate() {
             let mut sw = std::mem::replace(sum_word, 0);
             while sw != 0 {
@@ -504,10 +468,14 @@ impl<'a> ClosureEntries<'a> {
             }
         }
         self.first_step_len = 0;
-        // Past their first step, these all come after the entries above.
-        self.later.sort_unstable_by(|a, b| a.item.cmp(&b.item));
-        entries.append(&mut self.later);
-        self.later_indices.clear();
+        if let Some(kernel) = passthrough_kernel {
+            entries.extend_from_slice(kernel);
+        } else {
+            // Past their first step, these all come after the entries above.
+            self.later.sort_unstable_by(|a, b| a.item.cmp(&b.item));
+            entries.append(&mut self.later);
+            self.later_indices.clear();
+        }
         ParseItemSet { entries }
     }
 }
@@ -520,7 +488,7 @@ impl<'a> ParseItemSetBuilder<'a> {
         inlines: &'a InlinedProductionMap,
         key_map: &'a ItemKeyMap,
         variable_info: &[VariableInfo],
-    ) -> Self {
+    ) -> (Self, Vec<TokenSet>, Vec<TokenSet>) {
         let inherits_fields = syntax_grammar
             .variables
             .iter()
@@ -528,14 +496,21 @@ impl<'a> ParseItemSetBuilder<'a> {
             .map(|(variable, info)| variable.is_hidden() && !info.fields.is_empty())
             .collect();
         let indexer = SymbolIndexer::new(syntax_grammar, lexical_grammar);
+        let symbol_count = indexer.symbol_count() as usize;
         let variable_count = syntax_grammar.variables.len();
+        let mut is_inlined = vec![false; variable_count];
+        for symbol in &syntax_grammar.variables_to_inline {
+            if let SymbolView::NonTerminal(index) = symbol.view() {
+                is_inlined[usize::from(index)] = true;
+            }
+        }
+        let eof_nullable = eof_nullable_non_terminals(syntax_grammar, &is_inlined);
         let mut result = Self {
             syntax_grammar,
-            first_sets: FxHashMap::default(),
-            first_set_ids: FxHashMap::default(),
-            reserved_first_sets: FxHashMap::default(),
-            last_sets: FxHashMap::default(),
-            eof_nullable: eof_nullable_non_terminals(syntax_grammar),
+            first_set_ids: vec![LookaheadSetPool::EMPTY; symbol_count],
+            reserved_first_sets: vec![ReservedWordSetId::default(); symbol_count],
+            is_inlined,
+            eof_nullable,
             inherits_fields,
             inlines,
             key_map,
@@ -550,7 +525,7 @@ impl<'a> ParseItemSetBuilder<'a> {
             indexer,
             word_token_reserved_words: Vec::with_capacity(variable_count),
             auxiliary_uses: Vec::with_capacity(variable_count),
-            symbol_sources: SymbolSources::new(indexer.symbol_count() as usize),
+            symbol_sources: SymbolSources::new(symbol_count),
         };
 
         // For each grammar symbol, populate the FIRST and LAST sets: the set of
@@ -560,18 +535,19 @@ impl<'a> ParseItemSetBuilder<'a> {
         // terminal itself.
         let n_terminals = lexical_grammar.variables.len();
         let n_externals = syntax_grammar.external_tokens.len();
+        let mut first_sets = vec![TokenSet::new(); symbol_count];
+        let mut last_sets = vec![TokenSet::new(); symbol_count];
 
         for symbol in (0..n_terminals)
             .map(Symbol::terminal)
             .chain((0..n_externals).map(Symbol::external))
         {
+            let pos = indexer.index(symbol);
             let mut set = TokenSet::with_capacity(n_terminals, n_externals);
             set.insert(symbol);
-            result.first_sets.insert(symbol, set.clone());
-            result.last_sets.insert(symbol, set);
-            result
-                .reserved_first_sets
-                .insert(symbol, ReservedWordSetId::default());
+            first_sets[pos] = set.clone();
+            last_sets[pos] = set;
+            result.reserved_first_sets[pos] = ReservedWordSetId::default();
         }
 
         // The FIRST (and LAST) set of a non-terminal `i` is the union of the sets
@@ -579,14 +555,18 @@ impl<'a> ParseItemSetBuilder<'a> {
         // Rather than computing these sets using recursion, we use an explicit stack
         // called `symbols_to_process`.
         let mut symbols_to_process = Vec::new();
-        let mut processed_non_terminals = FxHashSet::<NonTerminalIndex>::default();
+        let mut processed = vec![false; variable_count];
+        let mut touched = Vec::new();
         let mut populate_edge_set = |root_index: NonTerminalIndex,
                                      target_set: &mut TokenSet,
                                      mut reserved: Option<&mut ReservedWordSetId>,
                                      select_step: fn(
             &[ProductionStep],
         ) -> Option<&ProductionStep>| {
-            processed_non_terminals.clear();
+            for &idx in &touched {
+                processed[idx] = false;
+            }
+            touched.clear();
             symbols_to_process.clear();
             symbols_to_process.push(root_index);
             while let Some(index) = symbols_to_process.pop() {
@@ -597,9 +577,13 @@ impl<'a> ParseItemSetBuilder<'a> {
                             SymbolView::Terminal(_) | SymbolView::External(_) => {
                                 target_set.insert(symbol);
                             }
-                            SymbolView::NonTerminal(index) => {
-                                if processed_non_terminals.insert(index) {
-                                    symbols_to_process.push(index);
+                            SymbolView::NonTerminal(nt) => {
+                                let nt_idx = usize::from(nt);
+                                if !processed[nt_idx] {
+                                    processed[nt_idx] = true;
+                                    touched.push(nt_idx);
+
+                                    symbols_to_process.push(nt);
                                 }
                             }
                             SymbolView::End | SymbolView::EndOfNonTerminalExtra => unreachable!(),
@@ -612,27 +596,30 @@ impl<'a> ParseItemSetBuilder<'a> {
                 }
             }
         };
-        for i in 0..syntax_grammar.variables.len() {
+
+        for i in 0..variable_count {
             let root_index = NonTerminalIndex::new(i as u32);
-            let symbol = Symbol::non_terminal(i);
-            let first_set = result.first_sets.entry(symbol).or_default();
-            let reserved_first_set = result.reserved_first_sets.entry(symbol).or_default();
+            let pos = indexer.index(Symbol::non_terminal(i));
             populate_edge_set(
                 root_index,
-                first_set,
-                Some(reserved_first_set),
+                &mut first_sets[pos],
+                Some(&mut result.reserved_first_sets[pos]),
                 <[ProductionStep]>::first,
             );
 
-            let last_set = result.last_sets.entry(symbol).or_default();
-            populate_edge_set(root_index, last_set, None, <[ProductionStep]>::last);
+            populate_edge_set(
+                root_index,
+                &mut last_sets[pos],
+                None,
+                <[ProductionStep]>::last,
+            );
         }
 
         // Intern each FIRST set so closure propagation can union by id.
-        for (symbol, set) in &result.first_sets {
-            result
-                .first_set_ids
-                .insert(*symbol, result.lookaheads.intern_token_set(set));
+        for (pos, set) in first_sets.iter().enumerate() {
+            if !set.is_empty() {
+                result.first_set_ids[pos] = result.lookaheads.intern_token_set(set);
+            }
         }
 
         // To compute an item set's transitive closure, we find each item in the set
@@ -710,8 +697,8 @@ impl<'a> ParseItemSetBuilder<'a> {
                         if let Some(next_step) = rest.first() {
                             stack.push((
                                 index,
-                                &result.first_sets[&next_step.symbol()],
-                                result.reserved_first_sets[&next_step.symbol()],
+                                &first_sets[indexer.index(next_step.symbol())],
+                                result.reserved_first_sets[indexer.index(next_step.symbol())],
                                 Propagation::None,
                             ));
                         }
@@ -742,8 +729,7 @@ impl<'a> ParseItemSetBuilder<'a> {
             addition_indices.clear();
             end_of_input_indices.clear();
             for (&variable_index, follow_set_info) in &follow_set_info_by_non_terminal {
-                let non_terminal = Symbol::non_terminal(variable_index);
-                if syntax_grammar.variables_to_inline.contains(&non_terminal) {
+                if result.is_inlined[variable_index] {
                     continue;
                 }
                 let info = AdditionInfo {
@@ -806,15 +792,8 @@ impl<'a> ParseItemSetBuilder<'a> {
             }
         }
 
-        // Besides these additions, the only item a closure holds at its first step is the start
-        // item, in the start state's kernel.
-        let (ranks, first_step_items) = FirstStepRanks::new(
-            additions
-                .iter()
-                .flatten()
-                .map(|&(item, _)| item)
-                .chain(std::iter::once(ParseItem::start(key_map))),
-        );
+        let (ranks, first_step_items) =
+            FirstStepRanks::new(additions.iter().flatten().map(|&(item, _)| item));
         let position = |item: &ParseItem| {
             item.symbol(syntax_grammar)
                 .and_then(|symbol| NonMaxU32::new(indexer.index(symbol) as u32))
@@ -888,9 +867,9 @@ impl<'a> ParseItemSetBuilder<'a> {
                     .collect()
             })
             .collect();
-        result.closure_scratch = ClosureEntries::new(ranks, first_step_items);
+        result.closure_scratch = ClosureEntries::new(first_step_items);
 
-        result
+        (result, first_sets, last_sets)
     }
 
     /// The closure of `item_set`, except for the items whose successors one expansion determines.
@@ -905,11 +884,22 @@ impl<'a> ParseItemSetBuilder<'a> {
         self.symbol_sources.clear();
         self.expansions.clear();
 
-        for entry in &item_set.entries {
+        let mut any_inlined = false;
+        for (idx, entry) in item_set.entries.iter().enumerate() {
             if let Some(ids) = self
                 .inlines
                 .inlined_prod_ids(entry.item.prod_id, entry.item.step_index)
             {
+                if !any_inlined {
+                    any_inlined = true;
+                    for prev in &item_set.entries[..idx] {
+                        let slot = self.closure_scratch.later_entry(prev.item);
+                        slot.lookaheads = self.lookaheads.union(slot.lookaheads, prev.lookaheads);
+                        slot.following_reserved_word_set = slot
+                            .following_reserved_word_set
+                            .max(prev.following_reserved_word_set);
+                    }
+                }
                 for &id in ids {
                     // An `eof()` production can only be followed by the end of input.
                     let (lookaheads, following_reserved_word_set) =
@@ -923,16 +913,17 @@ impl<'a> ParseItemSetBuilder<'a> {
                         } else {
                             (entry.lookaheads, entry.following_reserved_word_set)
                         };
-                    self.add_item(&ParseItemSetEntry {
+                    let inlined = ParseItemSetEntry {
                         item: entry
                             .item
                             .substitute_production(id, self.key_map.keys_for(id)),
                         lookaheads,
                         following_reserved_word_set,
-                    });
+                    };
+                    self.add_item(&inlined, true);
                 }
             } else {
-                self.add_item(entry);
+                self.add_item(entry, any_inlined);
             }
         }
 
@@ -957,7 +948,7 @@ impl<'a> ParseItemSetBuilder<'a> {
             self.expansion_positions[nt] = None;
             let additions = &self.transitive_closure_additions[nt];
             let mut add = |addition: &TransitiveClosureAddition| {
-                let e = self.closure_scratch.addition_slot(addition);
+                let e = self.closure_scratch.first_step_slot(addition.rank);
                 e.lookaheads = self
                     .lookaheads
                     .union(e.lookaheads, addition.info.lookaheads);
@@ -1004,7 +995,8 @@ impl<'a> ParseItemSetBuilder<'a> {
         }
         self.expansions = expansions;
 
-        self.closure_scratch.take_item_set()
+        self.closure_scratch
+            .take_item_set((!any_inlined).then_some(item_set.entries.as_slice()))
     }
 
     /// What the last closure left out: its successors that one expansion determines, which are
@@ -1114,40 +1106,30 @@ impl<'a> ParseItemSetBuilder<'a> {
     }
 
     #[must_use]
-    pub fn first_set(&self, symbol: Symbol) -> &TokenSet {
-        &self.first_sets[&symbol]
+    pub fn first_set(&self, symbol: Symbol) -> LookaheadSetId {
+        self.first_set_ids[self.indexer.index(symbol)]
     }
 
     #[must_use]
     pub fn reserved_first_set(&self, symbol: Symbol) -> Option<&TokenSet> {
-        let id = *self.reserved_first_sets.get(&symbol)?;
+        let id = *self.reserved_first_sets.get(self.indexer.index(symbol))?;
         Some(&self.syntax_grammar.reserved_word_sets[id.0 as usize])
     }
 
-    #[must_use]
-    pub fn last_set(&self, symbol: Symbol) -> &TokenSet {
-        &self.last_sets[&symbol]
-    }
-
-    fn add_item(&mut self, entry: &ParseItemSetEntry<'a>) {
-        // A kernel item's successor isn't determined by an expansion alone.
-        if let Some(symbol) = entry.item.symbol(self.syntax_grammar) {
+    fn add_item(&mut self, entry: &ParseItemSetEntry<'a>, record_in_later: bool) {
+        let steps = entry.item.production(self.syntax_grammar).steps;
+        if let Some((&step, rest)) = steps[entry.item.step_index as usize..].split_first() {
+            let symbol = step.symbol();
+            // A kernel item's successor isn't determined by an expansion alone.
             self.symbol_sources
                 .mark_shared(self.indexer.index(symbol) as u32);
-        }
-        if let Some(index) = entry
-            .item
-            .step(self.syntax_grammar)
-            .and_then(ProductionStep::non_terminal_index)
-        {
-            let rest = &entry.item.production(self.syntax_grammar).steps
-                [entry.item.step_index as usize + 1..];
-
-            // Determine which tokens can follow this non-terminal.
-            let (following_tokens, following_reserved_tokens) =
-                if let Some(next_step) = rest.first() {
-                    let key = next_step.symbol();
-                    let mut following_tokens = self.first_set_ids[&key];
+            if let Some(index) = step.non_terminal_index() {
+                // Determine which tokens can follow this non-terminal.
+                let (following_tokens, following_reserved_tokens) = if let Some(next_step) =
+                    rest.first()
+                {
+                    let key_pos = self.indexer.index(next_step.symbol());
+                    let mut following_tokens = self.first_set_ids[key_pos];
                     // The rest can match nothing at the end of input, so the end of input can
                     // follow this non-terminal if it can follow the item.
                     if steps_are_eof_nullable(&self.eof_nullable, rest)
@@ -1155,44 +1137,50 @@ impl<'a> ParseItemSetBuilder<'a> {
                     {
                         following_tokens = self.lookaheads.insert(following_tokens, Symbol::End);
                     }
-                    (following_tokens, self.reserved_first_sets[&key])
+                    (following_tokens, self.reserved_first_sets[key_pos])
                 } else {
                     (entry.lookaheads, entry.following_reserved_word_set)
                 };
 
-            // Reserved words only follow along with the word token.
-            let following_reserved_tokens = if let Some(word_token) = self.syntax_grammar.word_token
-                && self.lookaheads.contains(following_tokens, word_token)
-            {
-                following_reserved_tokens
-            } else {
-                ReservedWordSetId::default()
-            };
+                // Reserved words only follow along with the word token.
+                let following_reserved_tokens = if let Some(word_token) =
+                    self.syntax_grammar.word_token
+                    && self.lookaheads.contains(following_tokens, word_token)
+                {
+                    following_reserved_tokens
+                } else {
+                    ReservedWordSetId::default()
+                };
 
-            // The non-terminal is expanded once the whole kernel has been seen, by
-            // `transitive_closure`, with the tokens from every item that has it next.
-            let position = &mut self.expansion_positions[usize::from(index)];
-            if let Some(position) = *position {
-                let expansion = &mut self.expansions[position.get() as usize];
-                expansion.following_tokens = self
-                    .lookaheads
-                    .union(expansion.following_tokens, following_tokens);
-                expansion.following_reserved_tokens = expansion
-                    .following_reserved_tokens
-                    .max(following_reserved_tokens);
-            } else {
-                *position = NonMaxU32::new(self.expansions.len() as u32);
-                self.expansions.push(Expansion {
-                    non_terminal: index,
-                    following_tokens,
-                    following_reserved_tokens,
-                });
+                // The non-terminal is expanded once the whole kernel has been seen, by
+                // `transitive_closure`, with the tokens from every item that has it next.
+                let position = &mut self.expansion_positions[usize::from(index)];
+                if let Some(position) = *position {
+                    let expansion = &mut self.expansions[position.get() as usize];
+                    expansion.following_tokens = self
+                        .lookaheads
+                        .union(expansion.following_tokens, following_tokens);
+                    expansion.following_reserved_tokens = expansion
+                        .following_reserved_tokens
+                        .max(following_reserved_tokens);
+                } else {
+                    *position = NonMaxU32::new(self.expansions.len() as u32);
+                    self.expansions.push(Expansion {
+                        non_terminal: index,
+                        following_tokens,
+                        following_reserved_tokens,
+                    });
+                }
             }
         }
 
-        let (lookaheads, reserved) = self.closure_scratch.kernel_entry_fields(entry.item);
-        *lookaheads = self.lookaheads.union(*lookaheads, entry.lookaheads);
-        *reserved = (*reserved).max(entry.following_reserved_word_set);
+        if record_in_later {
+            let slot = self.closure_scratch.later_entry(entry.item);
+            slot.lookaheads = self.lookaheads.union(slot.lookaheads, entry.lookaheads);
+            slot.following_reserved_word_set = slot
+                .following_reserved_word_set
+                .max(entry.following_reserved_word_set);
+        }
     }
 }
 
@@ -1208,7 +1196,12 @@ impl std::fmt::Debug for ParseItemSetBuilderDisplay<'_> {
         writeln!(f, "ParseItemSetBuilder {{")?;
 
         writeln!(f, "  first_sets: {{")?;
-        for (symbol, first_set) in &self.0.first_sets {
+        for (pos, &first_set_id) in self.0.first_set_ids.iter().enumerate() {
+            if first_set_id == LookaheadSetPool::EMPTY {
+                continue;
+            }
+            let symbol = self.0.indexer.symbol(pos);
+            let first_set: TokenSet = self.0.lookaheads.iter(first_set_id).collect();
             let name = match symbol.view() {
                 SymbolView::NonTerminal(index) => self
                     .2
@@ -1225,30 +1218,7 @@ impl std::fmt::Debug for ParseItemSetBuilderDisplay<'_> {
             writeln!(
                 f,
                 "    first({name:?}): {}",
-                TokenSetDisplay(first_set, self.0.syntax_grammar, self.1, self.2)
-            )?;
-        }
-        writeln!(f, "  }}")?;
-
-        writeln!(f, "  last_sets: {{")?;
-        for (symbol, last_set) in &self.0.last_sets {
-            let name = match symbol.view() {
-                SymbolView::NonTerminal(index) => self
-                    .2
-                    .resolve(self.0.syntax_grammar.variables[usize::from(index)].name),
-                SymbolView::External(index) => self
-                    .2
-                    .resolve(self.0.syntax_grammar.external_tokens[usize::from(index)].name),
-                SymbolView::Terminal(index) => {
-                    self.2.resolve(self.1.variables[usize::from(index)].name)
-                }
-                SymbolView::End => "<EOF>",
-                SymbolView::EndOfNonTerminalExtra => "<END_OF_NONTERMINAL_EXTRA>",
-            };
-            writeln!(
-                f,
-                "    last({name:?}): {}",
-                TokenSetDisplay(last_set, self.0.syntax_grammar, self.1, self.2)
+                TokenSetDisplay(&first_set, self.0.syntax_grammar, self.1, self.2)
             )?;
         }
         writeln!(f, "  }}")?;

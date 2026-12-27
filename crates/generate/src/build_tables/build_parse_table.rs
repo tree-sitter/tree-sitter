@@ -1757,10 +1757,10 @@ impl<'a> ParseTableBuilder<'a> {
         {
             if let Some(step) = item.step(self.syntax_grammar) {
                 if item.step_index > 0
-                    && self
-                        .item_set_builder
-                        .first_set(step.symbol())
-                        .contains(conflicting_lookahead)
+                    && self.item_set_builder.lookaheads.contains(
+                        self.item_set_builder.first_set(step.symbol()),
+                        conflicting_lookahead,
+                    )
                 {
                     conflicting_items.insert(item);
 
