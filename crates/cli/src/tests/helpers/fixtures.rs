@@ -35,6 +35,10 @@ pub fn test_loader() -> &'static Loader {
     &TEST_LOADER
 }
 
+pub fn root_dir() -> &'static Path {
+    &ROOT_DIR
+}
+
 pub fn fixtures_dir() -> &'static Path {
     &FIXTURES_DIR
 }

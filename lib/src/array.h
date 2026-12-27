@@ -6,6 +6,7 @@ extern "C" {
 #endif
 
 #include "./alloc.h"
+#include "./attributes.h"
 #include "./ts_assert.h"
 
 #include <stdbool.h>
@@ -225,12 +226,18 @@ static inline void *_array__reserve(void *contents, uint32_t *capacity,
 }
 
 /// This is not what you're looking for, see `array_assign`.
-static inline void *_array__assign(void* self_contents, uint32_t *self_size, uint32_t *self_capacity,
-                                 const void *other_contents, uint32_t other_size, size_t element_size) {
+static inline void *_array__assign(
+  void *self_contents, uint32_t *self_size, uint32_t *self_capacity,
+  const void *other_contents, uint32_t other_size, size_t element_size
+) {
+  if (self_contents == other_contents) {
+    *self_size = other_size;
+    return self_contents;
+  }
   void *new_contents = _array__reserve(self_contents, self_capacity, element_size, other_size);
   *self_size = other_size;
   if (other_size > 0) {
-    memcpy(new_contents, other_contents, other_size * element_size);
+    memmove(new_contents, other_contents, (size_t)other_size * element_size);
   }
   return new_contents;
 }
@@ -261,41 +268,113 @@ static inline void *_array__grow(void *contents, uint32_t size, uint32_t *capaci
 }
 
 /// This is not what you're looking for, see `array_splice`.
-static inline void *_array__splice(void *self_contents, uint32_t *size, uint32_t *capacity,
-                                 size_t element_size,
-                                 uint32_t index, uint32_t old_count,
-                                 uint32_t new_count, const void *elements) {
-  uint32_t new_size = *size + new_count - old_count;
+#if defined(__GNUC__) || defined(__clang__)
+static TS_COLD TS_UNUSED
+#else
+static inline
+#endif
+void *_array__splice_aliased(
+  void *self_contents, uint32_t *size, uint32_t *capacity,
+  size_t element_size,
+  uint32_t index, uint32_t old_count,
+  uint32_t new_count, size_t src_offset
+) {
+  uint32_t old_size = *size;
+  uint32_t new_size = old_size - old_count + new_count;
   uint32_t old_end = index + old_count;
   uint32_t new_end = index + new_count;
-  ts_assert(old_end <= *size);
+
+  size_t old_size_bytes = (size_t)old_size * element_size;
+  size_t idx_bytes = (size_t)index * element_size;
+  size_t old_end_bytes = (size_t)old_end * element_size;
+  size_t new_end_bytes = (size_t)new_end * element_size;
+  size_t src_bytes = (size_t)new_count * element_size;
+  ts_assert(src_bytes <= old_size_bytes - src_offset);
+
+  char *contents = (char *)_array__reserve(self_contents, capacity, element_size, new_size);
+
+  if (new_count <= old_count) {
+    // Shrinking or same size: `[index, new_end)` does not reach `[old_end, old_size)`,
+    // so copy the source into place first, then pull the tail left.
+    memmove(contents + idx_bytes, contents + src_offset, src_bytes);
+    if (old_size > old_end && new_end != old_end) {
+      memmove(contents + new_end_bytes, contents + old_end_bytes, old_size_bytes - old_end_bytes);
+    }
+  } else {
+    // Growing: shift the tail right first. Everything in `[0, old_end)` stays in place,
+    // while `[old_end, old_size)` moves right by `new_end_bytes - old_end_bytes`.
+    if (old_size > old_end) {
+      memmove(contents + new_end_bytes, contents + old_end_bytes, old_size_bytes - old_end_bytes);
+    }
+    size_t src_end = src_offset + src_bytes;
+    size_t left_bytes = 0;
+    if (src_offset < old_end_bytes) {
+      size_t left_end = src_end < old_end_bytes ? src_end : old_end_bytes;
+      left_bytes = left_end - src_offset;
+      memmove(contents + idx_bytes, contents + src_offset, left_bytes);
+    }
+    size_t right_bytes = src_bytes - left_bytes;
+    if (right_bytes > 0) {
+      size_t delta_bytes = new_end_bytes - old_end_bytes;
+      size_t right_src = (src_offset > old_end_bytes ? src_offset : old_end_bytes) + delta_bytes;
+      memcpy(contents + idx_bytes + left_bytes, contents + right_src, right_bytes);
+    }
+  }
+
+  *size = new_size;
+  return contents;
+}
+
+/// This is not what you're looking for, see `array_splice`.
+static inline void *_array__splice(
+  void *self_contents, uint32_t *size, uint32_t *capacity,
+  size_t element_size,
+  uint32_t index, uint32_t old_count,
+  uint32_t new_count, const void *elements
+) {
+  uint32_t old_size = *size;
+  uint32_t new_size = old_size - old_count + new_count;
+  uint32_t old_end = index + old_count;
+  uint32_t new_end = index + new_count;
+  ts_assert(old_end <= old_size);
+
+  if (new_count > 0 && elements) {
+    size_t old_size_bytes = (size_t)old_size * element_size;
+    uintptr_t src_offset = (uintptr_t)elements - (uintptr_t)self_contents;
+    if (TS_UNLIKELY(src_offset < old_size_bytes)) {
+      return _array__splice_aliased(
+        self_contents, size, capacity, element_size,
+        index, old_count, new_count, (size_t)src_offset
+      );
+    }
+  }
 
   void *new_contents = _array__reserve(self_contents, capacity, element_size, new_size);
 
   char *contents = (char *)new_contents;
-  if (*size > old_end) {
+  if (old_size > old_end && new_end != old_end) {
     memmove(
-      contents + new_end * element_size,
-      contents + old_end * element_size,
-      (*size - old_end) * element_size
+      contents + (size_t)new_end * element_size,
+      contents + (size_t)old_end * element_size,
+      (size_t)(old_size - old_end) * element_size
     );
   }
   if (new_count > 0) {
     if (elements) {
       memcpy(
-        (contents + index * element_size),
+        contents + (size_t)index * element_size,
         elements,
-        new_count * element_size
+        (size_t)new_count * element_size
       );
     } else {
       memset(
-        (contents + index * element_size),
+        contents + (size_t)index * element_size,
         0,
-        new_count * element_size
+        (size_t)new_count * element_size
       );
     }
   }
-  *size += new_count - old_count;
+  *size = new_size;
 
   return new_contents;
 }

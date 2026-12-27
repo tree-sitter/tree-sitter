@@ -70,6 +70,7 @@ tree-sitter-tags.workspace = true
 schemars.workspace = true
 
 [dev-dependencies]
+cc.workspace = true
 encoding_rs = "0.8.35"
 tree_sitter_proc_macro = { package = "tree-sitter-tests-proc-macro", path = "src/tests/proc_macro" }
 widestring = "1.2.1"
