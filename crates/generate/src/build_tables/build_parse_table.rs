@@ -1412,7 +1412,7 @@ impl<'a> ParseTableBuilder<'a> {
                 if item.production(self.syntax_grammar).requires_eof_lookahead {
                     self.parse_table.states[state_id as usize].has_eof_gated_reduce = true;
                 }
-                for lookahead in self.item_set_builder.lookaheads.get(*lookaheads).iter() {
+                for lookahead in self.item_set_builder.lookaheads.iter(*lookaheads) {
                     if item.production(self.syntax_grammar).requires_eof_lookahead
                         && lookahead != Symbol::End
                     {
@@ -1694,8 +1694,7 @@ impl<'a> ParseTableBuilder<'a> {
                     } else if self
                         .item_set_builder
                         .lookaheads
-                        .get(entry.lookaheads)
-                        .contains(keyword_capture_token)
+                        .contains(entry.lookaheads, keyword_capture_token)
                     {
                         Some(entry.following_reserved_word_set)
                     } else {
@@ -1776,8 +1775,7 @@ impl<'a> ParseTableBuilder<'a> {
             } else if self
                 .item_set_builder
                 .lookaheads
-                .get(*lookaheads)
-                .contains(conflicting_lookahead)
+                .contains(*lookaheads, conflicting_lookahead)
             {
                 conflicting_items.insert(item);
             }

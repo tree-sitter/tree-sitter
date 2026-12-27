@@ -539,7 +539,7 @@ impl<'a> ParseItemSetBuilder<'a> {
             inherits_fields,
             inlines,
             key_map,
-            lookaheads: LookaheadSetPool::new(),
+            lookaheads: LookaheadSetPool::new(indexer),
             transitive_closure_additions: Vec::new(),
             symbol_groups: Vec::with_capacity(variable_count),
             finished_addition_starts: Vec::with_capacity(variable_count),
@@ -632,7 +632,7 @@ impl<'a> ParseItemSetBuilder<'a> {
         for (symbol, set) in &result.first_sets {
             result
                 .first_set_ids
-                .insert(*symbol, result.lookaheads.intern_ref(set));
+                .insert(*symbol, result.lookaheads.intern_token_set(set));
         }
 
         // To compute an item set's transitive closure, we find each item in the set
@@ -666,7 +666,7 @@ impl<'a> ParseItemSetBuilder<'a> {
         let empty_lookaheads = TokenSet::new();
         let mut eof_lookaheads = TokenSet::new();
         eof_lookaheads.insert(Symbol::End);
-        let eof_lookahead_id = result.lookaheads.intern_ref(&eof_lookaheads);
+        let eof_lookahead_id = result.lookaheads.intern_token_set(&eof_lookaheads);
         let mut stack = Vec::new();
         let mut follow_set_info_by_non_terminal = FxHashMap::<usize, FollowSetInfo>::default();
         let mut additions = vec![Vec::new(); syntax_grammar.variables.len()];
@@ -747,7 +747,9 @@ impl<'a> ParseItemSetBuilder<'a> {
                     continue;
                 }
                 let info = AdditionInfo {
-                    lookaheads: result.lookaheads.intern_ref(&follow_set_info.lookaheads),
+                    lookaheads: result
+                        .lookaheads
+                        .intern_token_set(&follow_set_info.lookaheads),
                     reserved_lookaheads: follow_set_info.reserved_lookaheads,
                     propagates_lookaheads: follow_set_info.propagation == Propagation::All,
                     contains_word: syntax_grammar
@@ -912,8 +914,7 @@ impl<'a> ParseItemSetBuilder<'a> {
                     // An `eof()` production can only be followed by the end of input.
                     let (lookaheads, following_reserved_word_set) =
                         if self.syntax_grammar.production(id).requires_eof_lookahead {
-                            let end = if self.lookaheads.get(entry.lookaheads).contains(Symbol::End)
-                            {
+                            let end = if self.lookaheads.contains(entry.lookaheads, Symbol::End) {
                                 self.lookaheads.singleton(Symbol::End)
                             } else {
                                 LookaheadSetPool::EMPTY
@@ -988,7 +989,7 @@ impl<'a> ParseItemSetBuilder<'a> {
             // The end of input also follows some additions if it follows the non-terminal.
             let end_of_input_additions = &self.end_of_input_additions[nt];
             if !end_of_input_additions.is_empty()
-                && self.lookaheads.get(following_tokens).contains(Symbol::End)
+                && self.lookaheads.contains(following_tokens, Symbol::End)
             {
                 for &(rank, pos) in end_of_input_additions {
                     if let Some(pos) = pos
@@ -1067,7 +1068,7 @@ impl<'a> ParseItemSetBuilder<'a> {
         let nt = usize::from(non_terminal);
         let SymbolGroup { start, end, .. } = self.symbol_groups[nt][group];
         let follows_eof = !self.end_of_input_additions[nt].is_empty()
-            && self.lookaheads.get(following_tokens).contains(Symbol::End);
+            && self.lookaheads.contains(following_tokens, Symbol::End);
         let mut kernel = ParseItemSet::default();
         for addition in &self.transitive_closure_additions[nt][start as usize..end as usize] {
             let mut lookaheads = addition.info.lookaheads;
@@ -1150,7 +1151,7 @@ impl<'a> ParseItemSetBuilder<'a> {
                     // The rest can match nothing at the end of input, so the end of input can
                     // follow this non-terminal if it can follow the item.
                     if steps_are_eof_nullable(&self.eof_nullable, rest)
-                        && self.lookaheads.get(entry.lookaheads).contains(Symbol::End)
+                        && self.lookaheads.contains(entry.lookaheads, Symbol::End)
                     {
                         following_tokens = self.lookaheads.insert(following_tokens, Symbol::End);
                     }
@@ -1161,7 +1162,7 @@ impl<'a> ParseItemSetBuilder<'a> {
 
             // Reserved words only follow along with the word token.
             let following_reserved_tokens = if let Some(word_token) = self.syntax_grammar.word_token
-                && self.lookaheads.get(following_tokens).contains(word_token)
+                && self.lookaheads.contains(following_tokens, word_token)
             {
                 following_reserved_tokens
             } else {

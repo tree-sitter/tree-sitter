@@ -6,12 +6,14 @@ mod item_set_builder;
 mod minimize_parse_table;
 mod token_conflicts;
 
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, hash::BuildHasher as _};
 
 pub use build_lex_table::LARGE_CHARACTER_RANGE_COUNT;
 use build_parse_table::BuildTableResult;
 pub use build_parse_table::{AmbiguousExtraError, ConflictError, ParseTableBuilderError};
+use hashbrown::HashTable;
 use log::{debug, info};
+use rustc_hash::FxBuildHasher;
 
 use self::{
     build_lex_table::build_lex_table,
@@ -105,6 +107,93 @@ impl SymbolIndexer {
     /// non-terminal.
     const fn symbol_count(self) -> u32 {
         self.token_count() + self.non_terminal_count
+    }
+
+    const fn token_word_count(self) -> u32 {
+        self.token_count().div_ceil(64)
+    }
+}
+
+/// The id of a set in [`TokenSets`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct TokenSetId(u32);
+
+impl TokenSetId {
+    pub(crate) const ZERO: Self = Self(0);
+}
+
+/// Sets of tokens, as bitsets by [`SymbolIndexer::index`]. Each distinct set is stored once, under
+/// an id.
+pub struct TokenSets {
+    /// How many `u64`s each set has.
+    words: u32,
+    /// The distinct sets, `words` each, by id.
+    sets: Vec<u64>,
+    /// The ids of the sets in `sets`.
+    set_ids: HashTable<TokenSetId>,
+}
+
+impl TokenSets {
+    pub(crate) const fn new(words: u32) -> Self {
+        Self {
+            words,
+            sets: Vec::new(),
+            set_ids: HashTable::new(),
+        }
+    }
+
+    #[inline]
+    fn slice(sets: &[u64], words: u32, id: TokenSetId) -> &[u64] {
+        let start = id.0 as usize * words as usize;
+        &sets[start..start + words as usize]
+    }
+
+    #[inline]
+    pub(crate) fn get(&self, id: TokenSetId) -> &[u64] {
+        Self::slice(&self.sets, self.words, id)
+    }
+
+    #[inline]
+    pub(crate) fn contains(&self, id: TokenSetId, position: usize) -> bool {
+        Self::has_bit(self.get(id), position)
+    }
+
+    pub(crate) fn intern(&mut self, set: &[u64]) -> TokenSetId {
+        let hash = FxBuildHasher.hash_one(set);
+        if let Some(&id) = self.set_ids.find(hash, |&id| self.get(id) == set) {
+            return id;
+        }
+        debug_assert_eq!(set.len(), self.words as usize);
+        let id = TokenSetId(u32::try_from(self.sets.len() / self.words as usize).unwrap());
+        self.sets.extend_from_slice(set);
+        self.set_ids.insert_unique(hash, id, |&id| {
+            FxBuildHasher.hash_one(Self::slice(&self.sets, self.words, id))
+        });
+        id
+    }
+
+    pub(crate) fn reintern(&mut self, id: TokenSetId, set: &[u64]) -> TokenSetId {
+        if self.get(id) == set {
+            id
+        } else {
+            self.intern(set)
+        }
+    }
+
+    #[inline]
+    pub(crate) const fn set_bit(bits: &mut [u64], index: usize) {
+        bits[index / 64] |= 1 << (index % 64);
+    }
+
+    #[inline]
+    pub(crate) const fn has_bit(bits: &[u64], index: usize) -> bool {
+        bits[index / 64] & (1 << (index % 64)) != 0
+    }
+
+    pub(crate) fn is_subset(set: &[u64], superset: &[u64]) -> bool {
+        set.iter()
+            .zip(superset)
+            .all(|(word, super_word)| word & !super_word == 0)
     }
 }
 

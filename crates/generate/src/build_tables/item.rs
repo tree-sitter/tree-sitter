@@ -1,14 +1,15 @@
 use std::{
     cmp::Ordering,
     fmt,
-    hash::{BuildHasherDefault, Hash, Hasher},
+    hash::{Hash, Hasher},
 };
 
 use hashbrown::{HashTable, hash_table};
-use indexmap::IndexSet;
 use rustc_hash::{FxHashMap, FxHasher};
 
 use crate::{
+    bitvec::SetBitsIter,
+    build_tables::{SymbolIndexer, TokenSetId, TokenSets},
     grammars::{LexicalGrammar, ProdRef, ProductionStep, ReservedWordSetId, SyntaxGrammar},
     rules::{Associativity, Precedence, Symbol, SymbolView, TokenSet},
     strpool::{StrId, StrPool},
@@ -405,10 +406,10 @@ pub struct ParseItem<'a> {
     pub has_preceding_inherited_fields: bool,
 }
 
-/// Interned lookahead set. An index into a [`LookaheadPool`]. Ids are canonical,
+/// Interned lookahead set. Index into [`LookaheadSetPool`]. Ids are canonical,
 /// so id equality is equivalent to underlying [`TokenSet`] equality.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct LookaheadSetId(u32);
+pub struct LookaheadSetId(TokenSetId);
 
 impl Default for LookaheadSetId {
     fn default() -> Self {
@@ -416,9 +417,11 @@ impl Default for LookaheadSetId {
     }
 }
 
-/// Interner for lookahead [`TokenSet`]s. Item-set entries store ids.
+/// Interner for lookahead sets, backed by flat [`TokenSets`] word slices.
 pub struct LookaheadSetPool {
-    sets: IndexSet<TokenSet, BuildHasherDefault<FxHasher>>,
+    indexer: SymbolIndexer,
+    sets: TokenSets,
+    scratch: Vec<u64>,
     union_memo: FxHashMap<(LookaheadSetId, LookaheadSetId), LookaheadSetId>,
     insert_memo: FxHashMap<(LookaheadSetId, Symbol), LookaheadSetId>,
     last_union_key: (LookaheadSetId, LookaheadSetId),
@@ -426,37 +429,50 @@ pub struct LookaheadSetPool {
 }
 
 impl LookaheadSetPool {
-    pub const EMPTY: LookaheadSetId = LookaheadSetId(0);
+    pub const EMPTY: LookaheadSetId = LookaheadSetId(TokenSetId::ZERO);
 
     #[must_use]
-    pub fn new() -> Self {
+    pub(crate) fn new(indexer: SymbolIndexer) -> Self {
+        let words = indexer.token_word_count();
+        let scratch = vec![0u64; words as usize];
         let mut pool = Self {
-            sets: IndexSet::default(),
+            indexer,
+            sets: TokenSets::new(words),
+            scratch,
             union_memo: FxHashMap::default(),
             insert_memo: FxHashMap::default(),
             last_union_key: (Self::EMPTY, Self::EMPTY),
             last_union_val: Self::EMPTY,
         };
-        let empty = pool.intern(TokenSet::new());
+        let empty = LookaheadSetId(pool.sets.intern(&pool.scratch));
         debug_assert_eq!(empty, Self::EMPTY);
         pool
     }
 
+    #[inline]
     #[must_use]
-    pub fn get(&self, id: LookaheadSetId) -> &TokenSet {
-        &self.sets[id.0 as usize]
+    pub fn words(&self, id: LookaheadSetId) -> &[u64] {
+        self.sets.get(id.0)
     }
 
-    pub fn intern(&mut self, set: TokenSet) -> LookaheadSetId {
-        let (index, _) = self.sets.insert_full(set);
-        LookaheadSetId(index as u32)
+    #[inline]
+    #[must_use]
+    pub fn contains(&self, id: LookaheadSetId, symbol: Symbol) -> bool {
+        self.sets.contains(id.0, self.indexer.index(symbol))
     }
 
-    pub fn intern_ref(&mut self, set: &TokenSet) -> LookaheadSetId {
-        if let Some(index) = self.sets.get_index_of(set) {
-            return LookaheadSetId(index as u32);
+    #[inline]
+    pub fn iter(&self, id: LookaheadSetId) -> impl Iterator<Item = Symbol> + '_ {
+        let indexer = self.indexer;
+        SetBitsIter::new(self.words(id)).map(move |pos| indexer.symbol(pos))
+    }
+
+    pub fn intern_token_set(&mut self, set: &TokenSet) -> LookaheadSetId {
+        self.scratch.fill(0);
+        for symbol in set.iter() {
+            TokenSets::set_bit(&mut self.scratch, self.indexer.index(symbol));
         }
-        self.intern(set.clone())
+        LookaheadSetId(self.sets.intern(&self.scratch))
     }
 
     pub fn singleton(&mut self, symbol: Symbol) -> LookaheadSetId {
@@ -464,15 +480,16 @@ impl LookaheadSetPool {
     }
 
     pub fn insert(&mut self, id: LookaheadSetId, symbol: Symbol) -> LookaheadSetId {
-        if self.get(id).contains(symbol) {
+        let pos = self.indexer.index(symbol);
+        if self.sets.contains(id.0, pos) {
             return id;
         }
         if let Some(&result) = self.insert_memo.get(&(id, symbol)) {
             return result;
         }
-        let mut set = self.get(id).clone();
-        set.insert(symbol);
-        let result = self.intern(set);
+        self.scratch.copy_from_slice(self.sets.get(id.0));
+        TokenSets::set_bit(&mut self.scratch, pos);
+        let result = LookaheadSetId(self.sets.intern(&self.scratch));
         self.insert_memo.insert((id, symbol), result);
         result
     }
@@ -507,9 +524,23 @@ impl LookaheadSetPool {
     #[cold]
     #[inline(never)]
     fn union_miss(&mut self, key: (LookaheadSetId, LookaheadSetId)) -> LookaheadSetId {
-        let mut set = self.get(key.0).clone();
-        set.insert_all(self.get(key.1));
-        let result = self.intern(set);
+        let left = self.sets.get(key.0.0);
+        let right = self.sets.get(key.1.0);
+        let mut eq_left = true;
+        let mut eq_right = true;
+        for ((dst, &l), &r) in self.scratch.iter_mut().zip(left).zip(right) {
+            let u = l | r;
+            *dst = u;
+            eq_left &= u == l;
+            eq_right &= u == r;
+        }
+        let result = if eq_left {
+            key.0
+        } else if eq_right {
+            key.1
+        } else {
+            LookaheadSetId(self.sets.intern(&self.scratch))
+        };
         self.union_memo.insert(key, result);
         result
     }
@@ -857,7 +888,12 @@ impl fmt::Display for ParseItemSetDisplay<'_> {
                 f,
                 "{}\t{}",
                 ParseItemDisplay(&entry.item, self.1, self.2, self.3),
-                TokenSetDisplay(self.4.get(entry.lookaheads), self.1, self.2, self.3),
+                TokenSetDisplay(
+                    &self.4.iter(entry.lookaheads).collect(),
+                    self.1,
+                    self.2,
+                    self.3,
+                ),
             )?;
             if entry.following_reserved_word_set != ReservedWordSetId::default() {
                 write!(

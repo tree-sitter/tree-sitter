@@ -1,14 +1,14 @@
 use std::{
     cmp::Ordering,
-    hash::{BuildHasher as _, Hash, Hasher},
+    hash::{Hash, Hasher},
     mem,
 };
 
 use hashbrown::HashTable;
 use log::{Level, debug, log_enabled};
-use rustc_hash::{FxBuildHasher, FxHashSet, FxHasher};
+use rustc_hash::{FxHashSet, FxHasher};
 
-use super::{SymbolIndexer, token_conflicts::TokenConflictMap};
+use super::{SymbolIndexer, TokenSetId, TokenSets, token_conflicts::TokenConflictMap};
 use crate::{
     OptLevel,
     grammars::{LexicalGrammar, SyntaxGrammar, VariableType},
@@ -53,86 +53,6 @@ pub fn minimize_parse_table(
     }
     minimizer.remove_unit_reductions();
     minimizer.compact_and_reorder_states();
-}
-
-/// The id of a set in [`TokenSets`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct TokenSetId(u32);
-
-/// Sets of tokens, as bitsets by [`SymbolIndexer::index`]. Each distinct set is stored once, under
-/// an id.
-struct TokenSets {
-    /// How many `u64`s each set has.
-    words: u32,
-    /// The distinct sets, `words` each, by id.
-    sets: Vec<u64>,
-    /// The ids of the sets in `sets`.
-    set_ids: HashTable<TokenSetId>,
-}
-
-impl TokenSets {
-    const fn new(words: u32) -> Self {
-        Self {
-            words,
-            sets: Vec::new(),
-            set_ids: HashTable::new(),
-        }
-    }
-
-    /// The set with id `id` in `sets`, whose sets have `words` words each.
-    fn slice(sets: &[u64], words: u32, id: TokenSetId) -> &[u64] {
-        let start = id.0 as usize * words as usize;
-        &sets[start..start + words as usize]
-    }
-
-    /// The set with id `id`.
-    fn get(&self, id: TokenSetId) -> &[u64] {
-        Self::slice(&self.sets, self.words, id)
-    }
-
-    /// Whether the set with id `id` has the token at `position`.
-    fn contains(&self, id: TokenSetId, position: usize) -> bool {
-        Self::has_bit(self.get(id), position)
-    }
-
-    /// The id of `set`, adding it if it's new.
-    fn intern(&mut self, set: &[u64]) -> TokenSetId {
-        let hash = FxBuildHasher.hash_one(set);
-        if let Some(&id) = self.set_ids.find(hash, |&id| self.get(id) == set) {
-            return id;
-        }
-        let id = TokenSetId((self.sets.len() / self.words as usize) as u32);
-        self.sets.extend_from_slice(set);
-        self.set_ids.insert_unique(hash, id, |&id| {
-            FxBuildHasher.hash_one(Self::slice(&self.sets, self.words, id))
-        });
-        id
-    }
-
-    /// The id of `set`, which started out as the set with id `id`: `id` itself if it hasn't
-    /// changed.
-    fn reintern(&mut self, id: TokenSetId, set: &[u64]) -> TokenSetId {
-        if self.get(id) == set {
-            id
-        } else {
-            self.intern(set)
-        }
-    }
-
-    const fn set_bit(bits: &mut [u64], index: usize) {
-        bits[index / 64] |= 1 << (index % 64);
-    }
-
-    const fn has_bit(bits: &[u64], index: usize) -> bool {
-        bits[index / 64] & (1 << (index % 64)) != 0
-    }
-
-    /// Whether `set` is a subset of `superset`.
-    fn is_subset(set: &[u64], superset: &[u64]) -> bool {
-        set.iter()
-            .zip(superset)
-            .all(|(word, super_word)| word & !super_word == 0)
-    }
 }
 
 /// The tokens that can be added to each state, as bitsets by [`SymbolIndexer::index`].
