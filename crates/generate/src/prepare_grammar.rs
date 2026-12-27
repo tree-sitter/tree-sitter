@@ -7,11 +7,7 @@ mod intern_symbols;
 mod pattern;
 mod process_inlines;
 
-use std::{
-    cmp::Ordering,
-    collections::{BTreeSet, hash_map},
-    mem,
-};
+use std::{cmp::Ordering, collections::hash_map, mem};
 
 pub use expand_repeats::ExpandRepeatsError;
 #[cfg(test)]
@@ -22,7 +18,6 @@ pub use expand_tokens::{
 };
 pub use extract_tokens::{ExtractTokensError, NonTerminalWordTokenError};
 pub use flatten_grammar::FlattenGrammarError;
-use indexmap::IndexMap;
 pub use intern_symbols::InternSymbolsError;
 pub use pattern::{PatternSpan, RegexError, RegexErrorKind};
 pub use process_inlines::ProcessInlinesError;
@@ -199,6 +194,13 @@ pub fn prepare_grammar(
     })
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum VisitState {
+    Unvisited,
+    OnPath,
+    Done,
+}
+
 /// Check for recursion cycles in the grammar that can cause infinite loops while parsing. A
 /// cycle occurs when a non-terminal can derive itself through a chain of one or more
 /// single-symbol productions (e.g., A -> A, or A -> B, B -> A).
@@ -206,29 +208,31 @@ fn validate_single_symbol_cycles(
     grammar: &SyntaxGrammar,
     str_pool: &StrPool,
 ) -> Result<(), SingleSymbolCycleError> {
-    let mut epsilon_transitions = IndexMap::new();
-    for (variable, &(start, end)) in grammar.variables.iter().zip(&grammar.var_prods) {
-        let symbols = grammar.productions[start as usize..end as usize]
+    let var_count = grammar.variables.len();
+    let mut transitions: Vec<Vec<usize>> = Vec::with_capacity(var_count);
+    for &(start, end) in &grammar.var_prods {
+        let mut nexts: Vec<usize> = grammar.productions[start as usize..end as usize]
             .iter()
-            // Only a production containing exactly one nonterminal adds an edge
+            // Only a production containing exactly one nonterminal adds an edge.
             .filter_map(|p| match grammar.steps[p.step_range()] {
-                [step] => step.non_terminal_index(),
+                [step] => step.non_terminal_index().map(usize::from),
                 _ => None,
             })
-            .map(|index| grammar.variables[usize::from(index)].name)
-            .collect::<BTreeSet<_>>();
-        epsilon_transitions.insert(variable.name, symbols);
+            .collect();
+        nexts.sort_unstable_by_key(|&idx| grammar.variables[idx].name);
+        nexts.dedup();
+        transitions.push(nexts);
     }
 
-    let mut visited = BTreeSet::new();
-    for &start_symbol in epsilon_transitions.keys() {
-        let mut path = Vec::new();
-        if let Some((start_idx, end_idx)) =
-            get_cycle(start_symbol, &epsilon_transitions, &mut visited, &mut path)
+    let mut state = vec![VisitState::Unvisited; var_count];
+    let mut path = Vec::new();
+    for start in 0..var_count {
+        if state[start] == VisitState::Unvisited
+            && let Some(cycle_start) = get_cycle(start, &transitions, &mut state, &mut path)
         {
-            let cycle_symbols = path[start_idx..=end_idx]
+            let cycle_symbols = path[cycle_start..]
                 .iter()
-                .map(|&s| str_pool.resolve(s).to_string().into())
+                .map(|&idx| str_pool.resolve(grammar.variables[idx].name).into())
                 .collect();
             return Err(SingleSymbolCycleError(cycle_symbols));
         }
@@ -239,32 +243,32 @@ fn validate_single_symbol_cycles(
 
 /// Perform a depth-first search to detect cycles in single state transitions.
 fn get_cycle(
-    current: StrId,
-    transitions: &IndexMap<StrId, BTreeSet<StrId>>,
-    visited: &mut BTreeSet<StrId>,
-    path: &mut Vec<StrId>,
-) -> Option<(usize, usize)> {
-    if let Some(first_idx) = path.iter().position(|s| *s == current) {
-        path.push(current);
-        return Some((first_idx, path.len() - 1));
+    current: usize,
+    transitions: &[Vec<usize>],
+    state: &mut [VisitState],
+    path: &mut Vec<usize>,
+) -> Option<usize> {
+    match state[current] {
+        VisitState::OnPath => {
+            let first_idx = path.iter().position(|&v| v == current).unwrap();
+            path.push(current);
+            return Some(first_idx);
+        }
+        VisitState::Done => return None,
+        VisitState::Unvisited => {}
     }
 
-    if visited.contains(&current) {
-        return None;
-    }
-
+    state[current] = VisitState::OnPath;
     path.push(current);
-    visited.insert(current);
 
-    if let Some(next_symbols) = transitions.get(&current) {
-        for next in next_symbols {
-            if let Some(cycle) = get_cycle(*next, transitions, visited, path) {
-                return Some(cycle);
-            }
+    for &next in &transitions[current] {
+        if let Some(cycle_start) = get_cycle(next, transitions, state, path) {
+            return Some(cycle_start);
         }
     }
 
     path.pop();
+    state[current] = VisitState::Done;
     None
 }
 
