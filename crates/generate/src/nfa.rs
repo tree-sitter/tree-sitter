@@ -918,8 +918,9 @@ impl<'a> NfaCursor<'a> {
         }
     }
 
-    pub fn force_reset(&mut self, states: Vec<NfaStateId>) {
-        self.state_ids = states;
+    pub fn force_reset(&mut self, states: &[NfaStateId]) {
+        self.state_ids.clear();
+        self.state_ids.extend_from_slice(states);
     }
 
     pub fn transition_chars(&self) -> impl Iterator<Item = (CharacterSetId, bool)> {

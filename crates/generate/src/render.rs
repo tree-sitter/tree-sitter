@@ -876,7 +876,7 @@ impl Generator {
         for (i, state) in lex_table.states.into_iter().enumerate() {
             add_line!(self, "case {i}:");
             indent!(self);
-            self.add_lex_state(i, state, &char_sets);
+            self.add_lex_state(&state, &char_sets);
             dedent!(self);
         }
         self.char_sets = char_sets;
@@ -894,13 +894,13 @@ impl Generator {
         add_line!(self, "");
     }
 
-    fn add_lex_state(&mut self, _state_ix: usize, state: LexState, char_sets: &CharacterSetPool) {
+    fn add_lex_state(&mut self, state: &LexState, char_sets: &CharacterSetPool) {
         if let Some(accept_action) = state.accept_action {
             add_line!(self, "ACCEPT_TOKEN({});", self.symbol_ids[&accept_action]);
         }
 
-        if let Some(eof_action) = state.eof_action {
-            add_line!(self, "if (eof) ADVANCE({});", eof_action.state);
+        if let Some(eof_state) = state.eof_state {
+            add_line!(self, "if (eof) ADVANCE({eof_state});");
         }
 
         let mut chars_copy = CharacterSet::empty();

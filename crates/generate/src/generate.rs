@@ -16,7 +16,6 @@ use thiserror::Error;
 
 mod bitvec;
 mod build_tables;
-mod dedup;
 mod grammars;
 mod nfa;
 mod node_types;

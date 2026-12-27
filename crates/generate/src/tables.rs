@@ -674,7 +674,7 @@ pub struct AdvanceAction {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LexState {
     pub accept_action: Option<Symbol>,
-    pub eof_action: Option<AdvanceAction>,
+    pub eof_state: Option<LexStateId>,
     pub advance_actions: Vec<(CharacterSetId, AdvanceAction)>,
 }
 
