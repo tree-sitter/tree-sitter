@@ -335,10 +335,6 @@ pub struct ParseTableEntry {
     pub reusable: bool,
 }
 
-/// A parse state's entries, one per symbol, sorted by symbol.
-#[derive(Clone, Debug)]
-pub struct ParseStateEntries<V>(Vec<(Symbol, V)>);
-
 /// Index into [`SymbolListPool::ranges`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct SymbolListId(u32);
@@ -469,7 +465,7 @@ impl TerminalEntries {
     pub fn insert(&mut self, pool: &mut SymbolListPool, symbol: Symbol, id: ActionListId) {
         match self.keys(pool).binary_search(&symbol) {
             Ok(index) => self.ids[index] = id,
-            Err(_) => self.insert_sorted(pool, &[(symbol, id)]),
+            Err(_) => self.insert_sorted(pool, &[(symbol, id)], &mut Vec::new()),
         }
     }
 
@@ -478,6 +474,7 @@ impl TerminalEntries {
         &mut self,
         pool: &mut SymbolListPool,
         new_entries: &[(Symbol, ActionListId)],
+        merged_symbols: &mut Vec<Symbol>,
     ) {
         debug_assert!(new_entries.is_sorted_by(|a, b| a.0 < b.0));
         if new_entries.is_empty() {
@@ -490,7 +487,8 @@ impl TerminalEntries {
                 .all(|(symbol, _)| symbols.binary_search(symbol).is_err()),
         );
         let len = symbols.len() + new_entries.len();
-        let mut merged_symbols = Vec::with_capacity(len);
+        merged_symbols.clear();
+        merged_symbols.reserve(len);
         let mut merged_ids = Vec::with_capacity(len);
         let mut new_entries = new_entries.iter().peekable();
         for (&symbol, &id) in symbols.iter().zip(&self.ids) {
@@ -505,27 +503,23 @@ impl TerminalEntries {
             merged_symbols.push(new_symbol);
             merged_ids.push(new_id);
         }
-        self.symbols = pool.intern(&merged_symbols);
+        self.symbols = pool.intern(merged_symbols);
         self.ids = merged_ids;
     }
 }
 
-/// A parse state's non-terminal entries: what to do after reducing to each non-terminal.
-pub type NonterminalEntries = ParseStateEntries<GotoAction>;
+/// A parse state's non-terminal entries: what to do after reducing to each non-terminal,
+/// sorted by symbol.
+#[derive(Clone, Debug, Default)]
+pub struct NonterminalEntries(Vec<(Symbol, GotoAction)>);
 
-impl<V> Default for ParseStateEntries<V> {
-    fn default() -> Self {
-        Self(Vec::new())
-    }
-}
-
-impl<V> ParseStateEntries<V> {
+impl NonterminalEntries {
     #[must_use]
     pub const fn len(&self) -> usize {
         self.0.len()
     }
 
-    pub fn iter(&self) -> impl Iterator<Item = (&Symbol, &V)> {
+    pub fn iter(&self) -> impl Iterator<Item = (&Symbol, &GotoAction)> {
         self.0.iter().map(|(symbol, value)| (symbol, value))
     }
 
@@ -539,21 +533,26 @@ impl<V> ParseStateEntries<V> {
     }
 
     #[must_use]
-    pub fn get(&self, symbol: Symbol) -> Option<&V> {
+    pub fn get(&self, symbol: Symbol) -> Option<&GotoAction> {
         let index = self.position(symbol).ok()?;
         Some(&self.0[index].1)
     }
 
     /// Sets the value for `symbol`.
-    pub fn insert(&mut self, symbol: Symbol, value: V) {
+    pub fn insert(&mut self, symbol: Symbol, value: GotoAction) {
         match self.position(symbol) {
             Ok(index) => self.0[index].1 = value,
             Err(index) => self.0.insert(index, (symbol, value)),
         }
     }
 
+    /// Sets the action of the entry at `index`.
+    pub fn set_at(&mut self, index: usize, value: GotoAction) {
+        self.0[index].1 = value;
+    }
+
     /// Adds an entry for `symbol`, which must sort after every symbol these have.
-    pub fn push(&mut self, symbol: Symbol, value: V) {
+    pub fn push(&mut self, symbol: Symbol, value: GotoAction) {
         debug_assert!(self.0.last().is_none_or(|&(last, _)| last < symbol));
         self.0.push((symbol, value));
     }
@@ -563,16 +562,17 @@ impl<V> ParseStateEntries<V> {
     }
 
     #[must_use]
-    pub fn as_slice(&self) -> &[(Symbol, V)] {
+    pub fn as_slice(&self) -> &[(Symbol, GotoAction)] {
         &self.0
     }
 
     /// Merges `other` into these entries, both sorted by symbol, keeping this one's entry for a
     /// symbol both have. `new_entries` is a buffer for `other`'s entries that this one lacks.
-    pub fn merge_sorted(&mut self, other: &[(Symbol, V)], new_entries: &mut Vec<(Symbol, V)>)
-    where
-        V: Copy,
-    {
+    pub fn merge_sorted(
+        &mut self,
+        other: &[(Symbol, GotoAction)],
+        new_entries: &mut Vec<(Symbol, GotoAction)>,
+    ) {
         // Most merges are between lists with the same symbols.
         if self.0.len() == other.len()
             && self
@@ -600,10 +600,7 @@ impl<V> ParseStateEntries<V> {
 
     /// Inserts `new_entries`, sorted by symbol, into `self`, also sorted by symbol, which
     /// have none of their symbols.
-    pub fn insert_sorted(&mut self, new_entries: &[(Symbol, V)])
-    where
-        V: Copy,
-    {
+    pub fn insert_sorted(&mut self, new_entries: &[(Symbol, GotoAction)]) {
         debug_assert!(new_entries.is_sorted_by_key(|&(symbol, _)| symbol));
         let Some(&filler) = new_entries.first() else {
             return;
@@ -618,15 +615,6 @@ impl<V> ParseStateEntries<V> {
             self.0[at + j] = entry;
             end = at;
         }
-    }
-}
-
-impl<V> IntoIterator for ParseStateEntries<V> {
-    type Item = (Symbol, V);
-    type IntoIter = std::vec::IntoIter<(Symbol, V)>;
-
-    fn into_iter(self) -> Self::IntoIter {
-        self.0.into_iter()
     }
 }
 
@@ -722,33 +710,22 @@ impl ParseState {
                 }
             }))
     }
-
-    pub fn update_nonterminal_references<F>(&mut self, mut f: F)
-    where
-        F: FnMut(ParseStateId, &Self) -> ParseStateId,
-    {
-        let mut updates = Vec::new();
-        for (index, (_, action)) in self.nonterminal_entries.iter().enumerate() {
-            if let GotoAction::Goto(other_state) = action {
-                let result = f(*other_state, self);
-                if result != *other_state {
-                    updates.push((index, result));
-                }
-            }
-        }
-        for (index, new_state) in updates {
-            self.nonterminal_entries.0[index].1 = GotoAction::Goto(new_state);
-        }
-    }
 }
 
 impl ParseTable {
-    pub fn remap_terminal_references(&mut self, mut f: impl FnMut(ParseStateId) -> ParseStateId) {
+    /// Remaps every referenced [`ParseStateId`] in both nonterminal goto entries and live
+    /// terminal action lists in-place.
+    pub fn remap_state_ids(&mut self, mut f: impl FnMut(ParseStateId) -> ParseStateId) {
         self.action_lists
             .remap_scratch
             .resize(self.action_lists.len(), false);
         self.action_lists.remap_scratch.fill(false);
-        for state in &self.states {
+        for state in &mut self.states {
+            for (_, action) in &mut state.nonterminal_entries.0 {
+                if let GotoAction::Goto(target) = action {
+                    *target = f(*target);
+                }
+            }
             for id in state.terminal_entries.ids() {
                 self.action_lists.remap_scratch[id.index()] = true;
             }
@@ -772,7 +749,7 @@ impl ParseTable {
 mod tests {
     use super::*;
 
-    // `remap_terminal_references` must remap only the pool slots some state references.
+    // `remap_state_ids` must remap only the pool slots some state references.
     // Dead slots (e.g. left by remove_unit_reductions' COW) can hold Shift targets
     // outside the remap's domain, so touching them would panic or corrupt. Here, slot 0
     // is live, slot 1 is dead, and the closure is defined only for state 0. A regressed
@@ -802,7 +779,7 @@ mod tests {
 
         // Slot 1 is unreferenced, so `f` must never see state 1 (else this indexes out of bounds).
         let replacement = [7];
-        table.remap_terminal_references(|state| replacement[state as usize]);
+        table.remap_state_ids(|state| replacement[state as usize]);
 
         assert!(matches!(
             table.action_lists.get(ActionListId::new(0, false))[0],

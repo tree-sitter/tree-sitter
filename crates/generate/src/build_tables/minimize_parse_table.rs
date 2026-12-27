@@ -6,7 +6,7 @@ use std::{
 
 use hashbrown::HashTable;
 use log::{Level, debug, log_enabled};
-use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet, FxHasher};
+use rustc_hash::{FxBuildHasher, FxHashSet, FxHasher};
 
 use super::{SymbolIndexer, token_conflicts::TokenConflictMap};
 use crate::{
@@ -15,8 +15,8 @@ use crate::{
     rules::{AliasMap, Symbol, SymbolView, TokenSet},
     strpool::StrPool,
     tables::{
-        ActionList, ActionListId, ActionListInterner, GotoAction, ParseAction, ParseState,
-        ParseStateEntries, ParseStateId, ParseTable, SymbolListPool, TerminalEntries,
+        ActionList, ActionListId, ActionListInterner, GotoAction, NonterminalEntries, ParseAction,
+        ParseState, ParseStateId, ParseTable, SymbolListPool, TerminalEntries,
     },
 };
 
@@ -52,8 +52,7 @@ pub fn minimize_parse_table(
         minimizer.merge_compatible_states();
     }
     minimizer.remove_unit_reductions();
-    minimizer.remove_unused_states();
-    minimizer.reorder_states_by_descending_size();
+    minimizer.compact_and_reorder_states();
 }
 
 /// The id of a set in [`TokenSets`].
@@ -373,6 +372,7 @@ struct StateMerger<'m, 'a> {
     touched: Vec<ParseStateId>,
     /// Scratch for [`Self::commit_tentative_merges`]: the entries a group gains from another.
     terminal_scratch: Vec<(Symbol, ActionListId)>,
+    symbol_scratch: Vec<Symbol>,
     nonterminal_scratch: Vec<(Symbol, GotoAction)>,
     /// Scratch for [`Self::commit_tentative_merges`]: the sets it builds for a merged group before
     /// interning them, `words` each, one after another: the tokens that every state in the group
@@ -480,14 +480,15 @@ impl<'m, 'a> StateMerger<'m, 'a> {
             tentative_next: (0..state_count as ParseStateId).collect(),
             touched: Vec::new(),
             terminal_scratch: Vec::new(),
+            symbol_scratch: Vec::new(),
             nonterminal_scratch: Vec::new(),
             set_scratch: Vec::new(),
         }
     }
 
-    /// Merges the states, and returns the states of each group in order of their lowest state,
-    /// and the group of each state.
-    fn merge(mut self) -> (Vec<Vec<ParseStateId>>, Vec<ParseStateId>) {
+    /// Merges the states and returns `(group_count, group_ids_by_state_id)`, where each group
+    /// is numbered in order of its lowest (root) state.
+    fn merge(mut self) -> (usize, Vec<ParseStateId>) {
         let state_count = self.states.len();
         let core_count = 1 + self.states.iter().map(|state| state.core_id).max().unwrap() as usize;
         let mut state_ids_by_core = vec![Vec::new(); core_count];
@@ -500,38 +501,40 @@ impl<'m, 'a> StateMerger<'m, 'a> {
         for state_ids in &state_ids_by_core {
             kept.clear();
             for &state_id in state_ids {
-                // A merge can join two of the core's groups, leaving the higher root behind.
-                kept.retain(|&kept_root| self.parents[kept_root as usize] == kept_root);
-                // The state may already be in one of the core's groups, merged as the successor
-                // of an earlier state.
-                let root = self.find_root(state_id);
-                if kept.contains(&root) {
+                // Only states of the same core can merge, and a group's root is always its lowest
+                // state, so if `state_id` is no longer its own parent it was already merged into a
+                // lower root of this core (already in `kept`), e.g. as the successor of an earlier
+                // state.
+                if self.parents[state_id as usize] != state_id {
                     continue;
                 }
                 let merged = kept
                     .iter()
-                    .any(|&kept_root| self.try_merge(kept_root, root));
-                if !merged {
-                    kept.push(root);
+                    .any(|&kept_root| self.try_merge(kept_root, state_id));
+                if merged {
+                    // A merge can join two of the core's groups, leaving the higher root behind.
+                    kept.retain(|&kept_root| self.parents[kept_root as usize] == kept_root);
+                } else {
+                    kept.push(state_id);
                 }
             }
         }
 
-        let mut state_ids_by_group_id = Vec::new();
+        let mut group_count = 0usize;
         let mut group_ids_by_state_id = Vec::with_capacity(state_count);
         for state_id in 0..state_count as ParseStateId {
             let root = self.find_root(state_id);
             let group_id = if root == state_id {
-                state_ids_by_group_id.push(Vec::new());
-                state_ids_by_group_id.len() as ParseStateId - 1
+                let id = group_count as ParseStateId;
+                group_count += 1;
+                id
             } else {
                 // INVARIANT: a root is its group's lowest state, so it already has a group id.
                 group_ids_by_state_id[root as usize]
             };
-            state_ids_by_group_id[group_id as usize].push(state_id);
             group_ids_by_state_id.push(group_id);
         }
-        (state_ids_by_group_id, group_ids_by_state_id)
+        (group_count, group_ids_by_state_id)
     }
 
     /// The root of `state_id`'s group.
@@ -706,6 +709,7 @@ impl<'m, 'a> StateMerger<'m, 'a> {
         let (tokens, rest) = rest.split_at_mut(words);
         let (reserved, allowed) = rest.split_at_mut(words);
         let mut terminal_scratch = mem::take(&mut self.terminal_scratch);
+        let mut symbol_scratch = mem::take(&mut self.symbol_scratch);
         let mut nonterminal_scratch = mem::take(&mut self.nonterminal_scratch);
         for i in 0..self.touched.len() {
             let root = self.touched[i];
@@ -727,8 +731,10 @@ impl<'m, 'a> StateMerger<'m, 'a> {
             }
             // Collect the new terminal entries from every member of the group.
             terminal_scratch.clear();
+            let mut other_count = 0usize;
             let mut other = self.tentative_next[root as usize];
             while other != root {
+                other_count += 1;
                 let other_tokens = self.sets.get(self.token_ids[other as usize]);
                 let other_entries = self.terminal_entries(other);
                 for (index, (&word, &other_word)) in tokens.iter().zip(other_tokens).enumerate() {
@@ -767,13 +773,20 @@ impl<'m, 'a> StateMerger<'m, 'a> {
                 // Nothing reads the entries of a state whose group has merged into another.
                 let other_state = &mut self.states[other as usize];
                 other_state.terminal_entries = TerminalEntries::default();
-                other_state.nonterminal_entries = ParseStateEntries::default();
+                other_state.nonterminal_entries = NonterminalEntries::default();
                 self.parents[other as usize] = root;
 
                 other = self.tentative_next[other as usize];
             }
-            terminal_scratch.sort_unstable_by_key(|&(symbol, _)| symbol);
-            terminal_entries.insert_sorted(self.symbol_lists, &terminal_scratch);
+            // Entries from a single other state are already emitted in ascending symbol order.
+            if other_count > 1 {
+                terminal_scratch.sort_unstable_by_key(|&(symbol, _)| symbol);
+            }
+            terminal_entries.insert_sorted(
+                self.symbol_lists,
+                &terminal_scratch,
+                &mut symbol_scratch,
+            );
             // Each tentative group is committed once, at its root.
             self.tentative_next[root as usize] = root;
             let root_state = &mut self.states[root as usize];
@@ -792,6 +805,7 @@ impl<'m, 'a> StateMerger<'m, 'a> {
             }
         }
         self.terminal_scratch = terminal_scratch;
+        self.symbol_scratch = symbol_scratch;
         self.nonterminal_scratch = nonterminal_scratch;
         self.set_scratch = set_scratch;
     }
@@ -1084,16 +1098,34 @@ struct Minimizer<'a> {
 
 impl Minimizer<'_> {
     fn remove_unit_reductions(&mut self) {
-        let mut aliased_symbols = FxHashSet::default();
+        let mut eligible_nt: Vec<bool> = self
+            .syntax_grammar
+            .variables
+            .iter()
+            .map(|v| v.kind != VariableType::Named)
+            .collect();
         // Include appended productions, where inlining can copy an alias onto
         // the symbols that replace the inlined step.
         for step in &self.syntax_grammar.steps {
-            if step.alias().is_some() {
-                aliased_symbols.insert(step.symbol());
+            if step.alias().is_some()
+                && let Some(index) = step.symbol().non_terminal_index()
+            {
+                eligible_nt[usize::from(index)] = false;
+            }
+        }
+        for symbol in self
+            .simple_aliases
+            .keys()
+            .chain(&self.syntax_grammar.supertype_symbols)
+            .chain(&self.syntax_grammar.extra_symbols)
+        {
+            if let Some(index) = symbol.non_terminal_index() {
+                eligible_nt[usize::from(index)] = false;
             }
         }
 
-        let mut unit_reduction_symbols_by_state = FxHashMap::default();
+        let mut unit_reduction_symbols_by_state = vec![None; self.parse_table.states.len()];
+        let mut has_any = false;
         for (i, state) in self.parse_table.states.iter().enumerate() {
             if state.has_eof_gated_reduce {
                 continue;
@@ -1109,18 +1141,13 @@ impl Minimizer<'_> {
                             production_id: 0,
                             symbol,
                             ..
-                        } if !self.simple_aliases.contains_key(symbol)
-                            && !self.syntax_grammar.supertype_symbols.contains(symbol)
-                            && !self.syntax_grammar.extra_symbols.contains(symbol)
-                            && !aliased_symbols.contains(symbol)
-                            && matches!(symbol.non_terminal_index(), Some(index)
-                                    if self.syntax_grammar.variables[usize::from(index)].kind
-                                        != VariableType::Named
-                            )
+                        } if symbol
+                            .non_terminal_index()
+                            .is_some_and(|index| eligible_nt[usize::from(index)])
                             && (unit_reduction_symbol.is_none()
-                                || unit_reduction_symbol == Some(symbol)) =>
+                                || unit_reduction_symbol == Some(*symbol)) =>
                         {
-                            unit_reduction_symbol = Some(symbol);
+                            unit_reduction_symbol = Some(*symbol);
                             continue;
                         }
                         _ => {}
@@ -1137,76 +1164,76 @@ impl Minimizer<'_> {
             if let Some(symbol) = unit_reduction_symbol
                 && only_unit_reductions
             {
-                unit_reduction_symbols_by_state.insert(i as u32, *symbol);
+                unit_reduction_symbols_by_state[i] = Some(symbol);
+                has_any = true;
             }
         }
 
-        if unit_reduction_symbols_by_state.is_empty() {
+        if !has_any {
             return;
         }
 
         let mut action_list_ids = ActionListInterner::default();
-        for state_index in 0..self.parse_table.states.len() {
+        let ParseTable {
+            states,
+            action_lists,
+            ..
+        } = self.parse_table;
+        for state in states.iter_mut() {
+            // Converge non-terminal gotos first so each Shift only needs a single rewrite pass.
             let mut done = false;
             while !done {
                 done = true;
-                let ParseTable {
-                    states,
-                    action_lists,
-                    ..
-                } = self.parse_table;
-                let state = &mut states[state_index];
-
-                state.update_nonterminal_references(|other_state_id, state| {
-                    unit_reduction_symbols_by_state.get(&other_state_id).map_or(
-                        other_state_id,
-                        |symbol| {
-                            done = false;
-                            match state.nonterminal_entries.get(*symbol) {
-                                Some(GotoAction::Goto(state_id)) => *state_id,
-                                _ => other_state_id,
-                            }
-                        },
-                    )
-                });
-
-                let nonterminal_entries = &state.nonterminal_entries;
-                let unit_target = |target: ParseStateId| -> Option<ParseStateId> {
-                    let symbol = unit_reduction_symbols_by_state.get(&target)?;
-                    match nonterminal_entries.get(*symbol) {
-                        Some(GotoAction::Goto(new_target)) if *new_target != target => {
-                            Some(*new_target)
-                        }
-                        _ => None,
+                for i in 0..state.nonterminal_entries.len() {
+                    if let GotoAction::Goto(other_state_id) =
+                        state.nonterminal_entries.as_slice()[i].1
+                        && let Some(symbol) =
+                            unit_reduction_symbols_by_state[other_state_id as usize]
+                        && let Some(&GotoAction::Goto(new_state_id)) =
+                            state.nonterminal_entries.get(symbol)
+                        && new_state_id != other_state_id
+                    {
+                        state
+                            .nonterminal_entries
+                            .set_at(i, GotoAction::Goto(new_state_id));
+                        done = false;
                     }
-                };
-
-                for id in state.terminal_entries.ids_mut() {
-                    let current_actions = action_lists.get(*id);
-                    if !current_actions.iter().any(|action| {
-                        matches!(
-                            action,
-                            ParseAction::Shift { state, .. } if unit_target(*state).is_some()
-                        )
-                    }) {
-                        continue;
-                    }
-
-                    // A Shift onto a unit-reduction state (one whose only action reduces a
-                    // single `symbol`) can skip it. Shift then reduce then goto is equivalent
-                    // to shifting straight to the goto target for `symbol` in this case.
-                    let mut actions = ActionList::from_slice(current_actions);
-                    for action in &mut *actions {
-                        if let ParseAction::Shift { state: target, .. } = action
-                            && let Some(new_target) = unit_target(*target)
-                        {
-                            *target = new_target;
-                            done = false;
-                        }
-                    }
-                    let index = action_lists.intern(&mut action_list_ids, &actions);
-                    *id = ActionListId::new(index, id.reusable());
                 }
+            }
+
+            let nonterminal_entries = &state.nonterminal_entries;
+            let unit_target = |target: ParseStateId| -> Option<ParseStateId> {
+                let symbol = unit_reduction_symbols_by_state[target as usize]?;
+                match nonterminal_entries.get(symbol) {
+                    Some(&GotoAction::Goto(new_target)) if new_target != target => Some(new_target),
+                    _ => None,
+                }
+            };
+
+            for id in state.terminal_entries.ids_mut() {
+                let current_actions = action_lists.get(*id);
+                if !current_actions.iter().any(|action| {
+                    matches!(
+                        action,
+                        ParseAction::Shift { state, .. } if unit_target(*state).is_some()
+                    )
+                }) {
+                    continue;
+                }
+
+                // A Shift onto a unit-reduction state (one whose only action reduces a
+                // single `symbol`) can skip it. Shift then reduce then goto is equivalent
+                // to shifting straight to the goto target for `symbol` in this case.
+                let mut actions = ActionList::from_slice(current_actions);
+                for action in &mut *actions {
+                    if let ParseAction::Shift { state: target, .. } = action {
+                        while let Some(new_target) = unit_target(*target) {
+                            *target = new_target;
+                        }
+                    }
+                }
+                let index = action_lists.intern(&mut action_list_ids, &actions);
+                *id = ActionListId::new(index, id.reusable());
             }
         }
     }
@@ -1214,9 +1241,8 @@ impl Minimizer<'_> {
     fn merge_compatible_states(&mut self) {
         let mut states = mem::take(&mut self.parse_table.states);
         let mut symbol_lists = mem::take(&mut self.parse_table.symbol_lists);
-        let (state_ids_by_group_id, group_ids_by_state_id) =
+        let (group_count, group_ids_by_state_id) =
             StateMerger::new(self, &mut states, &mut symbol_lists).merge();
-        self.parse_table.states = states;
         self.parse_table.symbol_lists = symbol_lists;
 
         // The runtime needs the error and start states to hold ids 0 and 1. `merge`
@@ -1225,18 +1251,21 @@ impl Minimizer<'_> {
 
         // Create a list of new parse states: one state for each group of old states. A group's
         // lowest state, its root, already has the group's entries.
-        let mut new_states = Vec::with_capacity(state_ids_by_group_id.len());
-        for state_ids in &state_ids_by_group_id {
-            let mut parse_state = mem::take(&mut self.parse_table.states[state_ids[0] as usize]);
-            for state_id in &state_ids[1..] {
-                let other_parse_state = mem::take(&mut self.parse_table.states[*state_id as usize]);
-
-                parse_state.has_eof_gated_reduce |= other_parse_state.has_eof_gated_reduce;
-                parse_state
-                    .reserved_words
-                    .insert_all(&other_parse_state.reserved_words);
+        let mut new_states = Vec::with_capacity(group_count);
+        let mut merged_group = vec![false; group_count];
+        for (state_id, state) in states.into_iter().enumerate() {
+            let group_id = group_ids_by_state_id[state_id] as usize;
+            if group_id == new_states.len() {
+                new_states.push(state);
+            } else {
+                merged_group[group_id] = true;
+                let root_state = &mut new_states[group_id];
+                root_state.has_eof_gated_reduce |= state.has_eof_gated_reduce;
+                root_state.reserved_words.insert_all(&state.reserved_words);
             }
-            if state_ids.len() > 1 {
+        }
+        for (group_id, parse_state) in new_states.iter_mut().enumerate() {
+            if merged_group[group_id] && !parse_state.reserved_words.is_empty() {
                 for &symbol in parse_state
                     .terminal_entries
                     .keys(&self.parse_table.symbol_lists)
@@ -1244,17 +1273,12 @@ impl Minimizer<'_> {
                     parse_state.reserved_words.remove(symbol);
                 }
             }
-
-            // Update the new state's outgoing references using the new grouping.
-            parse_state.update_nonterminal_references(|state_id, _| {
-                group_ids_by_state_id[state_id as usize]
-            });
-            new_states.push(parse_state);
         }
 
+        // Update the new states' outgoing references using the new grouping.
         self.parse_table.states = new_states;
         self.parse_table
-            .remap_terminal_references(|state_id| group_ids_by_state_id[state_id as usize]);
+            .remap_state_ids(|state_id| group_ids_by_state_id[state_id as usize]);
     }
 
     fn symbol_name(&self, symbol: Symbol) -> &str {
@@ -1273,72 +1297,43 @@ impl Minimizer<'_> {
         }
     }
 
-    fn remove_unused_states(&mut self) {
+    fn compact_and_reorder_states(&mut self) {
         let mut state_usage_map = vec![false; self.parse_table.states.len()];
-
         state_usage_map[0] = true;
         state_usage_map[1] = true;
-
         for state in &self.parse_table.states {
             for referenced_state in state.referenced_states(&self.parse_table.action_lists) {
                 state_usage_map[referenced_state as usize] = true;
             }
         }
-        let mut removed_predecessor_count = 0;
-        let mut state_replacement_map = vec![0; self.parse_table.states.len()];
-        for state_id in 0..self.parse_table.states.len() {
-            state_replacement_map[state_id] = (state_id - removed_predecessor_count) as u32;
-            if !state_usage_map[state_id] {
-                removed_predecessor_count += 1;
-            }
-        }
-        let mut original_state_id = 0;
-        self.parse_table.states.retain_mut(|state| {
-            let used = state_usage_map[original_state_id];
-            original_state_id += 1;
-            if used {
-                state.update_nonterminal_references(|other_state_id, _| {
-                    state_replacement_map[other_state_id as usize]
-                });
-            }
-            used
-        });
-        self.parse_table
-            .remap_terminal_references(|state_id| state_replacement_map[state_id as usize]);
-    }
 
-    fn reorder_states_by_descending_size(&mut self) {
-        // Get a mapping of old state index -> new_state_index
-        let mut old_ids_by_new_id = (0..self.parse_table.states.len()).collect::<Vec<_>>();
-        old_ids_by_new_id.sort_unstable_by_key(|i| {
+        // Get a mapping of new state index -> old state index (keeping only live states).
+        let mut old_ids_by_new_id: Vec<usize> = (0..self.parse_table.states.len())
+            .filter(|&i| state_usage_map[i])
+            .collect();
+        old_ids_by_new_id.sort_unstable_by_key(|&i| {
             // Don't change states 0 (the error state) or 1 (the start state).
-            if *i <= 1 {
-                return *i as i64 - 1_000_000;
+            if i <= 1 {
+                return i as i64 - 1_000_000;
             }
 
             // Reorder all the other states by descending symbol count.
-            let state = &self.parse_table.states[*i];
+            let state = &self.parse_table.states[i];
             -((state.terminal_entries.len() + state.nonterminal_entries.len()) as i64)
         });
 
-        // Get the inverse mapping
-        let mut new_ids_by_old_id = vec![0; old_ids_by_new_id.len()];
-        for (id, old_id) in old_ids_by_new_id.iter().enumerate() {
-            new_ids_by_old_id[*old_id] = id as u32;
+        // Get the inverse mapping.
+        let mut new_ids_by_old_id = vec![0; self.parse_table.states.len()];
+        for (new_id, &old_id) in old_ids_by_new_id.iter().enumerate() {
+            new_ids_by_old_id[old_id] = new_id as u32;
         }
 
-        // Reorder the parse states and update their references to reflect
-        // the new ordering.
+        // Reorder the parse states and update their references to reflect the new ordering.
         self.parse_table.states = old_ids_by_new_id
             .iter()
-            .map(|old_id| {
-                let mut state = ParseState::default();
-                mem::swap(&mut state, &mut self.parse_table.states[*old_id]);
-                state.update_nonterminal_references(|id, _| new_ids_by_old_id[id as usize]);
-                state
-            })
+            .map(|&old_id| mem::take(&mut self.parse_table.states[old_id]))
             .collect();
         self.parse_table
-            .remap_terminal_references(|id| new_ids_by_old_id[id as usize]);
+            .remap_state_ids(|id| new_ids_by_old_id[id as usize]);
     }
 }

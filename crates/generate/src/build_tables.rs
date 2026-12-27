@@ -334,7 +334,7 @@ fn populate_error_state(
         .retain(|&(symbol, _)| !state.terminal_entries.contains_key(symbol_lists, symbol));
     state
         .terminal_entries
-        .insert_sorted(symbol_lists, &recover_entries);
+        .insert_sorted(symbol_lists, &recover_entries, &mut Vec::new());
     state
         .terminal_entries
         .insert(symbol_lists, Symbol::End, recover_entry);
