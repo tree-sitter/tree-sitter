@@ -36,6 +36,16 @@ pub enum GotoAction {
     ShiftExtra,
 }
 
+impl GotoAction {
+    #[must_use]
+    pub const fn target_state(self, state_id: ParseStateId) -> ParseStateId {
+        match self {
+            Self::Goto(state) => state,
+            Self::ShiftExtra => state_id,
+        }
+    }
+}
+
 /// Action list for one parse table entry. Holds entries with <= 1 action inline.
 #[derive(Clone, Debug, Default, Eq)]
 pub enum ActionList {
@@ -331,7 +341,7 @@ impl SymbolListPool {
 
 /// A parse state's terminal entries: the action list for each lookahead, sorted by symbol. Their
 /// symbols are a list in the table's [`SymbolListPool`].
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct TerminalEntries {
     symbols: SymbolListId,
     ids: Vec<ActionListId>,
