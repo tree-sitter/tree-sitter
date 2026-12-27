@@ -6,9 +6,13 @@
 
 // Always-moving, poisoning allocator so any stale-pointer read after realloc
 // fails deterministically even without ASan, while still exercising ASan/UBSan.
+// Avoid `max_align_t`, which MSVC's C11 `<stddef.h>` omits.
 typedef union {
   size_t size;
-  max_align_t align;
+  long long align_ll;
+  double align_d;
+  long double align_ld;
+  void *align_p;
 } AllocHeader;
 
 static size_t live_allocations = 0;

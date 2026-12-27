@@ -57,7 +57,11 @@ impl CTest {
         let mut compile = compiler.to_command();
         if compiler.is_like_msvc() {
             compile.arg(format!("/Fe:{}", exe_path.display()));
-            compile.arg(format!("/Fo:{}/", temp_dir.path().display()));
+            compile.arg(format!(
+                "/Fo:{}{}",
+                temp_dir.path().display(),
+                std::path::MAIN_SEPARATOR
+            ));
         } else {
             compile.args([
                 "-Wshadow",
@@ -80,30 +84,49 @@ impl CTest {
         });
         assert!(
             compile_output.status.success(),
-            "C test compilation failed for {:?}\ncommand: {} {}\nstdout:\n{}\nstderr:\n{}",
+            "C test compilation failed for {:?}\ncommand: {}\nstdout:\n{}\nstderr:\n{}",
             display_sources(&self.sources),
-            compile.get_program().to_string_lossy(),
-            compile
-                .get_args()
-                .map(|arg| arg.to_string_lossy())
-                .collect::<Vec<_>>()
-                .join(" "),
+            format_command(&compile),
             String::from_utf8_lossy(&compile_output.stdout),
             String::from_utf8_lossy(&compile_output.stderr),
         );
 
-        let run_output = Command::new(&exe_path).output().unwrap_or_else(|err| {
-            panic!("failed to run C test binary {}: {err}", exe_path.display())
-        });
+        let mut run = runner_command(&exe_path);
+        let run_output = run
+            .output()
+            .unwrap_or_else(|err| panic!("failed to run C test `{}`: {err}", format_command(&run)));
         assert!(
             run_output.status.success(),
-            "C test failed for {:?} (status: {})\nstdout:\n{}\nstderr:\n{}",
+            "C test failed for {:?} (status: {})\ncommand: {}\nstdout:\n{}\nstderr:\n{}",
             display_sources(&self.sources),
             run_output.status,
+            format_command(&run),
             String::from_utf8_lossy(&run_output.stdout),
             String::from_utf8_lossy(&run_output.stderr),
         );
     }
+}
+
+fn runner_command(exe_path: &Path) -> Command {
+    let runner_var = format!(
+        "CARGO_TARGET_{}_RUNNER",
+        env!("BUILD_TARGET").to_ascii_uppercase().replace('-', "_")
+    );
+    if let Ok(runner) = env::var(&runner_var) {
+        let mut parts = runner.split_whitespace();
+        if let Some(program) = parts.next() {
+            let mut cmd = Command::new(program);
+            cmd.args(parts).arg(exe_path);
+            return cmd;
+        }
+    }
+    Command::new(exe_path)
+}
+
+fn format_command(cmd: &Command) -> String {
+    let mut parts = vec![cmd.get_program().to_string_lossy()];
+    parts.extend(cmd.get_args().map(|arg| arg.to_string_lossy()));
+    parts.join(" ")
 }
 
 fn display_sources(sources: &[PathBuf]) -> Vec<&Path> {
