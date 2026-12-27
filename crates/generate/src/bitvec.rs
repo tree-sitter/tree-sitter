@@ -30,6 +30,12 @@ impl BitVec {
         &self.words
     }
 
+    #[inline]
+    #[must_use]
+    pub fn as_mut_slice(&mut self) -> &mut [u64] {
+        &mut self.words
+    }
+
     #[must_use]
     pub const fn len(&self) -> usize {
         self.words.len() * 64
@@ -59,6 +65,32 @@ impl BitVec {
         }
     }
 
+    /// Sets the bit at `index`, returning `true` if it was previously unset.
+    #[inline]
+    pub fn insert(&mut self, index: usize) -> bool {
+        let word = &mut self.words[index / 64];
+        let mask = 1u64 << (index % 64);
+        let was_unset = *word & mask == 0;
+        *word |= mask;
+        was_unset
+    }
+
+    /// Clears the bit at `index`, returning `true` if it was previously set.
+    #[inline]
+    pub fn remove(&mut self, index: usize) -> bool {
+        let word = &mut self.words[index / 64];
+        let mask = 1u64 << (index % 64);
+        let was_set = *word & mask != 0;
+        *word &= !mask;
+        was_set
+    }
+
+    /// Unsets every bit, keeping the allocated length.
+    #[inline]
+    pub fn unset_all(&mut self) {
+        self.words.fill(0);
+    }
+
     pub fn resize(&mut self, new_len: usize, val: bool) {
         let new_words = new_len.div_ceil(64);
         if new_words == self.words.len() {
@@ -73,11 +105,6 @@ impl BitVec {
             vec[new_words - 1] &= mask;
         }
         self.words = vec.into_boxed_slice();
-    }
-
-    /// Unsets every bit, keeping the allocated length.
-    pub fn unset_all(&mut self) {
-        self.words.fill(0);
     }
 
     /// Word-level OR: self |= other. Returns true if any new bits were set.

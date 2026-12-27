@@ -28,8 +28,7 @@ use crate::{
     tables::{
         ActionList, ActionListId, ActionListInterner, ActionListPool, CoreId, FieldLocation,
         GotoAction, NonterminalEntries, ParseAction, ParseState, ParseStateId, ParseTable,
-        ParseTableEntry, ProductionInfo, ProductionInfoId, SymbolListId, SymbolListPool,
-        TerminalEntries,
+        ProductionInfo, ProductionInfoId, SymbolListId, SymbolListPool, TerminalEntries,
     },
 };
 
@@ -441,96 +440,166 @@ impl StateIdsByKernel {
     }
 }
 
+/// Sorted set of distinct non-terminal symbols reducing on a lookahead.
+/// Holds the common 0- or 1-symbol case inline.
 #[derive(Clone, Debug, Default)]
-struct ReductionInfo {
-    precedence: Precedence,
-    symbols: Vec<Symbol>,
-    has_left_assoc: bool,
-    has_right_assoc: bool,
-    has_non_assoc: bool,
+enum ReductionSymbols {
+    #[default]
+    Empty,
+    One(Symbol),
+    Many(Vec<Symbol>),
 }
 
-impl ReductionInfo {
-    /// Resets this to the default, keeping the `symbols` buffer.
-    fn clear(&mut self) {
-        self.symbols.clear();
-        *self = Self {
-            symbols: std::mem::take(&mut self.symbols),
-            ..Self::default()
+impl ReductionSymbols {
+    #[inline]
+    fn set_single(&mut self, symbol: Option<Symbol>) {
+        *self = match symbol {
+            Some(symbol) => Self::One(symbol),
+            None => Self::Empty,
         };
     }
-}
 
-/// The reductions on each lookahead of the state that `add_actions` is working on.
-struct ReductionInfos {
-    /// Gives each lookahead its slot in `infos`.
-    indexer: SymbolIndexer,
-    /// Each lookahead's reductions, by [`SymbolIndexer::index`]. Only the lookaheads with a
-    /// reduction in the current state are up to date: `add_actions` clears a lookahead's info at
-    /// its first reduction in each state.
-    infos: Vec<ReductionInfo>,
-}
-
-impl ReductionInfos {
-    fn new(indexer: SymbolIndexer) -> Self {
-        Self {
-            indexer,
-            infos: vec![ReductionInfo::default(); indexer.token_count() as usize],
+    #[inline]
+    fn insert(&mut self, symbol: Symbol) {
+        match self {
+            Self::Empty => *self = Self::One(symbol),
+            Self::One(first) if *first == symbol => {}
+            Self::One(first) => {
+                let first = *first;
+                *self = if first < symbol {
+                    Self::Many(vec![first, symbol])
+                } else {
+                    Self::Many(vec![symbol, first])
+                };
+            }
+            Self::Many(symbols) => {
+                if let Err(i) = symbols.binary_search(&symbol) {
+                    symbols.insert(i, symbol);
+                }
+            }
         }
     }
 
-    /// The reductions on `lookahead`.
-    fn get(&self, lookahead: Symbol) -> &ReductionInfo {
-        &self.infos[self.indexer.index(lookahead)]
-    }
-
-    /// The reductions on `lookahead`, to update.
-    fn get_mut(&mut self, lookahead: Symbol) -> &mut ReductionInfo {
-        &mut self.infos[self.indexer.index(lookahead)]
+    #[inline]
+    const fn as_slice(&self) -> &[Symbol] {
+        match self {
+            Self::Empty => &[],
+            Self::One(symbol) => std::slice::from_ref(symbol),
+            Self::Many(symbols) => symbols.as_slice(),
+        }
     }
 }
 
-/// The terminal entries of the state that `add_actions` is working on.
+#[derive(Clone, Debug, Default)]
+struct ReductionInfo {
+    precedence: Precedence,
+    symbols: ReductionSymbols,
+    /// Shared associativity across all reductions on this lookahead: `Some(Left)` or `Some(Right)`
+    /// only when every reduction has that same associativity, and `None` if any reduction has none
+    /// or if reductions disagree.
+    associativity: Option<Associativity>,
+}
+
+impl ReductionInfo {
+    #[inline]
+    fn set_first(
+        &mut self,
+        precedence: Precedence,
+        symbol: Option<Symbol>,
+        associativity: Option<Associativity>,
+    ) {
+        self.precedence = precedence;
+        self.symbols.set_single(symbol);
+        self.associativity = associativity;
+    }
+
+    #[inline]
+    fn merge(
+        &mut self,
+        precedence: Precedence,
+        symbol: Option<Symbol>,
+        associativity: Option<Associativity>,
+    ) {
+        self.precedence = precedence;
+        if let Some(symbol) = symbol {
+            self.symbols.insert(symbol);
+        }
+        if self.associativity != associativity {
+            self.associativity = None;
+        }
+    }
+
+    #[inline]
+    const fn symbols(&self) -> &[Symbol] {
+        self.symbols.as_slice()
+    }
+}
+
+#[derive(Default, Clone)]
+struct TerminalSlot {
+    actions: ActionList,
+    reduction: ReductionInfo,
+}
+
+/// The terminal entries and reduction metadata of the state that `add_actions` is working on.
 struct TerminalEntryScratch {
-    /// Gives each token its slot in `entries`.
+    /// Gives each token its slot in [`Self::slots`].
     indexer: SymbolIndexer,
-    /// Each token's entry, by [`SymbolIndexer::index`].
-    entries: Vec<Option<ParseTableEntry>>,
-    /// The positions in `entries` that have an entry.
+    /// Each token's entry and reduction info, by [`SymbolIndexer::index`].
+    slots: Vec<TerminalSlot>,
+    /// Bitset of positions in [`Self::slots`] that have an entry, matching
+    /// [`LookaheadSetPool::words`].
     occupied: BitVec,
-    /// The number of entries.
+    /// The number of occupied entries.
     len: usize,
 }
 
 impl TerminalEntryScratch {
     fn new(indexer: SymbolIndexer) -> Self {
-        let mut occupied = BitVec::new();
-        occupied.resize(indexer.token_count() as usize, false);
+        let token_count = indexer.token_count() as usize;
         Self {
             indexer,
-            entries: vec![None; indexer.token_count() as usize],
-            occupied,
+            slots: vec![TerminalSlot::default(); token_count],
+            occupied: BitVec::with_capacity(token_count),
             len: 0,
         }
     }
 
-    /// The entry for `symbol`, with `entry` inserted first if it has none.
-    fn get_or_insert(&mut self, symbol: Symbol, entry: ParseTableEntry) -> &mut ParseTableEntry {
-        let position = self.indexer.index(symbol);
-        let slot = &mut self.entries[position];
-        if slot.is_none() {
-            self.occupied.set(position, true);
+    #[inline]
+    fn insert_if_vacant(&mut self, symbol: Symbol, action: ParseAction) {
+        let pos = self.indexer.index(symbol);
+        if self.occupied.insert(pos) {
             self.len += 1;
+            self.slots[pos].actions = ActionList::One(action);
         }
-        slot.get_or_insert(entry)
     }
 
-    fn get_mut(&mut self, symbol: Symbol) -> Option<&mut ParseTableEntry> {
-        self.entries[self.indexer.index(symbol)].as_mut()
+    /// Adds a `Shift` action for `symbol`, returning `(pos, had_entry)`.
+    #[inline]
+    fn add_shift(&mut self, symbol: Symbol, state: ParseStateId) -> (usize, bool) {
+        let pos = self.indexer.index(symbol);
+        let action = ParseAction::Shift {
+            state,
+            is_repetition: false,
+        };
+        if self.occupied.insert(pos) {
+            self.len += 1;
+            self.slots[pos].actions = ActionList::One(action);
+            (pos, false)
+        } else {
+            self.slots[pos].actions.push(action);
+            (pos, true)
+        }
     }
 
+    #[inline]
+    fn slot_mut(&mut self, symbol: Symbol) -> &mut TerminalSlot {
+        &mut self.slots[self.indexer.index(symbol)]
+    }
+
+    #[inline]
     fn contains_key(&self, symbol: Symbol) -> bool {
-        self.entries[self.indexer.index(symbol)].is_some()
+        self.occupied[self.indexer.index(symbol)]
     }
 
     const fn len(&self) -> usize {
@@ -538,13 +607,11 @@ impl TerminalEntryScratch {
     }
 
     /// Takes the entries out in symbol order, leaving this empty for the next state.
-    fn drain(&mut self, mut f: impl FnMut(Symbol, ParseTableEntry)) {
+    fn drain(&mut self, mut f: impl FnMut(Symbol, &ActionList)) {
         for position in SetBitsIter::new(self.occupied.as_slice()) {
-            // INVARIANT: occupied positions have entries
-            f(
-                self.indexer.symbol(position),
-                self.entries[position].take().unwrap(),
-            );
+            let actions = &mut self.slots[position].actions;
+            f(self.indexer.symbol(position), actions);
+            *actions = ActionList::Empty;
         }
         self.occupied.unset_all();
         self.len = 0;
@@ -938,9 +1005,12 @@ struct ParseTableBuilder<'a> {
     /// The pool index of each action list interned into `parse_table` so far.
     action_list_interner: ActionListInterner,
     str_pool: &'a StrPool,
-    /// Scratch for `add_actions`: The terminal entries of the state it's working on. They are
-    /// interned into the table once the state is complete.
+    /// Scratch for [`Self::add_actions`]: The terminal entries and reduction metadata of the state
+    /// it's working on. They are interned into the table once the state is complete.
     terminal_entries: TerminalEntryScratch,
+    /// Scratch for [`Self::add_actions`]: A bitset of lookahead positions with conflicts in the
+    /// current state, matching `self.terminal_entries.occupied`.
+    conflict_bits: BitVec,
     /// Scratch for `add_actions`: auxiliary non-terminal uses in the current state.
     auxiliary_uses: Vec<(NonTerminalIndex, NonTerminalIndex)>,
     /// Scratch for `add_actions`: the current state's terminal symbols.
@@ -954,9 +1024,6 @@ struct ParseTableBuilder<'a> {
     expansion_cache_offsets: Vec<Option<NonMaxU32>>,
     /// Scratch for `add_actions`: the closure's successors that come from one expansion.
     exclusive_successors: Vec<ExclusiveSuccessor>,
-    /// Scratch for `add_actions`: The reductions on each lookahead of the state currently being
-    /// built.
-    reduction_infos: ReductionInfos,
     /// Precomputed index over `syntax_grammar.precedence_orderings`.
     precedence_index: PrecedenceIndex,
 }
@@ -1183,13 +1250,13 @@ impl<'a> ParseTableBuilder<'a> {
             action_list_interner: ActionListInterner::default(),
             str_pool,
             terminal_entries: TerminalEntryScratch::new(symbol_indexer),
+            conflict_bits: BitVec::with_capacity(symbol_indexer.token_count() as usize),
             auxiliary_uses: Vec::new(),
             symbol_scratch: Vec::new(),
             successor_sets: SuccessorSets::new(symbol_indexer),
             successor_states: ExclusiveStateCache::default(),
             expansion_cache_offsets: Vec::new(),
             exclusive_successors: Vec::new(),
-            reduction_infos: ReductionInfos::new(symbol_indexer),
             precedence_index: PrecedenceIndex::new(syntax_grammar),
         }
     }
@@ -1404,7 +1471,7 @@ impl<'a> ParseTableBuilder<'a> {
         kernel: &ParseItemSet<'a>,
         item_set: &ParseItemSet<'a>,
     ) -> BuildTableResult<()> {
-        let mut lookaheads_with_conflicts = TokenSet::new();
+        let mut conflict_count = 0usize;
         self.auxiliary_uses.clear();
 
         // Each item in the item set contributes to either a Shift action or a Reduce
@@ -1445,6 +1512,7 @@ impl<'a> ParseTableBuilder<'a> {
                 // The augmented start item has no symbol of its own, it only accepts
                 let symbol = (!item.is_augmented())
                     .then(|| Symbol::non_terminal(item.variable_index as usize));
+                let production = item.production(self.syntax_grammar);
                 let action = if let Some(symbol) = symbol {
                     // These values are narrowed to u16 to reduce the size of
                     // ParseAction. No real-world grammar approaches these limits.
@@ -1460,7 +1528,7 @@ impl<'a> ParseTableBuilder<'a> {
                     ParseAction::Reduce {
                         symbol,
                         child_count: item.step_index as u16,
-                        dynamic_precedence: item.production(self.syntax_grammar).dynamic_precedence,
+                        dynamic_precedence: production.dynamic_precedence,
                         production_id: production_id as u16,
                     }
                 } else {
@@ -1469,66 +1537,83 @@ impl<'a> ParseTableBuilder<'a> {
 
                 let precedence = item.precedence(self.syntax_grammar);
                 let associativity = item.associativity(self.syntax_grammar);
-                if item.production(self.syntax_grammar).requires_eof_lookahead {
-                    self.parse_table.states[state_id as usize].has_eof_gated_reduce = true;
-                }
-                for lookahead in self.item_set_builder.lookaheads.iter(*lookaheads) {
-                    if item.production(self.syntax_grammar).requires_eof_lookahead
-                        && lookahead != Symbol::End
-                    {
-                        continue;
+                let terminal_entries = &mut self.terminal_entries;
+                let conflict_bits = &mut self.conflict_bits;
+                let precedence_index = &self.precedence_index;
+                let syntax_grammar = self.syntax_grammar;
+
+                let mut apply_reduce_word = |word_idx: usize, lookahead_word: u64| {
+                    let occupied_words = terminal_entries.occupied.as_mut_slice();
+                    let occupied_word = occupied_words[word_idx];
+                    let base_pos = word_idx * 64;
+                    let mut new_bits = lookahead_word & !occupied_word;
+                    if new_bits != 0 {
+                        occupied_words[word_idx] = occupied_word | new_bits;
+                        terminal_entries.len += new_bits.count_ones() as usize;
+                        while new_bits != 0 {
+                            let bit_offset = new_bits.trailing_zeros() as usize;
+                            new_bits &= new_bits - 1;
+                            let slot = &mut terminal_entries.slots[base_pos + bit_offset];
+                            slot.actions = ActionList::One(action);
+                            slot.reduction.set_first(precedence, symbol, associativity);
+                        }
                     }
-                    let table_entry = self
-                        .terminal_entries
-                        .get_or_insert(lookahead, ParseTableEntry::new());
-                    let reduction_info = self.reduction_infos.get_mut(lookahead);
 
                     // While inserting Reduce actions, eagerly resolve conflicts related
                     // to precedence: avoid inserting lower-precedence reductions, and
                     // clear the action list when inserting higher-precedence reductions.
-                    if table_entry.actions.is_empty() {
-                        // This is the lookahead's first reduction in this state, so its info is
-                        // still from an earlier state.
-                        reduction_info.clear();
-                        table_entry.actions.push(action);
-                    } else {
-                        match self.precedence_index.compare(
-                            self.syntax_grammar,
+                    let mut existing_bits = lookahead_word & occupied_word;
+                    while existing_bits != 0 {
+                        let bit_offset = existing_bits.trailing_zeros() as usize;
+                        existing_bits &= existing_bits - 1;
+                        let pos = base_pos + bit_offset;
+                        let slot = &mut terminal_entries.slots[pos];
+                        match precedence_index.compare(
+                            syntax_grammar,
                             precedence,
                             symbol,
-                            reduction_info.precedence,
-                            &reduction_info.symbols,
+                            slot.reduction.precedence,
+                            slot.reduction.symbols(),
                         ) {
                             Ordering::Greater => {
-                                table_entry.actions.clear();
-                                table_entry.actions.push(action);
-                                lookaheads_with_conflicts.remove(lookahead);
-                                reduction_info.clear();
+                                slot.actions = ActionList::One(action);
+                                slot.reduction.set_first(precedence, symbol, associativity);
+                                if conflict_bits.remove(pos) {
+                                    conflict_count -= 1;
+                                }
                             }
                             // Two items that reduce identically build the same tree, so
                             // there is nothing for the user to resolve. Precedence is
                             // still compared first, because an item that only repeats an
                             // existing action can still outrank it and clear the entry.
                             Ordering::Equal => {
-                                if !table_entry.actions.contains(&action) {
-                                    table_entry.actions.push(action);
-                                    lookaheads_with_conflicts.insert(lookahead);
+                                if !slot.actions.contains(&action) {
+                                    slot.actions.push(action);
+                                    if conflict_bits.insert(pos) {
+                                        conflict_count += 1;
+                                    }
                                 }
+                                slot.reduction.merge(precedence, symbol, associativity);
                             }
-                            Ordering::Less => continue,
+                            Ordering::Less => {}
                         }
                     }
+                };
 
-                    reduction_info.precedence = precedence;
-                    if let Some(symbol) = symbol
-                        && let Err(i) = reduction_info.symbols.binary_search(&symbol)
-                    {
-                        reduction_info.symbols.insert(i, symbol);
+                let words = self.item_set_builder.lookaheads.words(*lookaheads);
+                if production.requires_eof_lookahead {
+                    self.parse_table.states[state_id as usize].has_eof_gated_reduce = true;
+                    let end_pos = terminal_entries.indexer.index(Symbol::End);
+                    let word_idx = end_pos / 64;
+                    let end_word = words[word_idx] & (1u64 << (end_pos % 64));
+                    if end_word != 0 {
+                        apply_reduce_word(word_idx, end_word);
                     }
-                    match associativity {
-                        Some(Associativity::Left) => reduction_info.has_left_assoc = true,
-                        Some(Associativity::Right) => reduction_info.has_right_assoc = true,
-                        None => reduction_info.has_non_assoc = true,
+                } else {
+                    for (word_idx, &lookahead_word) in words.iter().enumerate() {
+                        if lookahead_word != 0 {
+                            apply_reduce_word(word_idx, lookahead_word);
+                        }
                     }
                 }
             }
@@ -1602,17 +1687,10 @@ impl<'a> ParseTableBuilder<'a> {
                     .nonterminal_entries
                     .push(symbol, GotoAction::Goto(next_state_id));
             } else {
-                let entry = self
-                    .terminal_entries
-                    .get_or_insert(symbol, ParseTableEntry::new());
-                if !entry.actions.is_empty() {
-                    lookaheads_with_conflicts.insert(symbol);
+                let (pos, had_entry) = self.terminal_entries.add_shift(symbol, next_state_id);
+                if had_entry && self.conflict_bits.insert(pos) {
+                    conflict_count += 1;
                 }
-
-                entry.actions.push(ParseAction::Shift {
-                    state: next_state_id,
-                    is_repetition: false,
-                });
             }
         }
         exclusive_successors.clear();
@@ -1624,7 +1702,7 @@ impl<'a> ParseTableBuilder<'a> {
         // * choose one action over the others using precedence or associativity
         // * keep multiple actions if this conflict has been whitelisted in the grammar
         // * fail, terminating the parser generation process
-        if !lookaheads_with_conflicts.is_empty() {
+        if conflict_count > 0 {
             // Only finished items and items past their first step can take part in a
             // conflict. Most of a closure is neither, so find those items once per state.
             let candidates = item_set
@@ -1632,9 +1710,13 @@ impl<'a> ParseTableBuilder<'a> {
                 .iter()
                 .filter(|entry| entry.item.step_index > 0 || entry.item.is_done())
                 .collect::<Vec<_>>();
-            for symbol in lookaheads_with_conflicts.iter() {
+            let mut conflicts = std::mem::take(&mut self.conflict_bits);
+            for pos in SetBitsIter::new(conflicts.as_slice()) {
+                let symbol = self.terminal_entries.indexer.symbol(pos);
                 self.handle_conflict(&candidates, state_id, auxiliary_context, symbol)?;
             }
+            conflicts.unset_all();
+            self.conflict_bits = conflicts;
         }
 
         // Add actions for the grammar's `extra` symbols.
@@ -1676,15 +1758,12 @@ impl<'a> ParseTableBuilder<'a> {
         }
         // Add actions for the start tokens of each non-terminal extra rule.
         else {
-            for (terminal, state_id) in &self.non_terminal_extra_states {
-                self.terminal_entries.get_or_insert(
-                    *terminal,
-                    ParseTableEntry {
-                        reusable: true,
-                        actions: ActionList::One(ParseAction::Shift {
-                            state: *state_id,
-                            is_repetition: false,
-                        }),
+            for &(terminal, extra_state_id) in &self.non_terminal_extra_states {
+                self.terminal_entries.insert_if_vacant(
+                    terminal,
+                    ParseAction::Shift {
+                        state: extra_state_id,
+                        is_repetition: false,
                     },
                 );
             }
@@ -1706,15 +1785,9 @@ impl<'a> ParseTableBuilder<'a> {
                                 .insert(*extra_token, GotoAction::ShiftExtra);
                         }
                     }
-                    SymbolView::Terminal(_) | SymbolView::External(_) => {
-                        self.terminal_entries.get_or_insert(
-                            *extra_token,
-                            ParseTableEntry {
-                                reusable: true,
-                                actions: ActionList::One(ParseAction::ShiftExtra),
-                            },
-                        );
-                    }
+                    SymbolView::Terminal(_) | SymbolView::External(_) => self
+                        .terminal_entries
+                        .insert_if_vacant(*extra_token, ParseAction::ShiftExtra),
                     SymbolView::End | SymbolView::EndOfNonTerminalExtra => unreachable!(),
                 }
             }
@@ -1757,10 +1830,10 @@ impl<'a> ParseTableBuilder<'a> {
             &mut self.action_list_interner,
             &mut self.symbol_scratch,
         );
-        self.terminal_entries.drain(|symbol, entry| {
-            let index = action_lists.intern(action_list_ids, &entry.actions);
+        self.terminal_entries.drain(|symbol, actions| {
+            let index = action_lists.intern(action_list_ids, actions);
             symbol_scratch.push(symbol);
-            ids.push(ActionListId::new(index, entry.reusable));
+            ids.push(ActionListId::new(index, true));
         });
         let symbols = self.parse_table.symbol_lists.intern(&self.symbol_scratch);
         state.terminal_entries = TerminalEntries::new(symbols, ids);
@@ -1776,12 +1849,6 @@ impl<'a> ParseTableBuilder<'a> {
         auxiliary_context: Option<AuxiliaryContextId>,
         conflicting_lookahead: Symbol,
     ) -> BuildTableResult<()> {
-        let entry = self
-            .terminal_entries
-            .get_mut(conflicting_lookahead)
-            .unwrap();
-        let reduction_info = self.reduction_infos.get(conflicting_lookahead);
-
         // Determine which items in the set conflict with each other, and the
         // precedences associated with SHIFT vs REDUCE actions. There won't
         // be multiple REDUCE actions with different precedences; that is
@@ -1821,7 +1888,10 @@ impl<'a> ParseTableBuilder<'a> {
             }
         }
 
-        if let ParseAction::Shift { is_repetition, .. } = entry.actions.last_mut().unwrap() {
+        let slot = self.terminal_entries.slot_mut(conflicting_lookahead);
+        // INVARIANT: conflicting lookaheads always have at least two actions, and any Shift is
+        // pushed after all Reduces.
+        if let ParseAction::Shift { is_repetition, .. } = slot.actions.last_mut().unwrap() {
             // If all of the items in the conflict have the same parent symbol,
             // and that parent symbols is auxiliary, then this is just the intentional
             // ambiguity associated with a repeat rule. Resolve that class of ambiguity
@@ -1847,8 +1917,8 @@ impl<'a> ParseTableBuilder<'a> {
                     self.syntax_grammar,
                     p.0,
                     Some(p.1),
-                    reduction_info.precedence,
-                    &reduction_info.symbols,
+                    slot.reduction.precedence,
+                    slot.reduction.symbols(),
                 ) {
                     Ordering::Greater => shift_is_more = true,
                     Ordering::Less => shift_is_less = true,
@@ -1857,7 +1927,7 @@ impl<'a> ParseTableBuilder<'a> {
             }
 
             if shift_is_more && !shift_is_less {
-                entry.actions.keep_last();
+                slot.actions.keep_last();
             }
             // If the REDUCE actions have higher precedence, remove the SHIFT action.
             else if shift_is_less && !shift_is_more {
@@ -1868,19 +1938,10 @@ impl<'a> ParseTableBuilder<'a> {
                 // lower-precedence interpretation coexists with the tying one, so on
                 // its own it must not force a REDUCE that would flip the tie to left
                 // associative.
-                if shift_is_equal
-                    && matches!(
-                        (
-                            reduction_info.has_left_assoc,
-                            reduction_info.has_non_assoc,
-                            reduction_info.has_right_assoc,
-                        ),
-                        (false, false, true)
-                    )
-                {
-                    entry.actions.keep_last();
+                if shift_is_equal && slot.reduction.associativity == Some(Associativity::Right) {
+                    slot.actions.keep_last();
                 } else {
-                    entry.actions.pop();
+                    slot.actions.pop();
                     conflicting_items.retain(|item| item.is_done());
                 }
             }
@@ -1891,29 +1952,21 @@ impl<'a> ParseTableBuilder<'a> {
 
                 // If all Reduce actions are left associative, remove the SHIFT action.
                 // If all Reduce actions are right associative, remove the REDUCE actions.
-                match (
-                    reduction_info.has_left_assoc,
-                    reduction_info.has_non_assoc,
-                    reduction_info.has_right_assoc,
-                ) {
-                    (true, false, false) => {
-                        entry.actions.pop();
+                match slot.reduction.associativity {
+                    Some(Associativity::Left) => {
+                        slot.actions.pop();
                         conflicting_items.retain(|item| item.is_done());
                     }
-                    (false, false, true) => {
-                        entry.actions.keep_last();
+                    Some(Associativity::Right) => {
+                        slot.actions.keep_last();
                     }
-                    _ => {}
+                    None => {}
                 }
             }
         }
 
         // If all of the actions but one have been eliminated, then there's no problem.
-        let entry = self
-            .terminal_entries
-            .get_mut(conflicting_lookahead)
-            .unwrap();
-        if entry.actions.len() == 1 {
+        if slot.actions.len() == 1 {
             return Ok(());
         }
 

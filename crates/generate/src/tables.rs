@@ -53,7 +53,7 @@ impl GotoAction {
 }
 
 /// Action list for one parse table entry. Holds entries with <= 1 action inline.
-#[derive(Clone, Debug, Default, Eq)]
+#[derive(Clone, Debug, Default)]
 pub enum ActionList {
     #[default]
     Empty,
@@ -62,6 +62,7 @@ pub enum ActionList {
 }
 
 impl ActionList {
+    #[inline]
     pub fn push(&mut self, action: ParseAction) {
         match self {
             Self::Empty => *self = Self::One(action),
@@ -70,6 +71,7 @@ impl ActionList {
         }
     }
 
+    #[inline]
     pub fn pop(&mut self) -> Option<ParseAction> {
         match self {
             Self::Empty => None,
@@ -80,10 +82,6 @@ impl ActionList {
             }
             Self::Many(actions) => actions.pop(),
         }
-    }
-
-    pub fn clear(&mut self) {
-        *self = Self::Empty;
     }
 
     pub fn keep_last(&mut self) {
@@ -105,6 +103,8 @@ impl ActionList {
 
 impl std::ops::Deref for ActionList {
     type Target = [ParseAction];
+
+    #[inline]
     fn deref(&self) -> &[ParseAction] {
         match self {
             Self::Empty => &[],
@@ -115,32 +115,13 @@ impl std::ops::Deref for ActionList {
 }
 
 impl std::ops::DerefMut for ActionList {
+    #[inline]
     fn deref_mut(&mut self) -> &mut [ParseAction] {
         match self {
             Self::Empty => &mut [],
             Self::One(action) => std::slice::from_mut(action),
             Self::Many(actions) => actions,
         }
-    }
-}
-
-impl PartialEq for ActionList {
-    fn eq(&self, other: &Self) -> bool {
-        self[..] == other[..]
-    }
-}
-
-impl std::hash::Hash for ActionList {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        self[..].hash(state);
-    }
-}
-
-impl<'a> IntoIterator for &'a ActionList {
-    type Item = &'a ParseAction;
-    type IntoIter = std::slice::Iter<'a, ParseAction>;
-    fn into_iter(self) -> Self::IntoIter {
-        self.iter()
     }
 }
 
@@ -327,12 +308,6 @@ impl ActionListPool {
             }
         }
     }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct ParseTableEntry {
-    pub actions: ActionList,
-    pub reusable: bool,
 }
 
 /// Index into [`SymbolListPool::ranges`].
@@ -669,17 +644,6 @@ pub struct LexState {
 #[derive(Debug, PartialEq, Eq, Default)]
 pub struct LexTable {
     pub states: Vec<LexState>,
-}
-
-impl ParseTableEntry {
-    #[must_use]
-    #[allow(clippy::new_without_default)]
-    pub const fn new() -> Self {
-        Self {
-            reusable: true,
-            actions: ActionList::Empty,
-        }
-    }
 }
 
 impl ParseState {
