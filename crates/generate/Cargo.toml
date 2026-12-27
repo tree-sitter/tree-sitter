@@ -20,7 +20,7 @@ workspace = true
 
 [features]
 default = [ "qjs-rt" ]
-load = [ "dep:dunce", "dep:semver", "dep:topological-sort" ]
+load = [ "dep:dunce", "dep:semver" ]
 qjs-rt = [ "load", "rquickjs" ]
 
 [dependencies]
@@ -36,7 +36,6 @@ semver = { optional = true, workspace = true }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
-topological-sort = { optional = true, workspace = true }
 
 [dev-dependencies]
 tempfile.workspace = true

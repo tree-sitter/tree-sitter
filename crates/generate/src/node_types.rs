@@ -1233,37 +1233,56 @@ fn sort_subtype_map_topologically(
     subtype_map: &mut [(NodeTypeRef, Vec<NodeTypeRef>)],
     str_pool: &StrPool,
 ) -> SuperTypeCycleResult<()> {
-    let mut sorted_node_types = Vec::with_capacity(subtype_map.len());
-    let mut top_sort = topological_sort::TopologicalSort::<NodeTypeRef>::new();
+    let mut in_degree: FxHashMap<NodeTypeRef, usize> = FxHashMap::default();
+    let mut dependents: FxHashMap<NodeTypeRef, Vec<NodeTypeRef>> = FxHashMap::default();
     for (supertype, subtypes) in subtype_map.iter() {
-        for subtype in subtypes {
-            top_sort.add_dependency(*subtype, *supertype);
+        in_degree.entry(*supertype).or_insert(0);
+        for &subtype in subtypes {
+            in_degree.entry(subtype).or_insert(0);
+            *in_degree.entry(*supertype).or_insert(0) += 1;
+            dependents.entry(subtype).or_default().push(*supertype);
         }
     }
-    loop {
-        let mut next_node_types = top_sort.pop_all();
-        match (next_node_types.is_empty(), top_sort.is_empty()) {
-            (true, true) => break,
-            (true, false) => {
-                let mut items = top_sort
-                    .map(|node_type| str_pool.resolve(node_type.kind).into())
-                    .collect::<Vec<Box<str>>>();
-                items.sort();
-                return Err(SuperTypeCycleError {
-                    items: items.into(),
-                });
-            }
-            (false, _) => {
-                sort_node_type_refs(&mut next_node_types, str_pool);
-                sorted_node_types.extend(next_node_types);
+
+    let mut ready: Vec<NodeTypeRef> = in_degree
+        .iter()
+        .filter_map(|(&node, &deg)| (deg == 0).then_some(node))
+        .collect();
+    let mut next_ready = Vec::new();
+    let mut rank_by_node: FxHashMap<NodeTypeRef, usize> = FxHashMap::default();
+
+    while rank_by_node.len() < in_degree.len() {
+        if ready.is_empty() {
+            let mut items: Vec<Box<str>> = in_degree
+                .iter()
+                .filter(|&(_, &deg)| deg > 0)
+                .map(|(&node, _)| str_pool.resolve(node.kind).into())
+                .collect();
+            items.sort();
+            return Err(SuperTypeCycleError {
+                items: items.into(),
+            });
+        }
+
+        sort_node_type_refs(&mut ready, str_pool);
+        next_ready.clear();
+        for &node in &ready {
+            let rank = rank_by_node.len();
+            rank_by_node.insert(node, rank);
+            if let Some(deps) = dependents.get(&node) {
+                for &dep in deps {
+                    let deg = in_degree.get_mut(&dep).unwrap();
+                    *deg -= 1;
+                    if *deg == 0 {
+                        next_ready.push(dep);
+                    }
+                }
             }
         }
+        std::mem::swap(&mut ready, &mut next_ready);
     }
-    subtype_map.sort_by(|a, b| {
-        let a_idx = sorted_node_types.iter().position(|n| *n == a.0).unwrap();
-        let b_idx = sorted_node_types.iter().position(|n| *n == b.0).unwrap();
-        a_idx.cmp(&b_idx)
-    });
+
+    subtype_map.sort_by_key(|(supertype, _)| rank_by_node[supertype]);
     Ok(())
 }
 
