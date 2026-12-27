@@ -28,6 +28,13 @@ pub(super) fn extract_default_aliases(
     let mut external_status_list =
         vec![SymbolStatus::default(); syntax_grammar.external_tokens.len()];
 
+    let mut is_inlined = vec![false; syntax_grammar.variables.len()];
+    for symbol in &syntax_grammar.variables_to_inline {
+        if let Some(index) = symbol.non_terminal_index() {
+            is_inlined[usize::from(index)] = true;
+        }
+    }
+
     // For each grammar symbol, find all of the aliases under which the symbol appears,
     // and determine whether or not the symbol ever appears *unaliased*.
     for prod in &syntax_grammar.productions {
@@ -35,17 +42,18 @@ pub(super) fn extract_default_aliases(
             let symbol = step.symbol();
             let status = match symbol.view() {
                 SymbolView::External(index) => &mut external_status_list[usize::from(index)],
-                SymbolView::NonTerminal(index) => &mut non_terminal_status_list[usize::from(index)],
+                SymbolView::NonTerminal(index) => {
+                    // Default aliases don't work for inlined variables.
+                    if is_inlined[usize::from(index)] {
+                        continue;
+                    }
+                    &mut non_terminal_status_list[usize::from(index)]
+                }
                 SymbolView::Terminal(index) => &mut terminal_status_list[usize::from(index)],
                 SymbolView::End | SymbolView::EndOfNonTerminalExtra => {
                     panic!("Unexpected end token")
                 }
             };
-
-            // Default aliases don't work for inlined variables.
-            if syntax_grammar.variables_to_inline.contains(&symbol) {
-                continue;
-            }
 
             if let Some(alias) = step.alias() {
                 if let Some(count_for_alias) = status
@@ -76,18 +84,18 @@ pub(super) fn extract_default_aliases(
     }
 
     let symbols_with_statuses = terminal_status_list
-        .iter_mut()
+        .iter()
         .enumerate()
         .map(|(i, status)| (Symbol::terminal(i), status))
         .chain(
             non_terminal_status_list
-                .iter_mut()
+                .iter()
                 .enumerate()
                 .map(|(i, status)| (Symbol::non_terminal(i), status)),
         )
         .chain(
             external_status_list
-                .iter_mut()
+                .iter()
                 .enumerate()
                 .map(|(i, status)| (Symbol::external(i), status)),
         );
@@ -97,18 +105,15 @@ pub(super) fn extract_default_aliases(
     // default aliases in a map that will be returned.
     let mut result = AliasMap::default();
     for (symbol, status) in symbols_with_statuses {
-        if status.appears_unaliased {
-            status.aliases.clear();
-        } else if let Some(default_entry) = status
-            .aliases
-            .iter()
-            .enumerate()
-            .max_by_key(|(i, (_, count))| (count, -(*i as i64)))
-            .map(|(_, entry)| *entry)
+        if !status.appears_unaliased
+            && let Some(default_alias) = status
+                .aliases
+                .iter()
+                .enumerate()
+                .max_by_key(|(i, (_, count))| (count, -(*i as i64)))
+                .map(|(_, (alias, _))| *alias)
         {
-            status.aliases.clear();
-            status.aliases.push(default_entry);
-            result.insert(symbol, default_entry.0);
+            result.insert(symbol, default_alias);
         }
     }
 
@@ -121,25 +126,17 @@ pub(super) fn extract_default_aliases(
         let productions = &syntax_grammar.productions[p_start as usize..p_end as usize];
         for (i, prod) in productions.iter().enumerate() {
             for (j, step) in syntax_grammar.steps[prod.step_range()].iter().enumerate() {
-                let symbol = step.symbol();
-                let status = match symbol.view() {
-                    SymbolView::External(index) => &external_status_list[usize::from(index)],
-                    SymbolView::Terminal(index) => &terminal_status_list[usize::from(index)],
-                    SymbolView::NonTerminal(index) => &non_terminal_status_list[usize::from(index)],
-                    SymbolView::End | SymbolView::EndOfNonTerminalExtra => {
-                        panic!("Unexpected end token")
-                    }
-                };
-
                 // If this step is aliased as the symbol's default alias, then remove that alias.
-                if step.alias().is_some() && step.alias() == status.aliases.first().map(|t| t.0) {
+                if let Some(alias) = step.alias()
+                    && result.get(&step.symbol()) == Some(&alias)
+                {
                     let mut other_productions_must_use_this_alias_at_this_index = false;
                     for (other_i, other_prod) in productions.iter().enumerate() {
                         let other_steps = &syntax_grammar.steps[other_prod.step_range()];
                         if other_i != i
                             && other_steps.len() > j
-                            && other_steps[j].alias() == step.alias()
-                            && result.get(&other_steps[j].symbol()) != step.alias().as_ref()
+                            && other_steps[j].alias() == Some(alias)
+                            && result.get(&other_steps[j].symbol()) != Some(&alias)
                         {
                             other_productions_must_use_this_alias_at_this_index = true;
                             break;
