@@ -931,4 +931,4 @@ impl FromIterator<Symbol> for TokenSet {
     }
 }
 
-pub type AliasMap = std::collections::BTreeMap<Symbol, Alias>;
+pub type AliasMap = rustc_hash::FxHashMap<Symbol, Alias>;

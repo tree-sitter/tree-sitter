@@ -3437,7 +3437,7 @@ mod tests {
         let variable_info = get_variable_info(
             &grammar,
             &lexical_grammar,
-            &AliasMap::new(),
+            &AliasMap::default(),
             &InlinedProductionMap::default(),
             &interner,
         )
@@ -3511,7 +3511,7 @@ mod tests {
         let variable_info = get_variable_info(
             &grammar,
             &lexical_grammar,
-            &AliasMap::new(),
+            &AliasMap::default(),
             &InlinedProductionMap::default(),
             &interner,
         )
@@ -3581,7 +3581,7 @@ mod tests {
         let variable_info = get_variable_info(
             &grammar,
             &lexical_grammar,
-            &AliasMap::new(),
+            &AliasMap::default(),
             &InlinedProductionMap::default(),
             &interner,
         )
@@ -3651,7 +3651,7 @@ mod tests {
         let variable_info = get_variable_info(
             &grammar,
             &lexical_grammar,
-            &AliasMap::new(),
+            &AliasMap::default(),
             &InlinedProductionMap::default(),
             &interner,
         )
@@ -3705,7 +3705,7 @@ mod tests {
             let info = get_variable_info(
                 &grammar,
                 &lexical_grammar,
-                &AliasMap::new(),
+                &AliasMap::default(),
                 &InlinedProductionMap::default(),
                 &interner,
             )
@@ -3762,7 +3762,7 @@ mod tests {
         let info = get_variable_info(
             &grammar,
             &lexical_grammar,
-            &AliasMap::new(),
+            &AliasMap::default(),
             &InlinedProductionMap::default(),
             &interner,
         )
