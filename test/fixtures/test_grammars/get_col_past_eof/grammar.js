@@ -1,5 +1,5 @@
 export default grammar({
-  name: 'get_col_should_hang_not_crash',
+  name: 'get_col_past_eof',
 
   externals: $ => [
     $.test,
