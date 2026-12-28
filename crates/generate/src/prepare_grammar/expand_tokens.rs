@@ -5,7 +5,7 @@ use thiserror::Error;
 use crate::{
     Diagnostic, NullCharacterLocation, NullCharacterSource,
     grammars::{LexicalGrammar, LexicalVariable, VariableType},
-    nfa::{CharacterSet, Nfa, NfaState, NfaStateId},
+    nfa::{CharacterSet, CharacterSetId, Nfa, NfaState, NfaStateId},
     prepare_grammar::{
         LexicalToken,
         pattern::{self, RegexError},
@@ -25,6 +25,7 @@ struct NfaBuilder {
     /// character.
     null_rule: Option<RuleId>,
     precedence_stack: Vec<i32>,
+    char_set_scratch: CharacterSet,
 }
 
 pub type ExpandTokensResult<T> = Result<T, ExpandTokensError>;
@@ -94,6 +95,7 @@ pub fn expand_tokens(
         pattern_matches_null: false,
         null_rule: None,
         precedence_stack: vec![0],
+        char_set_scratch: CharacterSet::empty(),
     };
     let mut separators_null_rule = None;
     let mut has_null_character = false;
@@ -318,7 +320,7 @@ impl NfaBuilder {
                     self.null_rule = Some(id);
                 }
                 for c in s.chars().rev() {
-                    self.push_advance(&CharacterSet::from_char(c), next_state_id);
+                    self.push_advance_char(c, next_state_id);
                     next_state_id = self.nfa.last_state_id();
                 }
                 Ok(!s.is_empty())
@@ -392,7 +394,7 @@ impl NfaBuilder {
                     if character == '\0' {
                         self.pattern_matches_null = true;
                     }
-                    self.push_advance(&CharacterSet::from_char(character), next_state_id);
+                    self.push_advance_char(character, next_state_id);
                     next_state_id = self.nfa.last_state_id();
                 }
 
@@ -400,12 +402,20 @@ impl NfaBuilder {
             }
             HirKind::Class(class) => match class {
                 Class::Unicode(class) => {
-                    let mut chars = CharacterSet::default();
-                    for c in class.ranges() {
-                        chars = chars.add_range(c.start(), c.end());
-                    }
+                    // `ClassUnicode::ranges` returns canonicalized inclusive `char` ranges:
+                    // non-empty, strictly sorted, disjoint, and non-adjacent (already merged),
+                    // so converting each `start..=end` to half-open `u32` ranges preserves
+                    // `CharacterSet`'s canonical invariants.
+                    self.char_set_scratch.set_canonical_ranges(
+                        class
+                            .ranges()
+                            .iter()
+                            .map(|c| (c.start() as u32)..(c.end() as u32 + 1)),
+                    );
+                    let chars = std::mem::take(&mut self.char_set_scratch);
                     self.note_null_only_class(&chars);
                     self.push_advance(&chars, next_state_id);
+                    self.char_set_scratch = chars;
                     Ok(true)
                 }
                 // Byte classes only come from non-Unicode `(?-u:...)` groups, which
@@ -413,7 +423,6 @@ impl NfaBuilder {
                 // code point, so it converts exactly. Above that, a byte is one
                 // part of a UTF-8 sequence and has no character to convert to.
                 Class::Bytes(bytes_class) => {
-                    let mut chars = CharacterSet::default();
                     for c in bytes_class.ranges() {
                         if !c.end().is_ascii() {
                             Err(ExpandRegexError::NonAsciiByteClass(
@@ -423,10 +432,21 @@ impl NfaBuilder {
                                 },
                             ))?;
                         }
-                        chars = chars.add_range(c.start().into(), c.end().into());
                     }
+                    // `ClassBytes::ranges` is canonicalized (non-empty, strictly sorted,
+                    // disjoint, non-adjacent), and the loop above verified every range is
+                    // ASCII (<= 0x7f), so widening to half-open `u32` codepoint ranges
+                    // satisfies `set_canonical_ranges`'s preconditions.
+                    self.char_set_scratch.set_canonical_ranges(
+                        bytes_class
+                            .ranges()
+                            .iter()
+                            .map(|c| u32::from(c.start())..(u32::from(c.end()) + 1)),
+                    );
+                    let chars = std::mem::take(&mut self.char_set_scratch);
                     self.note_null_only_class(&chars);
                     self.push_advance(&chars, next_state_id);
+                    self.char_set_scratch = chars;
                     Ok(true)
                 }
             },
@@ -574,8 +594,17 @@ impl NfaBuilder {
     }
 
     fn push_advance(&mut self, chars: &CharacterSet, state_id: NfaStateId) {
-        let precedence = *self.precedence_stack.last().unwrap();
         let chars = self.nfa.char_sets.intern(chars);
+        self.push_advance_id(chars, state_id);
+    }
+
+    fn push_advance_char(&mut self, c: char, state_id: NfaStateId) {
+        let chars = self.nfa.char_sets.intern_char(c);
+        self.push_advance_id(chars, state_id);
+    }
+
+    fn push_advance_id(&mut self, chars: CharacterSetId, state_id: NfaStateId) {
+        let precedence = *self.precedence_stack.last().unwrap();
         self.nfa.states.push(NfaState::Advance {
             chars,
             state_id,

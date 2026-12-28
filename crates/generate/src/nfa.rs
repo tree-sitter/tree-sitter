@@ -1,7 +1,7 @@
 use std::{
     borrow::Cow,
     cmp::{Ordering, max},
-    hash::BuildHasher as _,
+    hash::{BuildHasher as _, Hash, Hasher},
     iter::ExactSizeIterator,
     ops::{Range, RangeInclusive},
 };
@@ -10,16 +10,31 @@ use hashbrown::{HashTable, hash_table};
 use rustc_hash::{FxBuildHasher, FxHashMap};
 
 /// A set of characters represented as a vector of ranges.
-#[derive(Clone, Default, PartialEq, Eq, Hash)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct CharacterSet {
     ranges: Vec<Range<u32>>,
 }
 
+impl Hash for CharacterSet {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        (**self).hash(state);
+    }
+}
+
 /// A borrowed [`CharacterSet`].
-#[derive(PartialEq, Eq, Hash)]
+#[derive(PartialEq, Eq)]
 #[repr(transparent)]
 pub struct CharacterSlice {
     ranges: [Range<u32>],
+}
+
+impl Hash for CharacterSlice {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        state.write_usize(self.ranges.len());
+        for range in &self.ranges {
+            state.write_u64((u64::from(range.start) << 32) | u64::from(range.end));
+        }
+    }
 }
 
 /// The id of a set in a [`CharacterSetPool`]. Ids are canonical: two ids from the same pool are
@@ -168,6 +183,7 @@ impl CharacterSet {
     }
 
     /// Create a character set with a single character.
+    #[cfg(test)]
     #[must_use]
     #[expect(
         clippy::single_range_in_vec_init,
@@ -209,10 +225,29 @@ impl CharacterSet {
         self
     }
 
+    #[cfg(test)]
     #[must_use]
     pub fn add_range(mut self, start: char, end: char) -> Self {
         self.add_int_range(0, start as u32, end as u32 + 1);
         self
+    }
+
+    /// Replaces this set's contents with pre-canonicalized half-open codepoint ranges, reusing
+    /// the backing allocation.
+    ///
+    /// # Preconditions
+    /// `ranges` must already satisfy [`CharacterSet`]'s canonical form.
+    /// - Every range is non-empty and within Unicode bounds: `range.start < range.end <= char::MAX
+    ///   as u32 + 1`.
+    /// - Consecutive ranges are strictly ordered and non-touching (`prev.end < range.start`).
+    pub fn set_canonical_ranges(&mut self, ranges: impl ExactSizeIterator<Item = Range<u32>>) {
+        self.ranges.clear();
+        self.ranges.reserve(ranges.len());
+        for range in ranges {
+            debug_assert!(range.start < range.end && range.end <= END);
+            debug_assert!(self.ranges.last().is_none_or(|prev| prev.end < range.start));
+            self.ranges.push(range);
+        }
     }
 
     #[must_use]
@@ -520,13 +555,22 @@ impl CharacterSlice {
         if ruled_out_characters.is_empty() {
             return Cow::Borrowed(self);
         }
+        let ruled = &ruled_out_characters.ranges;
+        let mut r = 0;
         let mut ranges = Vec::<Range<u32>>::with_capacity(self.ranges.len());
         for range in &self.ranges {
-            if ruled_out_characters.contains_codepoint_range(range.clone()) {
+            // Advance to the first ruled-out range that reaches `range.start`. Because
+            // `ruled` ranges are sorted and non-touching, this single range is the only
+            // one that can cover `range` or the gap `prev.end..range.start`.
+            while r < ruled.len() && ruled[r].end < range.start {
+                r += 1;
+            }
+            if r < ruled.len() && ruled[r].start <= range.start && ruled[r].end >= range.end {
                 continue;
             }
             if let Some(prev) = ranges.last_mut()
-                && ruled_out_characters.contains_codepoint_range(prev.end..range.start)
+                && r < ruled.len()
+                && ruled[r].start <= prev.end
             {
                 prev.end = range.end;
                 continue;
@@ -685,6 +729,12 @@ impl CharacterSetPool {
                 id
             }
         }
+    }
+
+    /// The id of the singleton set `{c}`, adding it if it's new.
+    pub fn intern_char(&mut self, c: char) -> CharacterSetId {
+        let range = (c as u32)..(c as u32 + 1);
+        self.intern(CharacterSlice::new(std::slice::from_ref(&range)))
     }
 
     /// Splits two sets into the characters only in `left`, the characters only in `right`, and
