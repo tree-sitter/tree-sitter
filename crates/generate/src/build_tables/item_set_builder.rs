@@ -10,6 +10,7 @@ use super::{
     },
 };
 use crate::{
+    bitvec::BitVec,
     build_tables::item::{LookaheadSetId, LookaheadSetPool},
     grammars::{
         InlinedProductionMap, LexicalGrammar, ProductionStep, ReservedWordSetId, SyntaxGrammar,
@@ -84,7 +85,6 @@ pub struct ParseItemSetBuilder<'a> {
     /// Each FIRST set interned, indexed by `self.indexer.index(symbol)`.
     first_set_ids: Vec<LookaheadSetId>,
     reserved_first_sets: Vec<ReservedWordSetId>,
-    // TODO: BitVec?
     is_inlined: Vec<bool>,
     /// By non-terminal index, where it can match nothing.
     eof_nullable: Vec<EofNullable>,
@@ -370,9 +370,9 @@ struct ClosureEntries<'a> {
     /// The mutable per-closure lookahead/reserved fields for each first-step rank.
     first_step_slots: Vec<FirstStepSlot>,
     /// Bitset of occupied first-step ranks (sole source of truth for occupancy).
-    occupied_words: Vec<u64>,
+    occupied_words: BitVec,
     /// Summary bitset with one bit per non-zero word in `occupied_words`.
-    occupied_summary: Vec<u64>,
+    occupied_summary: BitVec,
     /// The number of entries in `first_step`.
     first_step_len: usize,
     /// The entries of kernel items when inlining occurs in this closure.
@@ -387,12 +387,11 @@ impl<'a> ClosureEntries<'a> {
     fn new(first_step_items: Box<[ParseItem<'a>]>) -> Self {
         let len = first_step_items.len();
         let word_count = len.div_ceil(Self::WORD_BITS);
-        let summary_count = word_count.div_ceil(Self::WORD_BITS);
         Self {
             first_step_items,
             first_step_slots: vec![FirstStepSlot::default(); len],
-            occupied_words: vec![0; word_count],
-            occupied_summary: vec![0; summary_count],
+            occupied_words: BitVec::with_capacity(len),
+            occupied_summary: BitVec::with_capacity(word_count),
             first_step_len: 0,
             later: Vec::new(),
             later_indices: HashTable::new(),
@@ -403,14 +402,9 @@ impl<'a> ClosureEntries<'a> {
     #[inline]
     fn first_step_slot(&mut self, rank: FirstStepRank) -> &mut FirstStepSlot {
         let idx = rank.index();
-        let word_idx = idx / Self::WORD_BITS;
-        let mask = 1u64 << (idx % Self::WORD_BITS);
-        let word = &mut self.occupied_words[word_idx];
         let slot = &mut self.first_step_slots[idx];
-        if *word & mask == 0 {
-            *word |= mask;
-            self.occupied_summary[word_idx / Self::WORD_BITS] |=
-                1u64 << (word_idx % Self::WORD_BITS);
+        if self.occupied_words.insert(idx) {
+            self.occupied_summary.set(idx / Self::WORD_BITS, true);
             self.first_step_len += 1;
             *slot = FirstStepSlot::default();
         }
@@ -447,13 +441,14 @@ impl<'a> ClosureEntries<'a> {
     ) -> ParseItemSet<'a> {
         let tail_len = passthrough_kernel.map_or(self.later.len(), <[ParseItemSetEntry]>::len);
         let mut entries = Vec::with_capacity(self.first_step_len + tail_len);
-        for (sum_idx, sum_word) in self.occupied_summary.iter_mut().enumerate() {
+        let occupied_words = self.occupied_words.as_mut_slice();
+        for (sum_idx, sum_word) in self.occupied_summary.as_mut_slice().iter_mut().enumerate() {
             let mut sw = std::mem::replace(sum_word, 0);
             while sw != 0 {
                 let sbit = sw.trailing_zeros() as usize;
                 sw &= sw - 1; // clear lowest set bit
                 let word_idx = sum_idx * Self::WORD_BITS + sbit;
-                let mut w = std::mem::replace(&mut self.occupied_words[word_idx], 0);
+                let mut w = std::mem::replace(&mut occupied_words[word_idx], 0);
                 while w != 0 {
                     let bit = w.trailing_zeros() as usize;
                     w &= w - 1; // clear lowest set bit

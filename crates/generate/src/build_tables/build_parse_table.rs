@@ -18,7 +18,7 @@ use super::{
 };
 use crate::{
     Diagnostic,
-    bitvec::{BitVec, SetBitsIter},
+    bitvec::BitVec,
     build_tables::item::{LookaheadSetPool, START_PRODUCTION_ID, prec_display},
     grammars::{LexicalGrammar, PrecedenceEntry, ReservedWordSetId, SyntaxGrammar, VariableType},
     node_types::VariableInfo,
@@ -608,7 +608,7 @@ impl TerminalEntryScratch {
 
     /// Takes the entries out in symbol order, leaving this empty for the next state.
     fn drain(&mut self, mut f: impl FnMut(Symbol, &ActionList)) {
-        for position in SetBitsIter::new(self.occupied.as_slice()) {
+        for position in self.occupied.iter_ones() {
             let actions = &mut self.slots[position].actions;
             f(self.indexer.symbol(position), actions);
             *actions = ActionList::Empty;
@@ -1711,7 +1711,7 @@ impl<'a> ParseTableBuilder<'a> {
                 .filter(|entry| entry.item.step_index > 0 || entry.item.is_done())
                 .collect::<Vec<_>>();
             let mut conflicts = std::mem::take(&mut self.conflict_bits);
-            for pos in SetBitsIter::new(conflicts.as_slice()) {
+            for pos in conflicts.iter_ones() {
                 let symbol = self.terminal_entries.indexer.symbol(pos);
                 self.handle_conflict(&candidates, state_id, auxiliary_context, symbol)?;
             }

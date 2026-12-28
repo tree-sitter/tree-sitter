@@ -26,7 +26,7 @@ use self::{
 };
 use crate::{
     Diagnostic, OptLevel,
-    bitvec::{BitVec, SetBitsIter},
+    bitvec::BitVec,
     grammars::{InlinedProductionMap, LexicalGrammar, SyntaxGrammar},
     nfa::{CharacterSet, CharacterSetPool, NfaCursor},
     node_types::VariableInfo,
@@ -687,7 +687,7 @@ fn mark_fragile_tokens(
         }
     }
 
-    let mut valid_terminals = vec![0u64; row_words];
+    let mut valid_terminals = BitVec::with_capacity(token_count);
     let symbol_lists = &parse_table.symbol_lists;
     // Cache fragile positions per distinct `SymbolListId`.
     let mut fragile_by_list: Vec<Option<BitVec>> = vec![None; symbol_lists.len()];
@@ -695,11 +695,10 @@ fn mark_fragile_tokens(
         let list_index = state.terminal_entries.symbols().index();
         let fragile = fragile_by_list[list_index].get_or_insert_with(|| {
             let keys = state.terminal_entries.keys(symbol_lists);
-            valid_terminals.fill(0);
+            valid_terminals.unset_all();
             for token in keys {
                 if let SymbolView::Terminal(index) = token.view() {
-                    let index = usize::from(index);
-                    valid_terminals[index / 64] |= 1 << (index % 64);
+                    valid_terminals.set(usize::from(index), true);
                 }
             }
             let mut bits = BitVec::with_capacity(keys.len());
@@ -713,7 +712,7 @@ fn mark_fragile_tokens(
                         tokens_lexed_with_separators.contains_terminal(idx)
                             || overlapping_tokens[idx * row_words..][..row_words]
                                 .iter()
-                                .zip(&valid_terminals)
+                                .zip(valid_terminals.as_slice())
                                 .any(|(o, v)| o & v != 0)
                     }
                     SymbolView::External(_)
@@ -728,7 +727,7 @@ fn mark_fragile_tokens(
             bits
         });
         let ids = state.terminal_entries.ids_mut();
-        for pos in SetBitsIter::new(fragile.as_slice()) {
+        for pos in fragile.iter_ones() {
             ids[pos].set_reusable(false);
         }
     }

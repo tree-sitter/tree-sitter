@@ -1,6 +1,7 @@
 use rustc_hash::FxHashSet;
 
 use crate::{
+    bitvec::BitVec,
     grammars::LexicalGrammar,
     rules::{Symbol, SymbolView, TerminalIndex},
     strpool::StrPool,
@@ -36,42 +37,41 @@ impl CoincidentTokenIndex {
             },
             row_words,
         };
-        let mut state_bits = vec![0u64; row_words];
+        let mut state_bits = BitVec::with_capacity(n);
         let mut terminal_indices = Vec::new();
         // When `word_terminal` is a terminal or `None`, `has_word` is already a bit in
         // `state_bits`, so a single set suffices to deduplicate terminal sets.
-        let mut recorded: FxHashSet<Vec<u64>> = FxHashSet::default();
-        let mut seen_lists = vec![0_u64; table.symbol_lists.len().div_ceil(64)];
+        let mut recorded: FxHashSet<BitVec> = FxHashSet::default();
+        let mut seen_lists = BitVec::with_capacity(table.symbol_lists.len());
         for state in &table.states {
             let index = state.terminal_entries.symbols().index();
-            let word = &mut seen_lists[index / 64];
-            let mask = 1 << (index % 64);
-            if *word & mask != 0 {
+            if !seen_lists.insert(index) {
                 continue;
             }
-            *word |= mask;
 
             terminal_indices.clear();
-            state_bits.fill(0);
+            state_bits.unset_all();
             for s in state.terminal_entries.keys(&table.symbol_lists) {
                 if let SymbolView::Terminal(idx) = s.view() {
                     let idx = usize::from(idx);
                     terminal_indices.push(idx);
-                    state_bits[idx / 64] |= 1u64 << (idx % 64);
+                    state_bits.set(idx, true);
                 }
             }
-            if recorded.contains(state_bits.as_slice()) {
+            if recorded.contains(&state_bits) {
                 continue;
             }
             recorded.insert(state_bits.clone());
 
-            let recorded_without_word =
-                word_terminal.is_some_and(|w| state_bits[w / 64] & (1u64 << (w % 64)) == 0);
+            let recorded_without_word = word_terminal.is_some_and(|w| !state_bits[w]);
             for &a in &terminal_indices {
                 let row = a * row_words..(a + 1) * row_words;
-                Self::add_to_row(&mut result.row_bits[row.clone()], &state_bits);
+                Self::add_to_row(&mut result.row_bits[row.clone()], state_bits.as_slice());
                 if recorded_without_word {
-                    Self::add_to_row(&mut result.without_word_row_bits[row], &state_bits);
+                    Self::add_to_row(
+                        &mut result.without_word_row_bits[row],
+                        state_bits.as_slice(),
+                    );
                 }
             }
         }

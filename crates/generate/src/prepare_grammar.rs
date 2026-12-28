@@ -308,8 +308,7 @@ fn validate_extras(
 
     // The rules that can end a non-terminal extra, by index. A rule without `eof()` is fine
     // wherever it ends an extra, so the walks from different extras share these.
-    let mut reached = BitVec::new();
-    reached.resize(grammar.var_prods.len(), false);
+    let mut reached = BitVec::with_capacity(grammar.var_prods.len());
     let mut stack = Vec::new();
     for extra in grammar
         .extra_symbols
@@ -317,10 +316,9 @@ fn validate_extras(
         .filter_map(|symbol| symbol.non_terminal_index())
     {
         let extra = usize::from(extra);
-        if reached[extra] {
+        if !reached.insert(extra) {
             continue;
         }
-        reached.set(extra, true);
         stack.push(extra);
         while let Some(index) = stack.pop() {
             let (start, end) = grammar.var_prods[index];
@@ -340,9 +338,8 @@ fn validate_extras(
                     .last()
                     .and_then(|step| step.non_terminal_index());
                 if let Some(next) = last_rule.map(usize::from)
-                    && !reached[next]
+                    && reached.insert(next)
                 {
-                    reached.set(next, true);
                     stack.push(next);
                 }
             }

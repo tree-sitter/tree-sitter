@@ -8,7 +8,7 @@ use std::num::NonZeroU32;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    bitvec::{BitVec, SetBitsIter},
+    bitvec::BitVec,
     grammars::VariableType,
     strpool::{StrId, StrPool},
 };
@@ -774,9 +774,10 @@ impl TokenSet {
     }
 
     pub fn iter(&self) -> impl Iterator<Item = Symbol> + '_ {
-        SetBitsIter::new(self.terminal_bits.as_slice())
+        self.terminal_bits
+            .iter_ones()
             .map(Symbol::terminal)
-            .chain(SetBitsIter::new(self.external_bits.as_slice()).map(Symbol::external))
+            .chain(self.external_bits.iter_ones().map(Symbol::external))
             .chain(if self.eof { Some(Symbol::End) } else { None })
             .chain(if self.end_of_nonterminal_extra {
                 Some(Symbol::EndOfNonTerminalExtra)
@@ -786,11 +787,15 @@ impl TokenSet {
     }
 
     pub fn terminals(&self) -> impl Iterator<Item = TerminalIndex> + '_ {
-        SetBitsIter::new(self.terminal_bits.as_slice()).map(|i| TerminalIndex(i as u32))
+        self.terminal_bits
+            .iter_ones()
+            .map(|i| TerminalIndex(i as u32))
     }
 
     pub fn externals(&self) -> impl Iterator<Item = ExternalTokenIndex> + '_ {
-        SetBitsIter::new(self.external_bits.as_slice()).map(|i| ExternalTokenIndex(i as u32))
+        self.external_bits
+            .iter_ones()
+            .map(|i| ExternalTokenIndex(i as u32))
     }
 
     #[inline]
@@ -798,12 +803,8 @@ impl TokenSet {
     pub fn contains(&self, symbol: Symbol) -> bool {
         match symbol.view() {
             SymbolView::NonTerminal(_) => panic!("Cannot store non-terminals in a TokenSet"),
-            SymbolView::Terminal(index) => {
-                self.terminal_bits.get(usize::from(index)).unwrap_or(false)
-            }
-            SymbolView::External(index) => {
-                self.external_bits.get(usize::from(index)).unwrap_or(false)
-            }
+            SymbolView::Terminal(index) => self.terminal_bits.contains(usize::from(index)),
+            SymbolView::External(index) => self.external_bits.contains(usize::from(index)),
             SymbolView::End => self.eof,
             SymbolView::EndOfNonTerminalExtra => self.end_of_nonterminal_extra,
         }
@@ -812,13 +813,13 @@ impl TokenSet {
     #[inline]
     #[must_use]
     pub fn contains_terminal(&self, index: usize) -> bool {
-        self.terminal_bits.get(index).unwrap_or(false)
+        self.terminal_bits.contains(index)
     }
 
     /// Raw u64 word slice backing the terminal bitset.
     #[inline]
     #[must_use]
-    pub fn terminal_bits_words(&self) -> &[u64] {
+    pub const fn terminal_bits_words(&self) -> &[u64] {
         self.terminal_bits.as_slice()
     }
 
@@ -864,11 +865,7 @@ impl TokenSet {
                 };
             }
         };
-        if other_index < vec.len() && vec[other_index] {
-            vec.set(other_index, false);
-            return true;
-        }
-        false
+        other_index < vec.len() && vec.remove(other_index)
     }
 
     #[must_use]

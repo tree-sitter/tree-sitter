@@ -9,6 +9,7 @@ use rustc_hash::{FxBuildHasher, FxHashMap};
 
 use super::{coincident_tokens::CoincidentTokenIndex, token_conflicts::TokenConflictMap};
 use crate::{
+    bitvec::BitVec,
     grammars::{LexicalGrammar, SyntaxGrammar},
     nfa::{CharacterSet, CharacterSetId, CharacterSetPool, NfaCursor, NfaState, NfaStateId},
     rules::{Symbol, SymbolView, TerminalIndex, TokenSet},
@@ -239,12 +240,12 @@ impl<'a> LexTableBuilder<'a> {
     /// advance there, so the accepted token starts with those separators.
     fn tokens_lexed_with_separators(&self) -> TokenSet {
         let grammar = self.lexical_grammar;
-        let words = grammar.variables.len().div_ceil(64);
+        let token_count = grammar.variables.len();
         let state_count = self.table.states.len();
 
         // For each state, a bit per token that some path reaches it with: the lexer advanced over
         // characters that only that token's separator threads took. Allocated when a bit is set.
-        let mut tokens_with_separators = vec![Vec::<u64>::new(); state_count];
+        let mut tokens_with_separators = vec![BitVec::new(); state_count];
         let mut queue = Vec::new();
         let mut separator_only_chars = Vec::new();
         for (state_id, state) in self.table.states.iter().enumerate() {
@@ -293,10 +294,14 @@ impl<'a> LexTableBuilder<'a> {
                     continue;
                 }
                 let next = action.state as usize;
+                let bits = &mut tokens_with_separators[next];
                 let mut changed = false;
                 for (token, only_separators) in &separator_only_chars {
                     if only_separators.does_intersect(self.char_sets.get(*chars)) {
-                        changed |= insert_token(&mut tokens_with_separators[next], words, *token);
+                        if bits.is_empty() {
+                            bits.resize(token_count, false);
+                        }
+                        changed |= bits.insert(*token);
                     }
                 }
                 if changed {
@@ -307,37 +312,25 @@ impl<'a> LexTableBuilder<'a> {
 
         // Carry each token's bit along further main-token transitions. A skip transition drops the
         // separators, so it doesn't propagate them.
-        let mut from_buf = Vec::new();
         while let Some(state_id) = queue.pop() {
-            from_buf.clear();
-            from_buf.extend_from_slice(&tokens_with_separators[state_id]);
+            let from = std::mem::take(&mut tokens_with_separators[state_id]);
             for (_, action) in &self.table.states[state_id].advance_actions {
                 if !action.in_main_token {
                     continue;
                 }
                 let next = action.state as usize;
-                let to = &mut tokens_with_separators[next];
-                if to.is_empty() {
-                    to.resize(words, 0);
-                }
-                let mut changed = false;
-                for (to_word, &from_word) in to.iter_mut().zip(&from_buf) {
-                    if from_word & !*to_word != 0 {
-                        *to_word |= from_word;
-                        changed = true;
-                    }
-                }
-                if changed {
+                if next != state_id && tokens_with_separators[next].insert_all(&from) {
                     queue.push(next);
                 }
             }
+            tokens_with_separators[state_id] = from;
         }
 
         let mut result = TokenSet::new();
         for (state, tokens) in self.table.states.iter().zip(&tokens_with_separators) {
             if let Some(symbol) = state.accept_action
                 && let SymbolView::Terminal(index) = symbol.view()
-                && contains_token(tokens, usize::from(index))
+                && tokens.contains(usize::from(index))
             {
                 result.insert(symbol);
             }
@@ -520,21 +513,6 @@ fn for_each_token(
         f(token, &states[start..end]);
         start = end;
     }
-}
-
-/// Sets `token`'s bit in `bits`, which holds a bit per token in `words` words once any is set.
-/// Returns whether the bit was unset.
-fn insert_token(bits: &mut Vec<u64>, words: usize, token: usize) -> bool {
-    bits.resize(words, 0);
-    let bit = 1 << (token % 64);
-    let was_unset = bits[token / 64] & bit == 0;
-    bits[token / 64] |= bit;
-    was_unset
-}
-
-fn contains_token(bits: &[u64], token: usize) -> bool {
-    bits.get(token / 64)
-        .is_some_and(|word| word & (1 << (token % 64)) != 0)
 }
 
 struct IncompatibleBits {

@@ -11,6 +11,7 @@ use rustc_hash::{FxHashSet, FxHasher};
 use super::{SymbolIndexer, TokenSetId, TokenSets, token_conflicts::TokenConflictMap};
 use crate::{
     OptLevel,
+    bitvec::BitVec,
     grammars::{LexicalGrammar, SyntaxGrammar, VariableType},
     rules::{AliasMap, Symbol, SymbolView, TokenSet},
     strpool::StrPool,
@@ -78,7 +79,7 @@ struct TakeableTokens {
     /// The tokens blocked in every state, whatever its terminals, even where it reserves them: the
     /// external tokens, [`Symbol::EndOfNonTerminalExtra`], and the tokens that are both internal
     /// and external.
-    unconditional: Vec<u64>,
+    unconditional: BitVec,
     /// By terminal index: the tokens that can't be added to a state with that terminal.
     blocked_by_terminal: Vec<u64>,
 }
@@ -125,21 +126,16 @@ impl TakeableTokens {
         // the low `external_count` bits.
         let external_count = minimizer.syntax_grammar.external_tokens.len();
         debug_assert_eq!(indexer.index(Symbol::End), external_count);
-        let mut unconditional = vec![0; words];
-        unconditional[..external_count / 64].fill(u64::MAX);
-        if !external_count.is_multiple_of(64) {
-            unconditional[external_count / 64] |= (1 << (external_count % 64)) - 1;
-        }
-        TokenSets::set_bit(
-            &mut unconditional,
-            indexer.index(Symbol::EndOfNonTerminalExtra),
-        );
+        let mut unconditional = BitVec::new();
+        unconditional.resize(external_count, true);
+        unconditional.resize(indexer.token_count() as usize, false);
+        unconditional.set(indexer.index(Symbol::EndOfNonTerminalExtra), true);
         for external in &minimizer.syntax_grammar.external_tokens {
             if let Some(internal) = external
                 .corresponding_internal_token
                 .filter(|token| token.terminal_index().is_some())
             {
-                TokenSets::set_bit(&mut unconditional, indexer.index(internal));
+                unconditional.set(indexer.index(internal), true);
             }
         }
 
@@ -161,7 +157,7 @@ impl TakeableTokens {
         let indexer = minimizer.indexer;
         let words = self.words as usize;
         // Collect the tokens that can't be added, then flip.
-        set.copy_from_slice(&self.unconditional);
+        set.copy_from_slice(self.unconditional.as_slice());
         for index in state
             .terminal_entries
             .keys(symbol_lists)
@@ -176,7 +172,7 @@ impl TakeableTokens {
         }
         for symbol in state.reserved_words.iter() {
             let position = indexer.index(symbol);
-            if !TokenSets::has_bit(&self.unconditional, position) {
+            if !self.unconditional[position] {
                 set[position / 64] &= !(1 << (position % 64));
             }
         }
@@ -199,7 +195,7 @@ impl TakeableTokens {
         match token.view() {
             SymbolView::EndOfNonTerminalExtra => return Conflict::EndOfNonTerminalExtra,
             SymbolView::External(_) => return Conflict::ExternalToken,
-            _ if TokenSets::has_bit(&self.unconditional, position) => {
+            _ if self.unconditional[position] => {
                 return Conflict::InternalExternalToken;
             }
             _ => {}
