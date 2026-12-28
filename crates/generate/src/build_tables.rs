@@ -52,14 +52,14 @@ pub struct Tables {
 /// - non-terminals
 #[derive(Clone, Copy, Default)]
 #[expect(clippy::struct_field_names)]
-struct SymbolIndexer {
+pub struct SymbolIndexer {
     external_count: u32,
     terminal_count: u32,
     non_terminal_count: u32,
 }
 
 impl SymbolIndexer {
-    const fn new(syntax_grammar: &SyntaxGrammar, lexical_grammar: &LexicalGrammar) -> Self {
+    pub const fn new(syntax_grammar: &SyntaxGrammar, lexical_grammar: &LexicalGrammar) -> Self {
         Self {
             external_count: syntax_grammar.external_tokens.len() as u32,
             terminal_count: lexical_grammar.variables.len() as u32,
@@ -69,7 +69,7 @@ impl SymbolIndexer {
 
     /// This symbol's position.
     #[inline]
-    fn index(self, symbol: Symbol) -> usize {
+    pub fn index(self, symbol: Symbol) -> usize {
         let position = match symbol.view() {
             SymbolView::External(index) => u32::from(index),
             SymbolView::End => self.external_count,
@@ -105,7 +105,7 @@ impl SymbolIndexer {
 
     /// How many positions [`Self::index`] gives out in _total_: the tokens, then one per
     /// non-terminal.
-    const fn symbol_count(self) -> u32 {
+    pub const fn symbol_count(self) -> u32 {
         self.token_count() + self.non_terminal_count
     }
 

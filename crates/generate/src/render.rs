@@ -3,29 +3,29 @@ use std::{
     cmp,
     collections::{BTreeMap, BTreeSet},
     fmt::Write,
-    hash::{Hash, Hasher},
+    hash::{BuildHasher as _, Hash, Hasher},
     mem::swap,
 };
 
 use hashbrown::{HashTable, hash_table};
-use rustc_hash::{FxHashMap, FxHashSet, FxHasher};
+use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet, FxHasher};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use super::{
     LANGUAGE_VERSION,
-    build_tables::Tables,
+    build_tables::{SymbolIndexer, Tables},
     grammars::{LexicalGrammar, SyntaxGrammar, VariableType},
     nfa::{CharacterSet, CharacterSetPool, CharacterSlice},
     node_types::ChildType,
+    nonmax::NonMaxU32,
     rules::{Alias, AliasMap, Symbol, SymbolType, SymbolView, TokenSet},
     strpool::{StrId, StrPool},
     tables::{
-        AdvanceAction, FieldLocation, LexState, LexTable, ParseAction, ParseState, ParseStateId,
-        ParseTable,
+        ActionListId, ActionListPool, AdvanceAction, FieldLocation, LexState, LexTable,
+        ParseAction, ParseState, ParseStateId, ParseTable,
     },
 };
-use crate::tables::{ActionListId, ActionListPool};
 
 const INDENT_SPACES: &str = "                                ";
 const LINE_BREAKS: &str = "\n                                ";
@@ -99,6 +99,41 @@ macro_rules! dedent {
 }
 
 #[derive(Default)]
+struct SymbolIdTable {
+    indexer: SymbolIndexer,
+    ids: Vec<Option<StrId>>,
+}
+
+impl SymbolIdTable {
+    fn new(indexer: SymbolIndexer) -> Self {
+        Self {
+            indexer,
+            ids: vec![None; indexer.symbol_count() as usize],
+        }
+    }
+
+    #[inline]
+    fn get(&self, symbol: Symbol) -> Option<StrId> {
+        self.ids[self.indexer.index(symbol)]
+    }
+
+    #[inline]
+    fn id(&self, symbol: Symbol) -> StrId {
+        self.ids[self.indexer.index(symbol)].unwrap()
+    }
+
+    #[inline]
+    fn insert(&mut self, symbol: Symbol, id: StrId) {
+        self.ids[self.indexer.index(symbol)] = Some(id);
+    }
+
+    #[inline]
+    fn contains_key(&self, symbol: Symbol) -> bool {
+        self.ids[self.indexer.index(symbol)].is_some()
+    }
+}
+
+#[derive(Default)]
 struct Generator {
     buffer: String,
     indent_level: usize,
@@ -113,8 +148,8 @@ struct Generator {
     syntax_grammar: SyntaxGrammar,
     lexical_grammar: LexicalGrammar,
     default_aliases: AliasMap,
-    symbol_ids: FxHashMap<Symbol, String>,
-    alias_ids: FxHashMap<Alias, String>,
+    symbol_ids: SymbolIdTable,
+    alias_ids: FxHashMap<Alias, StrId>,
     unique_aliases: Vec<Alias>,
     symbol_map: FxHashMap<Symbol, Symbol>,
     reserved_word_sets: Vec<TokenSet>,
@@ -213,18 +248,56 @@ impl Generator {
     }
 
     fn init(&mut self) -> RenderResult<()> {
+        self.symbol_ids = SymbolIdTable::new(SymbolIndexer::new(
+            &self.syntax_grammar,
+            &self.lexical_grammar,
+        ));
         let mut symbol_identifiers = FxHashSet::default();
+        let mut id_scratch = String::new();
         for i in 0..self.parse_table.symbols.len() {
-            self.assign_symbol_id(self.parse_table.symbols[i], &mut symbol_identifiers);
+            self.assign_symbol_id(
+                self.parse_table.symbols[i],
+                &mut symbol_identifiers,
+                &mut id_scratch,
+            );
         }
         self.symbol_ids.insert(
             Symbol::EndOfNonTerminalExtra,
-            self.symbol_ids[&Symbol::End].clone(),
+            self.symbol_ids.id(Symbol::End),
         );
 
-        self.symbol_map = FxHashMap::default();
+        // Pre-index symbols by metadata and default alias.
+        let mut unaliased_by_meta: FxHashMap<(StrId, VariableType), Symbol> = FxHashMap::default();
+        let mut first_by_meta: FxHashMap<(StrId, VariableType), Symbol> = FxHashMap::default();
+        let mut min_by_alias: FxHashMap<Alias, Symbol> = FxHashMap::default();
+        let mut first_by_alias: FxHashMap<Alias, Symbol> = FxHashMap::default();
+        for &symbol in &self.parse_table.symbols {
+            let metadata = self.metadata_for_symbol(symbol);
+            first_by_meta.entry(metadata).or_insert(symbol);
+            if let Some(&alias) = self.default_aliases.get(&symbol) {
+                min_by_alias
+                    .entry(alias)
+                    .and_modify(|min| {
+                        if symbol < *min {
+                            *min = symbol;
+                        }
+                    })
+                    .or_insert(symbol);
+                first_by_alias.entry(alias).or_insert(symbol);
+            } else {
+                unaliased_by_meta.entry(metadata).or_insert(symbol);
+                if matches!(metadata.1, VariableType::Named | VariableType::Anonymous) {
+                    let alias = Alias {
+                        value: metadata.0,
+                        is_named: metadata.1 == VariableType::Named,
+                    };
+                    first_by_alias.entry(alias).or_insert(symbol);
+                }
+            }
+        }
 
-        for symbol in &self.parse_table.symbols {
+        self.symbol_map = FxHashMap::default();
+        for &symbol in &self.parse_table.symbols {
             let mut mapping = symbol;
 
             // There can be multiple symbols in the grammar that have the same name and kind,
@@ -232,17 +305,13 @@ impl Generator {
             // public-facing symbol. If one of the symbols is not aliased, choose that one
             // to be the public-facing symbol. Otherwise, pick the symbol with the lowest
             // numeric value.
-            if let Some(alias) = self.default_aliases.get(symbol) {
-                let kind = alias.kind();
-                for other_symbol in &self.parse_table.symbols {
-                    if let Some(other_alias) = self.default_aliases.get(other_symbol) {
-                        if other_symbol < mapping && other_alias == alias {
-                            mapping = other_symbol;
-                        }
-                    } else if self.metadata_for_symbol(*other_symbol) == (alias.value, kind) {
-                        mapping = other_symbol;
-                        break;
-                    }
+            if let Some(&alias) = self.default_aliases.get(&symbol) {
+                if let Some(&unaliased) = unaliased_by_meta.get(&(alias.value, alias.kind())) {
+                    mapping = unaliased;
+                } else if let Some(&min_sym) = min_by_alias.get(&alias)
+                    && min_sym < mapping
+                {
+                    mapping = min_sym;
                 }
             }
             // Two anonymous tokens with different flags but the same string value
@@ -250,22 +319,15 @@ impl Generator {
             // * "<" and token(prec(1, "<"))
             // * "(" and token.immediate("(")
             else if matches!(symbol.view(), SymbolView::Terminal(_)) {
-                let metadata = self.metadata_for_symbol(*symbol);
-                for other_symbol in &self.parse_table.symbols {
-                    let other_metadata = self.metadata_for_symbol(*other_symbol);
-                    if other_metadata == metadata {
-                        if let Some(mapped) = self.symbol_map.get(other_symbol)
-                            && mapped == symbol
-                        {
-                            break;
-                        }
-                        mapping = other_symbol;
-                        break;
-                    }
+                let metadata = self.metadata_for_symbol(symbol);
+                if let Some(&other_symbol) = first_by_meta.get(&metadata)
+                    && self.symbol_map.get(&other_symbol) != Some(&symbol)
+                {
+                    mapping = other_symbol;
                 }
             }
 
-            self.symbol_map.insert(*symbol, *mapping);
+            self.symbol_map.insert(symbol, mapping);
         }
 
         for production_info in &self.parse_table.production_infos {
@@ -282,10 +344,12 @@ impl Generator {
 
             // Generate a mapping from aliases to C identifiers.
             for &alias in production_info.alias_sequence.iter().flatten() {
+                if self.alias_ids.contains_key(&alias) {
+                    continue;
+                }
                 // Some aliases match an existing symbol in the grammar.
-                let alias_id = if let Some(existing_symbol) = self.symbols_for_alias(alias).first()
-                {
-                    self.symbol_ids[&self.symbol_map[existing_symbol]].clone()
+                let alias_id = if let Some(existing_symbol) = first_by_alias.get(&alias) {
+                    self.symbol_ids.id(self.symbol_map[existing_symbol])
                 }
                 // Other aliases don't match any existing symbol, and need their own
                 // identifiers.
@@ -299,14 +363,20 @@ impl Generator {
                         self.unique_aliases.insert(i, alias);
                     }
 
-                    if alias.is_named {
-                        format!("alias_sym_{}", self.sanitize_identifier(alias.value))
+                    id_scratch.clear();
+                    id_scratch.push_str(if alias.is_named {
+                        "alias_sym_"
                     } else {
-                        format!("anon_alias_sym_{}", self.sanitize_identifier(alias.value))
-                    }
+                        "anon_alias_sym_"
+                    });
+                    Self::sanitize_identifier_into(
+                        self.str_pool.resolve(alias.value),
+                        &mut id_scratch,
+                    );
+                    self.str_pool.intern(&id_scratch)
                 };
 
-                self.alias_ids.entry(alias).or_insert(alias_id);
+                self.alias_ids.insert(alias, alias_id);
             }
         }
 
@@ -315,14 +385,15 @@ impl Generator {
             Err(RenderError::SymbolCount(symbol_count))?;
         }
 
-        for (ix, (symbol, _)) in self.large_character_sets.iter().enumerate() {
-            let count = self.large_character_sets[0..ix]
-                .iter()
-                .filter(|(sym, _)| sym == symbol)
-                .count()
-                + 1;
+        let mut large_set_counts: FxHashMap<Option<Symbol>, usize> = FxHashMap::default();
+        for (symbol, _) in &self.large_character_sets {
+            let count = large_set_counts.entry(*symbol).or_insert(0);
+            *count += 1;
             let constant_name = if let Some(symbol) = symbol {
-                format!("{}_character_set_{}", self.symbol_ids[symbol], count)
+                format!(
+                    "{}_character_set_{count}",
+                    self.str_pool.resolve(self.symbol_ids.id(*symbol))
+                )
             } else {
                 format!("extras_character_set_{count}")
             };
@@ -332,18 +403,31 @@ impl Generator {
             });
         }
 
-        // Assign an id to each unique reserved word set
+        // Assign an id to each unique reserved word set.
         self.reserved_word_sets.push(TokenSet::new());
+        let mut reserved_word_set_ids: HashTable<usize> = HashTable::new();
+        reserved_word_set_ids.insert_unique(
+            FxBuildHasher.hash_one(&self.reserved_word_sets[0]),
+            0,
+            |&ix| FxBuildHasher.hash_one(&self.reserved_word_sets[ix]),
+        );
+        self.reserved_word_set_ids_by_parse_state
+            .reserve(self.parse_table.states.len());
         for state in &self.parse_table.states {
-            let id = if let Some(ix) = self
-                .reserved_word_sets
-                .iter()
-                .position(|set| *set == state.reserved_words)
-            {
-                ix
-            } else {
-                self.reserved_word_sets.push(state.reserved_words.clone());
-                self.reserved_word_sets.len() - 1
+            let sets = &self.reserved_word_sets;
+            let hash = FxBuildHasher.hash_one(&state.reserved_words);
+            let id = match reserved_word_set_ids.entry(
+                hash,
+                |&ix| sets[ix] == state.reserved_words,
+                |&ix| FxBuildHasher.hash_one(&sets[ix]),
+            ) {
+                hash_table::Entry::Occupied(entry) => *entry.get(),
+                hash_table::Entry::Vacant(entry) => {
+                    let ix = self.reserved_word_sets.len();
+                    self.reserved_word_sets.push(state.reserved_words.clone());
+                    entry.insert(ix);
+                    ix
+                }
             };
             self.reserved_word_set_ids_by_parse_state.push(id);
         }
@@ -351,7 +435,7 @@ impl Generator {
         if self.abi_version >= ABI_VERSION_WITH_RESERVED_WORDS {
             let symbol_ids = &self.symbol_ids;
             self.supertype_symbol_map
-                .retain(|supertype, _| symbol_ids.contains_key(supertype));
+                .retain(|supertype, _| symbol_ids.contains_key(*supertype));
         } else {
             self.supertype_symbol_map.clear();
         }
@@ -474,14 +558,22 @@ impl Generator {
         add_line!(self, "enum ts_symbol_identifiers {{");
         indent!(self);
         let mut i = 1;
-        for symbol in &self.parse_table.symbols {
-            if *symbol != Symbol::End {
-                add_line!(self, "{} = {i},", self.symbol_ids[symbol]);
+        for &symbol in &self.parse_table.symbols {
+            if symbol != Symbol::End {
+                add_line!(
+                    self,
+                    "{} = {i},",
+                    self.str_pool.resolve(self.symbol_ids.id(symbol))
+                );
                 i += 1;
             }
         }
         for alias in &self.unique_aliases {
-            add_line!(self, "{} = {i},", self.alias_ids[alias]);
+            add_line!(
+                self,
+                "{} = {i},",
+                self.str_pool.resolve(self.alias_ids[alias])
+            );
             i += 1;
         }
         dedent!(self);
@@ -492,19 +584,23 @@ impl Generator {
     fn add_symbol_names_list(&mut self) {
         add_line!(self, "static const char * const ts_symbol_names[] = {{");
         indent!(self);
-        for symbol in &self.parse_table.symbols {
+        for &symbol in &self.parse_table.symbols {
             let name = self.sanitize_string(
                 self.default_aliases
-                    .get(symbol)
-                    .map_or_else(|| self.metadata_for_symbol(*symbol).0, |alias| alias.value),
+                    .get(&symbol)
+                    .map_or_else(|| self.metadata_for_symbol(symbol).0, |alias| alias.value),
             );
-            add_line!(self, "[{}] = \"{name}\",", self.symbol_ids[symbol]);
+            add_line!(
+                self,
+                "[{}] = \"{name}\",",
+                self.str_pool.resolve(self.symbol_ids.id(symbol))
+            );
         }
         for alias in &self.unique_aliases {
             add_line!(
                 self,
                 "[{}] = \"{}\",",
-                self.alias_ids[alias],
+                self.str_pool.resolve(self.alias_ids[alias]),
                 self.sanitize_string(alias.value)
             );
         }
@@ -516,22 +612,19 @@ impl Generator {
     fn add_unique_symbol_map(&mut self) {
         add_line!(self, "static const TSSymbol ts_symbol_map[] = {{");
         indent!(self);
-        for symbol in &self.parse_table.symbols {
+        for &symbol in &self.parse_table.symbols {
             add_line!(
                 self,
                 "[{}] = {},",
-                self.symbol_ids[symbol],
-                self.symbol_ids[&self.symbol_map[symbol]],
+                self.str_pool.resolve(self.symbol_ids.id(symbol)),
+                self.str_pool
+                    .resolve(self.symbol_ids.id(self.symbol_map[&symbol])),
             );
         }
 
         for alias in &self.unique_aliases {
-            add_line!(
-                self,
-                "[{}] = {},",
-                self.alias_ids[alias],
-                self.alias_ids[alias],
-            );
+            let alias_id = self.str_pool.resolve(self.alias_ids[alias]);
+            add_line!(self, "[{alias_id}] = {alias_id},");
         }
 
         dedent!(self);
@@ -574,14 +667,18 @@ impl Generator {
             "static const TSSymbolMetadata ts_symbol_metadata[] = {{"
         );
         indent!(self);
-        for symbol in &self.parse_table.symbols {
-            add_line!(self, "[{}] = {{", self.symbol_ids[symbol]);
+        for &symbol in &self.parse_table.symbols {
+            add_line!(
+                self,
+                "[{}] = {{",
+                self.str_pool.resolve(self.symbol_ids.id(symbol))
+            );
             indent!(self);
-            if let Some(Alias { is_named, .. }) = self.default_aliases.get(symbol) {
+            if let Some(Alias { is_named, .. }) = self.default_aliases.get(&symbol) {
                 add_line!(self, ".visible = true,");
                 add_line!(self, ".named = {is_named},");
             } else {
-                match self.metadata_for_symbol(*symbol).1 {
+                match self.metadata_for_symbol(symbol).1 {
                     VariableType::Named => {
                         add_line!(self, ".visible = true,");
                         add_line!(self, ".named = true,");
@@ -593,7 +690,7 @@ impl Generator {
                     VariableType::Hidden => {
                         add_line!(self, ".visible = false,");
                         add_line!(self, ".named = true,");
-                        if self.syntax_grammar.supertype_symbols.contains(symbol) {
+                        if self.syntax_grammar.supertype_symbols.contains(&symbol) {
                             add_line!(self, ".supertype = true,");
                         }
                     }
@@ -607,7 +704,11 @@ impl Generator {
             add_line!(self, "}},");
         }
         for alias in &self.unique_aliases {
-            add_line!(self, "[{}] = {{", self.alias_ids[alias]);
+            add_line!(
+                self,
+                "[{}] = {{",
+                self.str_pool.resolve(self.alias_ids[alias])
+            );
             indent!(self);
             add_line!(self, ".visible = true,");
             add_line!(self, ".named = {},", alias.is_named);
@@ -639,7 +740,11 @@ impl Generator {
             indent!(self);
             for (j, alias) in production_info.alias_sequence.iter().enumerate() {
                 if let Some(alias) = alias {
-                    add_line!(self, "[{j}] = {},", self.alias_ids[alias]);
+                    add_line!(
+                        self,
+                        "[{j}] = {},",
+                        self.str_pool.resolve(self.alias_ids[alias])
+                    );
                 }
             }
             dedent!(self);
@@ -658,14 +763,15 @@ impl Generator {
             if let Some(alias) = step.alias()
                 && matches!(step.symbol().view(), SymbolView::NonTerminal(_))
                 && Some(alias) != self.default_aliases.get(&step.symbol()).copied()
-                && self.symbol_ids.contains_key(&step.symbol())
-                && let Some(alias_id) = self.alias_ids.get(&alias)
+                && self.symbol_ids.contains_key(step.symbol())
+                && let Some(&alias_id) = self.alias_ids.get(&alias)
             {
+                let alias_name = self.str_pool.resolve(alias_id);
                 let alias_ids = alias_ids_by_symbol
                     .entry(step.symbol())
                     .or_insert(Vec::new());
-                if let Err(i) = alias_ids.binary_search(&alias_id) {
-                    alias_ids.insert(i, alias_id);
+                if let Err(i) = alias_ids.binary_search(&alias_name) {
+                    alias_ids.insert(i, alias_name);
                 }
             }
         }
@@ -678,9 +784,11 @@ impl Generator {
             "static const uint16_t ts_non_terminal_alias_map[] = {{"
         );
         indent!(self);
-        for (symbol, alias_ids) in alias_ids_by_symbol {
-            let symbol_id = &self.symbol_ids[symbol];
-            let public_symbol_id = &self.symbol_ids[&self.symbol_map[symbol]];
+        for (&symbol, alias_ids) in alias_ids_by_symbol {
+            let symbol_id = self.str_pool.resolve(self.symbol_ids.id(symbol));
+            let public_symbol_id = self
+                .str_pool
+                .resolve(self.symbol_ids.id(self.symbol_map[&symbol]));
             add_line!(self, "{symbol_id}, {},", 1 + alias_ids.len());
             indent!(self);
             add_line!(self, "{public_symbol_id},");
@@ -719,11 +827,13 @@ impl Generator {
     }
 
     fn add_field_sequences(&mut self) {
-        let mut flat_field_maps = vec![];
+        let mut flat_field_maps: Vec<(usize, Vec<(StrId, FieldLocation)>)> = Vec::new();
+        let mut flat_field_map_ids: HashTable<usize> = HashTable::new();
         let mut next_flat_field_map_index = 0;
         Self::get_field_map_id(
             Vec::new(),
             &mut flat_field_maps,
+            &mut flat_field_map_ids,
             &mut next_flat_field_map_index,
         );
 
@@ -746,6 +856,7 @@ impl Generator {
                     Self::get_field_map_id(
                         flat_field_map,
                         &mut flat_field_maps,
+                        &mut flat_field_map_ids,
                         &mut next_flat_field_map_index,
                     ),
                     field_map_len,
@@ -801,23 +912,23 @@ impl Generator {
 
     fn add_supertype_map(&mut self) {
         let mut supertype_string_map: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
-        for (supertype, subtypes) in &self.supertype_symbol_map {
-            let supertype_id = self.symbol_ids[supertype].as_str();
+        for (&supertype, subtypes) in &self.supertype_symbol_map {
+            let supertype_id = self.str_pool.resolve(self.symbol_ids.id(supertype));
             let entries = supertype_string_map.entry(supertype_id).or_default();
             for s in subtypes {
                 match s {
                     ChildType::Normal(symbol) => {
-                        if let Some(id) = self.symbol_ids.get(symbol) {
-                            entries.insert(id.as_str());
+                        if let Some(id) = self.symbol_ids.get(*symbol) {
+                            entries.insert(self.str_pool.resolve(id));
                         }
                     }
                     ChildType::Aliased(alias) => {
-                        if let Some(a) = self.alias_ids.get(alias) {
-                            entries.insert(a.as_str());
+                        if let Some(&a) = self.alias_ids.get(alias) {
+                            entries.insert(self.str_pool.resolve(a));
                         } else {
                             for sym in self.symbols_for_alias(*alias) {
-                                if let Some(id) = self.symbol_ids.get(&sym) {
-                                    entries.insert(id.as_str());
+                                if let Some(id) = self.symbol_ids.get(sym) {
+                                    entries.insert(self.str_pool.resolve(id));
                                 }
                             }
                         }
@@ -915,7 +1026,11 @@ impl Generator {
 
     fn add_lex_state(&mut self, state: &LexState, char_sets: &CharacterSetPool) {
         if let Some(accept_action) = state.accept_action {
-            add_line!(self, "ACCEPT_TOKEN({});", self.symbol_ids[&accept_action]);
+            add_line!(
+                self,
+                "ACCEPT_TOKEN({});",
+                self.str_pool.resolve(self.symbol_ids.id(accept_action))
+            );
         }
 
         if let Some(eof_state) = state.eof_state {
@@ -1299,7 +1414,11 @@ impl Generator {
             add_line!(self, "[{id}] = {{");
             indent!(self);
             for token in set.iter() {
-                add_line!(self, "{},", self.symbol_ids[&token]);
+                add_line!(
+                    self,
+                    "{},",
+                    self.str_pool.resolve(self.symbol_ids.id(token))
+                );
             }
             dedent!(self);
             add_line!(self, "}},");
@@ -1335,7 +1454,7 @@ impl Generator {
                 self,
                 "[{}] = {},",
                 self.external_token_id(i),
-                self.symbol_ids[&id_token],
+                self.str_pool.resolve(self.symbol_ids.id(id_token)),
             );
         }
         dedent!(self);
@@ -1418,7 +1537,9 @@ impl Generator {
     }
 
     fn add_parse_table(&mut self) -> RenderResult<()> {
-        let mut parse_table_entries = FxHashMap::default();
+        let mut parse_action_list_offsets =
+            vec![None::<NonMaxU32>; self.parse_table.action_lists.len() * 2];
+        let mut ordered_parse_table_entries = Vec::new();
         let mut next_parse_action_list_index = 0u32;
 
         // Parse action lists zero is for the default value, when a symbol is not valid.
@@ -1426,7 +1547,8 @@ impl Generator {
         Self::get_parse_action_list_id(
             ActionListId::new(0, false),
             &self.parse_table.action_lists,
-            &mut parse_table_entries,
+            &mut parse_action_list_offsets,
+            &mut ordered_parse_table_entries,
             &mut next_parse_action_list_index,
         );
 
@@ -1450,23 +1572,28 @@ impl Generator {
 
             self.collect_terminal_entries_in_symbol_order(state, &mut terminal_entries);
 
-            for (symbol, action) in state.nonterminal_entries.iter() {
+            for (&symbol, action) in state.nonterminal_entries.iter() {
                 add_line!(
                     self,
                     "[{}] = STATE({}),",
-                    self.symbol_ids[symbol],
+                    self.str_pool.resolve(self.symbol_ids.id(symbol)),
                     action.target_state(i as ParseStateId)
                 );
             }
 
-            for (symbol, id) in &terminal_entries {
+            for &(symbol, id) in &terminal_entries {
                 let entry_id = Self::get_parse_action_list_id(
-                    *id,
+                    id,
                     &self.parse_table.action_lists,
-                    &mut parse_table_entries,
+                    &mut parse_action_list_offsets,
+                    &mut ordered_parse_table_entries,
                     &mut next_parse_action_list_index,
                 );
-                add_line!(self, "[{}] = ACTIONS({entry_id}),", self.symbol_ids[symbol]);
+                add_line!(
+                    self,
+                    "[{}] = ACTIONS({entry_id}),",
+                    self.str_pool.resolve(self.symbol_ids.id(symbol))
+                );
             }
 
             dedent!(self);
@@ -1514,7 +1641,8 @@ impl Generator {
                             (sa, aa.target_state(a_id)) == (sb, ab.target_state(b_id))
                         })
             };
-            let mut symbols_by_value = FxHashMap::<(u32, SymbolType), Vec<Symbol>>::default();
+            let mut grouped_entries: Vec<(SymbolType, u32, Symbol)> = Vec::new();
+            let mut group_spans: Vec<(usize, usize)> = Vec::new();
             for (offset, state) in small_states.iter().enumerate() {
                 let state_id = (self.large_state_count + offset) as ParseStateId;
                 match seen_small_states.entry(
@@ -1533,7 +1661,8 @@ impl Generator {
                     }
                 }
 
-                symbols_by_value.clear();
+                grouped_entries.clear();
+                group_spans.clear();
 
                 self.collect_terminal_entries_in_symbol_order(state, &mut terminal_entries);
 
@@ -1544,47 +1673,50 @@ impl Generator {
                     let entry_id = Self::get_parse_action_list_id(
                         *entry,
                         &self.parse_table.action_lists,
-                        &mut parse_table_entries,
+                        &mut parse_action_list_offsets,
+                        &mut ordered_parse_table_entries,
                         &mut next_parse_action_list_index,
                     );
-                    symbols_by_value
-                        .entry((entry_id, SymbolType::Terminal))
-                        .or_default()
-                        .push(*symbol);
+                    grouped_entries.push((SymbolType::Terminal, entry_id, *symbol));
                 }
                 for (symbol, action) in state.nonterminal_entries.iter() {
                     let target_state = action.target_state(state_id);
-                    symbols_by_value
-                        .entry((target_state, SymbolType::NonTerminal))
-                        .or_default()
-                        .push(*symbol);
+                    grouped_entries.push((SymbolType::NonTerminal, target_state, *symbol));
                 }
 
-                let mut values_with_symbols = symbols_by_value.drain().collect::<Vec<_>>();
-                values_with_symbols.sort_unstable_by_key(|((value, kind), symbols)| {
-                    (symbols.len(), *kind, *value, symbols[0])
+                // Sort by (kind, value, symbol) to group identical actions and sort each
+                // group's symbols simultaneously.
+                grouped_entries.sort_unstable();
+                let mut offset = 0;
+                for group in grouped_entries.chunk_by(|a, b| a.0 == b.0 && a.1 == b.1) {
+                    group_spans.push((offset, group.len()));
+                    offset += group.len();
+                }
+                group_spans.sort_unstable_by_key(|&(start, len)| {
+                    let (kind, value, _) = grouped_entries[start];
+                    (len, kind, value)
                 });
 
-                add_line!(
-                    self,
-                    "[{next_table_index}] = {},",
-                    values_with_symbols.len()
-                );
+                add_line!(self, "[{next_table_index}] = {},", group_spans.len());
                 indent!(self);
                 next_table_index += 1;
 
-                for ((value, kind), symbols) in &mut values_with_symbols {
-                    next_table_index += 2 + symbols.len();
-                    if *kind == SymbolType::NonTerminal {
-                        add_line!(self, "STATE({value}), {},", symbols.len());
+                for &(start, len) in &group_spans {
+                    let (kind, value, _) = grouped_entries[start];
+                    next_table_index += 2 + len;
+                    if kind == SymbolType::NonTerminal {
+                        add_line!(self, "STATE({value}), {len},");
                     } else {
-                        add_line!(self, "ACTIONS({value}), {},", symbols.len());
+                        add_line!(self, "ACTIONS({value}), {len},");
                     }
 
-                    symbols.sort_unstable();
                     indent!(self);
-                    for symbol in symbols {
-                        add_line!(self, "{},", self.symbol_ids[symbol]);
+                    for &(_, _, symbol) in &grouped_entries[start..start + len] {
+                        add_line!(
+                            self,
+                            "{},",
+                            self.str_pool.resolve(self.symbol_ids.id(symbol))
+                        );
                     }
                     dedent!(self);
                 }
@@ -1614,23 +1746,18 @@ impl Generator {
             ))?;
         }
 
-        let mut parse_table_entries = parse_table_entries
-            .into_iter()
-            .map(|(id, i)| (i, id))
-            .collect::<Vec<_>>();
-        parse_table_entries.sort_by_key(|(index, _)| *index);
-        self.add_parse_action_list(parse_table_entries);
+        self.add_parse_action_list(&ordered_parse_table_entries);
 
         Ok(())
     }
 
-    fn add_parse_action_list(&mut self, parse_table_entries: Vec<(u32, ActionListId)>) {
+    fn add_parse_action_list(&mut self, parse_table_entries: &[(u32, ActionListId)]) {
         add_line!(
             self,
             "static const TSParseActionEntry ts_parse_actions[] = {{"
         );
         indent!(self);
-        for (i, id) in parse_table_entries {
+        for &(i, id) in parse_table_entries {
             let actions = self.parse_table.action_lists.get(id);
             add!(
                 self,
@@ -1664,7 +1791,7 @@ impl Generator {
                         add!(
                             self,
                             "REDUCE({}, {child_count}, {dynamic_precedence}, {production_id})",
-                            self.symbol_ids[&symbol]
+                            self.str_pool.resolve(self.symbol_ids.id(symbol))
                         );
                     }
                 }
@@ -1778,7 +1905,8 @@ impl Generator {
             add_line!(
                 self,
                 ".keyword_capture_token = {},",
-                self.symbol_ids[&keyword_capture_token]
+                self.str_pool
+                    .resolve(self.symbol_ids.id(keyword_capture_token))
             );
         }
 
@@ -1836,17 +1964,21 @@ impl Generator {
         add_line!(self, "#endif");
     }
 
+    #[inline]
     fn get_parse_action_list_id(
         id: ActionListId,
         pool: &ActionListPool,
-        parse_action_list_offsets: &mut FxHashMap<ActionListId, u32>,
+        offsets: &mut [Option<NonMaxU32>],
+        ordered_entries: &mut Vec<(u32, ActionListId)>,
         next_parse_action_list_index: &mut u32,
     ) -> u32 {
-        if let Some(&index) = parse_action_list_offsets.get(&id) {
-            index
+        let slot = (id.index() << 1) | usize::from(id.reusable());
+        if let Some(index) = offsets[slot] {
+            index.get()
         } else {
             let result = *next_parse_action_list_index;
-            parse_action_list_offsets.insert(id, result);
+            offsets[slot] = NonMaxU32::new(result);
+            ordered_entries.push((result, id));
             *next_parse_action_list_index += 1 + pool.get(id).len() as u32;
             result
         }
@@ -1855,16 +1987,25 @@ impl Generator {
     fn get_field_map_id(
         flat_field_map: Vec<(StrId, FieldLocation)>,
         flat_field_maps: &mut Vec<(usize, Vec<(StrId, FieldLocation)>)>,
+        flat_field_map_ids: &mut HashTable<usize>,
         next_flat_field_map_index: &mut usize,
     ) -> usize {
-        if let Some((index, _)) = flat_field_maps.iter().find(|(_, e)| *e == *flat_field_map) {
-            return *index;
+        let hash = FxBuildHasher.hash_one(&flat_field_map);
+        match flat_field_map_ids.entry(
+            hash,
+            |&ix| flat_field_maps[ix].1 == flat_field_map,
+            |&ix| FxBuildHasher.hash_one(&flat_field_maps[ix].1),
+        ) {
+            hash_table::Entry::Occupied(entry) => flat_field_maps[*entry.get()].0,
+            hash_table::Entry::Vacant(entry) => {
+                let result = *next_flat_field_map_index;
+                *next_flat_field_map_index += flat_field_map.len();
+                let ix = flat_field_maps.len();
+                flat_field_maps.push((result, flat_field_map));
+                entry.insert(ix);
+                result
+            }
         }
-
-        let result = *next_flat_field_map_index;
-        *next_flat_field_map_index += flat_field_map.len();
-        flat_field_maps.push((result, flat_field_map));
-        result
     }
 
     fn external_token_id(&self, token_idx: usize) -> String {
@@ -1872,31 +2013,39 @@ impl Generator {
         format!("ts_external_token_{}", self.sanitize_identifier(token.name))
     }
 
-    fn assign_symbol_id(&mut self, symbol: Symbol, used_identifiers: &mut FxHashSet<String>) {
-        let mut id;
+    fn assign_symbol_id(
+        &mut self,
+        symbol: Symbol,
+        used_identifiers: &mut FxHashSet<StrId>,
+        scratch: &mut String,
+    ) {
+        scratch.clear();
         if symbol == Symbol::End {
-            id = "ts_builtin_sym_end".to_string();
+            scratch.push_str("ts_builtin_sym_end");
         } else {
             let (name, kind) = self.metadata_for_symbol(symbol);
-            id = match kind {
-                VariableType::Auxiliary => format!("aux_sym_{}", self.sanitize_identifier(name)),
-                VariableType::Anonymous => format!("anon_sym_{}", self.sanitize_identifier(name)),
-                VariableType::Hidden | VariableType::Named => {
-                    format!("sym_{}", self.sanitize_identifier(name))
-                }
-            };
+            scratch.push_str(match kind {
+                VariableType::Auxiliary => "aux_sym_",
+                VariableType::Anonymous => "anon_sym_",
+                VariableType::Hidden | VariableType::Named => "sym_",
+            });
+            Self::sanitize_identifier_into(self.str_pool.resolve(name), scratch);
 
+            let base_len = scratch.len();
             let mut suffix_number = 1;
-            let mut suffix = String::new();
-            while used_identifiers.contains(&id) {
-                id.drain(id.len() - suffix.len()..);
+            while self
+                .str_pool
+                .get(scratch)
+                .is_some_and(|id| used_identifiers.contains(&id))
+            {
+                scratch.truncate(base_len);
                 suffix_number += 1;
-                suffix = suffix_number.to_string();
-                id += &suffix;
+                write!(scratch, "{suffix_number}").unwrap();
             }
         }
 
-        used_identifiers.insert(id.clone());
+        let id = self.str_pool.intern(scratch);
+        used_identifiers.insert(id);
         self.symbol_ids.insert(symbol, id);
     }
 
@@ -1944,6 +2093,13 @@ impl Generator {
     fn sanitize_identifier(&self, name: StrId) -> String {
         let name = self.str_pool.resolve(name);
         let mut result = String::with_capacity(name.len());
+        Self::sanitize_identifier_into(name, &mut result);
+        result
+    }
+
+    fn sanitize_identifier_into(name: &str, result: &mut String) {
+        let start_len = result.len();
+        result.reserve(name.len());
         for c in name.chars() {
             if c.is_ascii_alphanumeric() || c == '_' {
                 result.push(c);
@@ -2027,14 +2183,13 @@ impl Generator {
                         '0'..='9' | 'a'..='z' | 'A'..='Z' | '_' => unreachable!(),
                         ' ' => break 'special_chars,
                     };
-                    if !result.is_empty() && !result.ends_with('_') {
+                    if result.len() > start_len && !result.ends_with('_') {
                         result.push('_');
                     }
-                    result += replacement;
+                    result.push_str(replacement);
                 }
             }
         }
-        result
     }
 
     fn sanitize_string(&self, name: StrId) -> String {

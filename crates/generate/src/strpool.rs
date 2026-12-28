@@ -107,10 +107,21 @@ impl StrPool {
     }
 
     #[must_use]
+    pub fn get(&self, s: &str) -> Option<StrId> {
+        let hash = FxBuildHasher.hash_one(s);
+        self.ids
+            .find(hash, |&id| {
+                Self::span_str(&self.buf, &self.offsets, id) == s
+            })
+            .copied()
+    }
+
+    #[must_use]
     pub const fn len(&self) -> usize {
         self.offsets.len() - 1
     }
 
+    #[inline]
     #[must_use]
     pub fn resolve(&self, id: StrId) -> &str {
         Self::span_str(&self.buf, &self.offsets, id)
