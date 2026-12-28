@@ -173,6 +173,76 @@ static inline bool set_contains(const TSCharacterRange *ranges, uint32_t len, in
   return (lookahead >= range->start && lookahead <= range->end);
 }
 
+typedef struct {
+  const uint8_t *chars;
+  const uint8_t *edge_chars;
+  const uint16_t *edge_offsets;
+  const uint8_t *edge_lengths;
+  const uint16_t *edge_states;
+  const TSSymbol *state_accepts;
+  const uint16_t *state_edges;
+  const uint8_t *root_edges;
+  const TSCharacterRange *skip_ranges;
+  uint32_t skip_range_count;
+  uint16_t branch_state_count;
+  uint16_t state_count;
+  uint8_t root_min;
+  uint8_t root_len;
+} TSKeywordLexTable;
+
+static inline bool ts_lex_keyword_table(
+  TSLexer *lexer,
+  TSStateId state,
+  const TSKeywordLexTable *table
+) {
+  bool result = false;
+  if (state >= table->state_count) return false;
+  for (;;) {
+    if (table->state_accepts[state] != 0) {
+      result = true;
+      lexer->result_symbol = table->state_accepts[state];
+      lexer->mark_end(lexer);
+    }
+    if (state >= table->branch_state_count) return result;
+    int32_t lookahead = lexer->lookahead;
+    uint32_t edge;
+    if (state == 0) {
+      uint32_t idx = (uint32_t)lookahead - table->root_min;
+      if (idx >= table->root_len || (edge = table->root_edges[idx]) == 0xff) {
+        if (table->skip_range_count > 0 &&
+            set_contains(table->skip_ranges, table->skip_range_count, lookahead)) {
+          lexer->advance(lexer, true);
+          continue;
+        }
+        return result;
+      }
+    } else {
+      uint32_t start = table->state_edges[state];
+      uint32_t size = table->state_edges[state + 1] - start;
+      while (size > 1) {
+        uint32_t half = size / 2;
+        uint32_t mid = start + half;
+        if (table->edge_chars[mid] <= lookahead) start = mid;
+        size -= half;
+      }
+      if (table->edge_chars[start] != lookahead) return result;
+      edge = start;
+    }
+    uint8_t raw_len = table->edge_lengths[edge];
+    bool skip = (raw_len & 0x80) != 0;
+    uint32_t len = raw_len & 0x7f;
+    lexer->advance(lexer, skip);
+    if (len > 1) {
+      uint32_t off = table->edge_offsets[edge];
+      for (uint32_t i = 0; i < len - 1; i++) {
+        if (lexer->lookahead != table->chars[off + i]) return result;
+        lexer->advance(lexer, skip);
+      }
+    }
+    state = table->edge_states[edge];
+  }
+}
+
 /*
  *  Lexer Macros
  */

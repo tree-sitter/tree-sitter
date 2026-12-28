@@ -1,13 +1,13 @@
 use std::{
     cmp,
     collections::{BTreeMap, BTreeSet},
-    fmt::Write,
-    hash::{Hash, Hasher},
+    fmt::{Display, Write},
+    hash::{BuildHasher, Hash, Hasher},
     mem::swap,
 };
 
 use hashbrown::{HashTable, hash_table};
-use rustc_hash::{FxHashMap, FxHashSet, FxHasher};
+use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet, FxHasher};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -162,7 +162,9 @@ impl Generator {
         if self.syntax_grammar.word_token.is_some() {
             let mut keyword_lex_table = LexTable::default();
             swap(&mut keyword_lex_table, &mut self.keyword_lex_table);
-            self.add_lex_function("ts_lex_keywords", keyword_lex_table);
+            if !self.add_keyword_lex_table(&keyword_lex_table) {
+                self.add_lex_function("ts_lex_keywords", keyword_lex_table);
+            }
         }
 
         // Once the lex functions are generated, and we've determined which large
@@ -859,6 +861,306 @@ impl Generator {
         dedent!(self);
         add_line!(self, "}};");
         add_line!(self, "");
+    }
+
+    fn add_keyword_lex_table(&mut self, lex_table: &LexTable) -> bool {
+        if lex_table.states.is_empty() {
+            return false;
+        }
+
+        let max_total_transitions = lex_table.states.len().saturating_mul(8);
+        let mut raw_trans = Vec::<Vec<(u8, usize, bool)>>::with_capacity(lex_table.states.len());
+        let mut in_degree = vec![0u32; lex_table.states.len()];
+        in_degree[0] = 2;
+        let mut total_transitions = 0usize;
+        let mut state0_skip_chars = CharacterSet::empty();
+
+        for (state_idx, state) in lex_table.states.iter().enumerate() {
+            if state.eof_action.is_some() || state.accept_action == Some(Symbol::End) {
+                return false;
+            }
+            let mut trans = Vec::new();
+            for (chars, action) in &state.advance_actions {
+                if state_idx == 0 && !action.in_main_token && action.state == 0 {
+                    if chars.contains('\0') || chars.contains(char::MAX) {
+                        return false;
+                    }
+                    state0_skip_chars = state0_skip_chars.add(chars);
+                    continue;
+                }
+                for range in chars.ranges() {
+                    let start = *range.start() as u32;
+                    let end = *range.end() as u32;
+                    if start == 0 || end > 0x7f {
+                        return false;
+                    }
+                    total_transitions =
+                        total_transitions.saturating_add((end - start + 1) as usize);
+                    if total_transitions > max_total_transitions {
+                        return false;
+                    }
+                    let target = action.state as usize;
+                    let skip = !action.in_main_token;
+                    for c in start..=end {
+                        trans.push((c as u8, target, skip));
+                        in_degree[target] = in_degree[target].saturating_add(1);
+                    }
+                }
+            }
+            trans.sort_unstable_by_key(|&(c, _, _)| c);
+            raw_trans.push(trans);
+        }
+
+        if total_transitions == 0 {
+            return false;
+        }
+
+        let is_collapsible = |id: usize, expected_skip: bool| {
+            id != 0
+                && in_degree[id] == 1
+                && lex_table.states[id].accept_action.is_none()
+                && raw_trans[id].len() == 1
+                && raw_trans[id][0].2 == expected_skip
+        };
+
+        let mut visited = vec![false; lex_table.states.len()];
+        let mut reachable = vec![0usize];
+        visited[0] = true;
+
+        let mut chars = Vec::<u8>::new();
+        let mut char_offsets = HashTable::<(u16, u8)>::new();
+        let mut label = Vec::<u8>::new();
+        let mut state_raw_edges = Vec::<Vec<(u8, u16, u8, usize)>>::new();
+
+        let mut cursor = 0usize;
+        while cursor < reachable.len() {
+            let old_id = reachable[cursor];
+            cursor += 1;
+
+            let mut edges = Vec::with_capacity(raw_trans[old_id].len());
+            for &(first_ch, mut next, skip) in &raw_trans[old_id] {
+                label.clear();
+                label.push(first_ch);
+                while is_collapsible(next, skip) && label.len() < 0x7f {
+                    let (ch, target, _) = raw_trans[next][0];
+                    label.push(ch);
+                    next = target;
+                }
+
+                if !visited[next] {
+                    visited[next] = true;
+                    reachable.push(next);
+                }
+
+                let suffix = &label[1..];
+                let off = if suffix.is_empty() {
+                    0
+                } else {
+                    let slice_at = |&(off, len): &(u16, u8)| {
+                        &chars[usize::from(off)..usize::from(off) + usize::from(len)]
+                    };
+                    let hash = FxBuildHasher.hash_one(suffix);
+                    match char_offsets.entry(
+                        hash,
+                        |entry| slice_at(entry) == suffix,
+                        |entry| FxBuildHasher.hash_one(slice_at(entry)),
+                    ) {
+                        hash_table::Entry::Occupied(entry) => entry.get().0,
+                        hash_table::Entry::Vacant(entry) => {
+                            let Ok(offset) = u16::try_from(chars.len()) else {
+                                return false;
+                            };
+                            chars.extend_from_slice(suffix);
+                            entry.insert((offset, suffix.len() as u8));
+                            offset
+                        }
+                    }
+                };
+
+                edges.push((
+                    first_ch,
+                    off,
+                    (label.len() as u8) | if skip { 0x80 } else { 0 },
+                    next,
+                ));
+            }
+            state_raw_edges.push(edges);
+        }
+
+        let state_count = reachable.len();
+        if state_raw_edges[0].is_empty() || u16::try_from(state_count).is_err() {
+            return false;
+        }
+
+        let mut ordered = Vec::with_capacity(state_count);
+        ordered.push(0);
+        ordered.extend((1..state_count).filter(|&i| !state_raw_edges[i].is_empty()));
+        let branch_state_count = ordered.len();
+        ordered.extend((1..state_count).filter(|&i| state_raw_edges[i].is_empty()));
+        let mut old_to_new = vec![0u16; lex_table.states.len()];
+        for (new_id, &reach_idx) in ordered.iter().enumerate() {
+            old_to_new[reachable[reach_idx]] = new_id as u16;
+        }
+
+        let mut edge_chars = Vec::<u8>::new();
+        let mut edge_offsets = Vec::<u16>::new();
+        let mut edge_lengths = Vec::<u8>::new();
+        let mut edge_states = Vec::<u16>::new();
+        let mut state_edges = Vec::<u16>::with_capacity(branch_state_count + 1);
+        for &reach_idx in &ordered[..branch_state_count] {
+            let Ok(edge_start) = u16::try_from(edge_offsets.len()) else {
+                return false;
+            };
+            state_edges.push(edge_start);
+            for &(first_ch, off, raw_len, target_old_id) in &state_raw_edges[reach_idx] {
+                edge_chars.push(first_ch);
+                edge_offsets.push(off);
+                edge_lengths.push(raw_len);
+                edge_states.push(old_to_new[target_old_id]);
+            }
+        }
+        let Ok(edge_end) = u16::try_from(edge_offsets.len()) else {
+            return false;
+        };
+        state_edges.push(edge_end);
+
+        if edge_offsets.is_empty()
+            || !ordered
+                .iter()
+                .any(|&i| lex_table.states[reachable[i]].accept_action.is_some())
+        {
+            return false;
+        }
+
+        let root_min = state_raw_edges[0][0].0;
+        let root_max = state_raw_edges[0].last().unwrap().0;
+        let root_len = usize::from(root_max - root_min) + 1;
+        let mut root_edges = vec![0xffu8; root_len];
+        for (edge_idx, &(first_ch, _, _, _)) in state_raw_edges[0].iter().enumerate() {
+            root_edges[usize::from(first_ch - root_min)] = edge_idx as u8;
+        }
+
+        add_line!(
+            self,
+            "static bool ts_lex_keywords(TSLexer *lexer, TSStateId state) {{"
+        );
+        indent!(self);
+
+        let chars_expr = if chars.is_empty() {
+            "NULL"
+        } else {
+            self.add_char_array("chars", &chars);
+            "chars"
+        };
+        self.add_char_array("edge_chars", &edge_chars);
+        self.add_int_array("uint16_t", "edge_offsets", &edge_offsets);
+        self.add_int_array("uint8_t", "edge_lengths", &edge_lengths);
+        self.add_int_array("uint16_t", "edge_states", &edge_states);
+
+        add_line!(
+            self,
+            "static const TSSymbol state_accepts[{state_count}] = {{"
+        );
+        indent!(self);
+        for (new_id, &reach_idx) in ordered.iter().enumerate() {
+            if let Some(symbol) = lex_table.states[reachable[reach_idx]].accept_action {
+                add_line!(self, "[{new_id}] = {},", self.symbol_ids[&symbol]);
+            }
+        }
+        dedent!(self);
+        add_line!(self, "}};");
+
+        self.add_int_array("uint16_t", "state_edges", &state_edges);
+        self.add_int_array("uint8_t", "root_edges", &root_edges);
+
+        let (skip_ranges_expr, skip_range_count) = if state0_skip_chars.is_empty() {
+            ("NULL".to_string(), 0)
+        } else if let Some(ix) = self
+            .large_character_sets
+            .iter()
+            .rposition(|(_, set)| set == &state0_skip_chars)
+        {
+            let info = &mut self.large_character_set_info[ix];
+            info.is_used = true;
+            (info.constant_name.clone(), state0_skip_chars.range_count())
+        } else {
+            add_line!(self, "static const TSCharacterRange skip_ranges[] = {{");
+            indent!(self);
+            for range in state0_skip_chars.ranges() {
+                add_whitespace!(self);
+                add!(self, "{{");
+                self.add_character(*range.start());
+                add!(self, ", ");
+                self.add_character(*range.end());
+                add!(self, "}},\n");
+            }
+            dedent!(self);
+            add_line!(self, "}};");
+            ("skip_ranges".to_string(), state0_skip_chars.range_count())
+        };
+
+        add!(
+            self,
+            "\
+  static const TSKeywordLexTable table = {{
+    .chars = {chars_expr},
+    .edge_chars = edge_chars,
+    .edge_offsets = edge_offsets,
+    .edge_lengths = edge_lengths,
+    .edge_states = edge_states,
+    .state_accepts = state_accepts,
+    .state_edges = state_edges,
+    .root_edges = root_edges,
+    .skip_ranges = {skip_ranges_expr},
+    .skip_range_count = {skip_range_count},
+    .branch_state_count = {branch_state_count},
+    .state_count = {state_count},
+    .root_min = {root_min},
+    .root_len = {root_len},
+  }};
+  return ts_lex_keyword_table(lexer, state, &table);
+}}
+
+"
+        );
+        dedent!(self);
+
+        true
+    }
+
+    fn add_char_array(&mut self, name: &str, bytes: &[u8]) {
+        add_line!(self, "static const uint8_t {name}[] = {{");
+        indent!(self);
+        for chunk in bytes.chunks(16) {
+            add_whitespace!(self);
+            for (i, &b) in chunk.iter().enumerate() {
+                if i > 0 {
+                    add!(self, " ");
+                }
+                self.add_character(char::from(b));
+                add!(self, ",");
+            }
+            add!(self, "\n");
+        }
+        dedent!(self);
+        add_line!(self, "}};");
+    }
+
+    fn add_int_array<T: Display>(&mut self, ty: &str, name: &str, values: &[T]) {
+        add_line!(self, "static const {ty} {name}[] = {{");
+        indent!(self);
+        for chunk in values.chunks(16) {
+            add_whitespace!(self);
+            for (i, v) in chunk.iter().enumerate() {
+                if i > 0 {
+                    add!(self, " ");
+                }
+                add!(self, "{v},");
+            }
+            add!(self, "\n");
+        }
+        dedent!(self);
+        add_line!(self, "}};");
     }
 
     fn add_lex_function(&mut self, name: &str, lex_table: LexTable) {
