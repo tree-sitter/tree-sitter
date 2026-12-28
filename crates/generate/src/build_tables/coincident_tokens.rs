@@ -1,7 +1,7 @@
 use rustc_hash::FxHashSet;
 
 use crate::{
-    bitvec::BitVec,
+    bitvec::{BitMatrix, BitVec},
     grammars::LexicalGrammar,
     rules::{Symbol, SymbolView, TerminalIndex},
     strpool::StrPool,
@@ -9,13 +9,11 @@ use crate::{
 };
 
 pub struct CoincidentTokenIndex {
-    /// Word-aligned per-row bitsets. Row `a` spans `[a * row_words .. (a+1) * row_words]`.
-    /// Bit `b` is set iff tokens `a` and `b` are coincident in the some parse state.
-    row_bits: Vec<u64>,
-    /// Rows like [`Self::row_bits`], for [`Self::all_coincident_states_have_word`] checks.
+    /// Bit `(a, b)` is set iff tokens `a` and `b` are coincident in some parse state.
+    row_bits: BitMatrix,
+    /// Matrix like [`Self::row_bits`], for [`Self::all_coincident_states_have_word`] checks.
     /// Only populated when `word_token` is a terminal.
-    without_word_row_bits: Vec<u64>,
-    row_words: usize,
+    without_word_row_bits: BitMatrix,
 }
 
 impl CoincidentTokenIndex {
@@ -26,16 +24,14 @@ impl CoincidentTokenIndex {
         word_token: Option<Symbol>,
     ) -> Self {
         let n = lexical_grammar.variables.len();
-        let row_words = n.div_ceil(64);
         let word_terminal = word_token.and_then(Symbol::terminal_index).map(usize::from);
         let mut result = Self {
-            row_bits: vec![0u64; n * row_words],
+            row_bits: BitMatrix::new(n, n),
             without_word_row_bits: if word_terminal.is_some() {
-                vec![0u64; n * row_words]
+                BitMatrix::new(n, n)
             } else {
-                Vec::new()
+                BitMatrix::default()
             },
-            row_words,
         };
         let mut state_bits = BitVec::with_capacity(n);
         let mut terminal_indices = Vec::new();
@@ -65,13 +61,11 @@ impl CoincidentTokenIndex {
 
             let recorded_without_word = word_terminal.is_some_and(|w| !state_bits[w]);
             for &a in &terminal_indices {
-                let row = a * row_words..(a + 1) * row_words;
-                Self::add_to_row(&mut result.row_bits[row.clone()], state_bits.as_slice());
+                result.row_bits.or_row(a, state_bits.as_slice());
                 if recorded_without_word {
-                    Self::add_to_row(
-                        &mut result.without_word_row_bits[row],
-                        state_bits.as_slice(),
-                    );
+                    result
+                        .without_word_row_bits
+                        .or_row(a, state_bits.as_slice());
                 }
             }
         }
@@ -80,26 +74,15 @@ impl CoincidentTokenIndex {
 
     #[must_use]
     pub fn all_coincident_states_have_word(&self, a: TerminalIndex, b: TerminalIndex) -> bool {
-        debug_assert_ne!(self.without_word_row_bits, [] as [u64; 0]);
-        !self.has_bit(&self.without_word_row_bits, a, b)
+        debug_assert!(!self.without_word_row_bits.is_empty());
+        !self
+            .without_word_row_bits
+            .contains(usize::from(a), usize::from(b))
     }
 
     #[must_use]
     pub fn contains(&self, a: TerminalIndex, b: TerminalIndex) -> bool {
-        self.has_bit(&self.row_bits, a, b)
-    }
-
-    /// Sets the bits of `bits` in `row`.
-    fn add_to_row(row: &mut [u64], bits: &[u64]) {
-        for (word, &bits_word) in row.iter_mut().zip(bits) {
-            *word |= bits_word;
-        }
-    }
-
-    /// Whether bit `b` of row `a` is set.
-    fn has_bit(&self, rows: &[u64], a: TerminalIndex, b: TerminalIndex) -> bool {
-        let b = usize::from(b);
-        rows[usize::from(a) * self.row_words + b / 64] & (1u64 << (b % 64)) != 0
+        self.row_bits.contains(usize::from(a), usize::from(b))
     }
 }
 

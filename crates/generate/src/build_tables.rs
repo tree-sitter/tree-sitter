@@ -26,7 +26,7 @@ use self::{
 };
 use crate::{
     Diagnostic, OptLevel,
-    bitvec::BitVec,
+    bitvec::{BitMatrix, BitVec},
     grammars::{InlinedProductionMap, LexicalGrammar, SyntaxGrammar},
     nfa::{CharacterSet, CharacterSetPool, NfaCursor},
     node_types::VariableInfo,
@@ -677,12 +677,11 @@ fn mark_fragile_tokens(
     token_count: usize,
 ) {
     // Bit `i` of token `j`'s row is set if token `i` overlaps token `j`.
-    let row_words = token_count.div_ceil(64);
-    let mut overlapping_tokens = vec![0u64; token_count * row_words];
+    let mut overlapping_tokens = BitMatrix::new(token_count, token_count);
     for i in 0..token_count {
         for j in 0..token_count {
             if token_conflict_map.does_overlap(i, j) {
-                overlapping_tokens[j * row_words + i / 64] |= 1 << (i % 64);
+                overlapping_tokens.insert(j, i);
             }
         }
     }
@@ -710,10 +709,7 @@ fn mark_fragile_tokens(
                         // and others skip them. So the token may not start where lexing it here
                         // would.
                         tokens_lexed_with_separators.contains_terminal(idx)
-                            || overlapping_tokens[idx * row_words..][..row_words]
-                                .iter()
-                                .zip(valid_terminals.as_slice())
-                                .any(|(o, v)| o & v != 0)
+                            || overlapping_tokens.row_intersects(idx, valid_terminals.as_slice())
                     }
                     SymbolView::External(_)
                     | SymbolView::End

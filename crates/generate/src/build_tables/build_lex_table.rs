@@ -9,7 +9,7 @@ use rustc_hash::{FxBuildHasher, FxHashMap};
 
 use super::{coincident_tokens::CoincidentTokenIndex, token_conflicts::TokenConflictMap};
 use crate::{
-    bitvec::BitVec,
+    bitvec::{BitMatrix, BitVec},
     grammars::{LexicalGrammar, SyntaxGrammar},
     nfa::{CharacterSet, CharacterSetId, CharacterSetPool, NfaCursor, NfaState, NfaStateId},
     rules::{Symbol, SymbolView, TerminalIndex, TokenSet},
@@ -515,20 +515,15 @@ fn for_each_token(
     }
 }
 
-struct IncompatibleBits {
-    rows: Vec<u64>,
-    row_words: usize,
-}
+struct IncompatibleBits(BitMatrix);
 
 fn build_incompatible_bits(
     n: usize,
     token_conflict_map: &TokenConflictMap,
     coincident_token_index: &CoincidentTokenIndex,
 ) -> IncompatibleBits {
-    let row_words = n.div_ceil(64);
-    let mut rows = vec![0u64; n * row_words];
+    let mut rows = BitMatrix::new(n, n);
     for i in 0..n {
-        let row_base = i * row_words;
         let ti = TerminalIndex::new(i as u32);
         for j in 0..n {
             let incompatible = token_conflict_map.does_conflict(i, j)
@@ -537,27 +532,21 @@ fn build_incompatible_bits(
                     || token_conflict_map.does_overlap(j, i))
                     && !coincident_token_index.contains(ti, TerminalIndex::new(j as u32)));
             if incompatible {
-                rows[row_base + j / 64] |= 1u64 << (j % 64);
+                rows.insert(i, j);
             }
         }
     }
-    IncompatibleBits { rows, row_words }
+    IncompatibleBits(rows)
 }
 
 impl IncompatibleBits {
-    #[inline]
-    fn has_conflict_with(&self, i: usize, other_bits: &[u64]) -> bool {
-        let row = &self.rows[i * self.row_words..(i + 1) * self.row_words];
-        row.iter().zip(other_bits).any(|(&r, &s)| r & s != 0)
-    }
-
     fn diff_conflicts(&self, lhs: &[u64], rhs: &[u64]) -> bool {
         for (w, &lw) in lhs.iter().enumerate() {
             let mut diff = lw & !rhs.get(w).copied().unwrap_or(0);
             while diff != 0 {
                 let bit = diff.trailing_zeros() as usize;
                 diff &= diff - 1;
-                if self.has_conflict_with(w * 64 + bit, rhs) {
+                if self.0.row_intersects(w * 64 + bit, rhs) {
                     return true;
                 }
             }

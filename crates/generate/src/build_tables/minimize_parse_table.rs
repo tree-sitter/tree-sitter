@@ -11,7 +11,7 @@ use rustc_hash::{FxHashSet, FxHasher};
 use super::{SymbolIndexer, TokenSetId, TokenSets, token_conflicts::TokenConflictMap};
 use crate::{
     OptLevel,
-    bitvec::BitVec,
+    bitvec::{BitMatrix, BitVec},
     grammars::{LexicalGrammar, SyntaxGrammar, VariableType},
     rules::{AliasMap, Symbol, SymbolView, TokenSet},
     strpool::StrPool,
@@ -74,20 +74,18 @@ pub fn minimize_parse_table(
 ///
 /// [internal-external]: crate::grammars::ExternalToken::corresponding_internal_token
 struct TakeableTokens {
-    /// How many `u64`s each set has.
-    words: u32,
     /// The tokens blocked in every state, whatever its terminals, even where it reserves them: the
     /// external tokens, [`Symbol::EndOfNonTerminalExtra`], and the tokens that are both internal
     /// and external.
     unconditional: BitVec,
     /// By terminal index: the tokens that can't be added to a state with that terminal.
-    blocked_by_terminal: Vec<u64>,
+    blocked_by_terminal: BitMatrix,
 }
 
 impl TakeableTokens {
     fn new(minimizer: &Minimizer) -> Self {
         let indexer = minimizer.indexer;
-        let words = (indexer.token_count() as usize).div_ceil(64);
+        let token_count = indexer.token_count() as usize;
         let n_terminals = minimizer.lexical_grammar.variables.len();
         let word_token = minimizer
             .syntax_grammar
@@ -103,13 +101,13 @@ impl TakeableTokens {
             })
         };
 
-        let mut blocked_by_terminal = vec![0; n_terminals * words];
-        for (existing, row) in blocked_by_terminal.chunks_exact_mut(words).enumerate() {
+        let mut blocked_by_terminal = BitMatrix::new(n_terminals, token_count);
+        for existing in 0..n_terminals {
             for new in 0..n_terminals {
                 if minimizer.token_conflict_map.does_conflict(new, existing)
                     && !is_keyword_pair(new, existing)
                 {
-                    TokenSets::set_bit(row, indexer.index(Symbol::terminal(new)));
+                    blocked_by_terminal.insert(existing, indexer.index(Symbol::terminal(new)));
                 }
             }
             // TODO: During the 0.29 release cycle, once no token can match the end of input (see
@@ -118,7 +116,7 @@ impl TakeableTokens {
             if minimizer.lexical_grammar.has_null_character
                 && minimizer.token_conflict_map.does_conflict(0, existing)
             {
-                TokenSets::set_bit(row, indexer.index(Symbol::End));
+                blocked_by_terminal.insert(existing, indexer.index(Symbol::End));
             }
         }
 
@@ -128,7 +126,7 @@ impl TakeableTokens {
         debug_assert_eq!(indexer.index(Symbol::End), external_count);
         let mut unconditional = BitVec::new();
         unconditional.resize(external_count, true);
-        unconditional.resize(indexer.token_count() as usize, false);
+        unconditional.resize(token_count, false);
         unconditional.set(indexer.index(Symbol::EndOfNonTerminalExtra), true);
         for external in &minimizer.syntax_grammar.external_tokens {
             if let Some(internal) = external
@@ -140,7 +138,6 @@ impl TakeableTokens {
         }
 
         Self {
-            words: words as u32,
             unconditional,
             blocked_by_terminal,
         }
@@ -155,7 +152,6 @@ impl TakeableTokens {
         set: &mut [u64],
     ) {
         let indexer = minimizer.indexer;
-        let words = self.words as usize;
         // Collect the tokens that can't be added, then flip.
         set.copy_from_slice(self.unconditional.as_slice());
         for index in state
@@ -164,9 +160,7 @@ impl TakeableTokens {
             .iter()
             .filter_map(|sym| sym.terminal_index().map(usize::from))
         {
-            let start = index * words;
-            let row = &self.blocked_by_terminal[start..start + words];
-            for (word, blocked) in set.iter_mut().zip(row) {
+            for (word, blocked) in set.iter_mut().zip(self.blocked_by_terminal.row(index)) {
                 *word |= blocked;
             }
         }
@@ -185,7 +179,7 @@ impl TakeableTokens {
         // Clear the bits past the last token.
         let token_count = indexer.token_count() as usize;
         if !token_count.is_multiple_of(64) {
-            set[words - 1] &= (1 << (token_count % 64)) - 1;
+            *set.last_mut().unwrap() &= (1 << (token_count % 64)) - 1;
         }
     }
 
@@ -200,16 +194,10 @@ impl TakeableTokens {
             }
             _ => {}
         }
-        let words = self.words as usize;
         symbols
             .iter()
             .filter_map(|symbol| symbol.terminal_index().map(usize::from))
-            .find(|&index| {
-                TokenSets::has_bit(
-                    &self.blocked_by_terminal[index * words..(index + 1) * words],
-                    position,
-                )
-            })
+            .find(|&index| self.blocked_by_terminal.contains(index, position))
             .map_or(Conflict::Untakeable, Conflict::Lexical)
     }
 }
@@ -303,7 +291,7 @@ impl<'m, 'a> StateMerger<'m, 'a> {
         symbol_lists: &'m mut SymbolListPool,
     ) -> Self {
         let takeable = TakeableTokens::new(minimizer);
-        let mut sets = TokenSets::new(takeable.words);
+        let mut sets = TokenSets::new(minimizer.indexer.token_word_count());
         // States with the same tokens and reserved words can take the same tokens.
         let mut ids_by_tokens =
             HashTable::<(ParseStateId, (TokenSetId, TokenSetId, Option<WordSetIds>))>::new();

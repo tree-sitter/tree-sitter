@@ -6,6 +6,8 @@
 //! - **Lazily-grown sets** (starting empty via [`BitVec::new`] and grown via [`BitVec::resize`] or
 //!   [`BitVec::insert_all`]): use [`BitVec::contains`] / [`BitVec::get`], which treat indices past
 //!   the current word length as unset (`false`).
+//!
+//! [`BitMatrix`] stores a fixed-size 2D grid of bits in a flat `Box<[u64]>` with word-aligned rows.
 
 /// A compact bit vector backed by `Box<[u64]>`.
 #[derive(Clone, Default, Eq)]
@@ -218,6 +220,70 @@ impl std::ops::Index<usize> for BitVec {
         } else {
             &false
         }
+    }
+}
+
+/// A compact fixed-size 2D bit matrix backed by a flat `Box<[u64]>` with word-aligned rows.
+#[derive(Clone, Default)]
+pub struct BitMatrix {
+    rows: Box<[u64]>,
+    row_words: usize,
+}
+
+impl BitMatrix {
+    const WORD_SIZE: usize = 64;
+
+    #[must_use]
+    pub fn new(row_count: usize, col_count: usize) -> Self {
+        let row_words = col_count.div_ceil(Self::WORD_SIZE);
+        Self {
+            rows: vec![0; row_count * row_words].into_boxed_slice(),
+            row_words,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.rows.is_empty()
+    }
+
+    #[inline]
+    pub const fn insert(&mut self, row: usize, col: usize) {
+        self.rows[row * self.row_words + col / Self::WORD_SIZE] |= 1u64 << (col % Self::WORD_SIZE);
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn contains(&self, row: usize, col: usize) -> bool {
+        let word = self.rows[row * self.row_words + col / Self::WORD_SIZE];
+        (word >> (col % Self::WORD_SIZE)) & 1 != 0
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn row(&self, row: usize) -> &[u64] {
+        let start = row * self.row_words;
+        &self.rows[start..start + self.row_words]
+    }
+
+    /// Word-level OR: `row |= bits`.
+    #[inline]
+    pub fn or_row(&mut self, row: usize, bits: &[u64]) {
+        let start = row * self.row_words;
+        for (word, &bits_word) in self.rows[start..start + self.row_words]
+            .iter_mut()
+            .zip(bits)
+        {
+            *word |= bits_word;
+        }
+    }
+
+    /// Returns whether any bit set in `row` is also set in `bits`.
+    #[inline]
+    #[must_use]
+    pub fn row_intersects(&self, row: usize, bits: &[u64]) -> bool {
+        self.row(row).iter().zip(bits).any(|(&r, &b)| r & b != 0)
     }
 }
 
