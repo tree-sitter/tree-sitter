@@ -1,5 +1,4 @@
 use std::{
-    cmp::Ordering,
     hash::{Hash, Hasher},
     mem,
 };
@@ -16,8 +15,9 @@ use crate::{
     rules::{AliasMap, Symbol, SymbolView, TokenSet},
     strpool::StrPool,
     tables::{
-        ActionList, ActionListId, ActionListInterner, GotoAction, NonterminalEntries, ParseAction,
-        ParseState, ParseStateId, ParseTable, SymbolListPool, TerminalEntries,
+        ActionList, ActionListId, ActionListInterner, ActionListShifts, GotoAction,
+        NonterminalEntries, ParseAction, ParseState, ParseStateId, ParseTable, SymbolListPool,
+        TerminalEntries,
     },
 };
 
@@ -559,7 +559,10 @@ impl<'m, 'a> StateMerger<'m, 'a> {
                 let mut root2 = tentative_root2;
                 loop {
                     let pair = ordered(root1, root2);
-                    if self.incompatible.contains(&pair) {
+                    // When both sides are single groups (`tokens_checked`), `try_merge` or
+                    // `push_pending` already checked `incompatible` for this exact pair, and
+                    // `incompatible` is never mutated until `'pending` breaks.
+                    if !tokens_checked && self.incompatible.contains(&pair) {
                         compatible = false;
                         break 'pending;
                     }
@@ -755,20 +758,19 @@ impl<'m, 'a> StateMerger<'m, 'a> {
         } else {
             let symbols2 = entries2.keys(self.symbol_lists);
             let (mut i, mut j) = (0, 0);
-            while let (Some(&symbol1), Some(&symbol2)) = (symbols1.get(i), symbols2.get(j)) {
-                match symbol1.cmp(&symbol2) {
-                    Ordering::Less => i += 1,
-                    Ordering::Greater => j += 1,
-                    Ordering::Equal => {
-                        if let Some(conflict) =
-                            self.action_lists_conflict(ids1[i], ids2[j], pending)
-                        {
-                            self.log_conflict(root1, root2, symbol1, conflict);
-                            return Compatibility::Costly;
-                        }
-                        i += 1;
-                        j += 1;
+            while i < symbols1.len() && j < symbols2.len() {
+                let symbol1 = symbols1[i];
+                let symbol2 = symbols2[j];
+                if symbol1 == symbol2 {
+                    if let Some(conflict) = self.action_lists_conflict(ids1[i], ids2[j], pending) {
+                        self.log_conflict(root1, root2, symbol1, conflict);
+                        return Compatibility::Costly;
                     }
+                    i += 1;
+                    j += 1;
+                } else {
+                    i += usize::from(symbol1 < symbol2);
+                    j += usize::from(symbol1 > symbol2);
                 }
             }
         }
@@ -776,29 +778,28 @@ impl<'m, 'a> StateMerger<'m, 'a> {
         let entries1 = self.nonterminal_entries(root1);
         let entries2 = self.nonterminal_entries(root2);
         let (mut i, mut j) = (0, 0);
-        while let (Some(&(symbol1, action1)), Some(&(symbol2, action2))) =
-            (entries1.get(i), entries2.get(j))
-        {
-            match symbol1.cmp(&symbol2) {
-                Ordering::Less => i += 1,
-                Ordering::Greater => j += 1,
-                Ordering::Equal => {
-                    match (action1, action2) {
-                        (GotoAction::Goto(state1), GotoAction::Goto(state2)) => {
-                            if !self.push_pending(state1, state2, pending) {
-                                self.log_conflict(root1, root2, symbol1, Conflict::Successors);
-                                return Compatibility::Costly;
-                            }
-                        }
-                        (GotoAction::ShiftExtra, GotoAction::ShiftExtra) => {}
-                        _ => {
-                            self.log_conflict(root1, root2, symbol1, Conflict::UnequalGotos);
+        while i < entries1.len() && j < entries2.len() {
+            let (symbol1, action1) = entries1[i];
+            let (symbol2, action2) = entries2[j];
+            if symbol1 == symbol2 {
+                match (action1, action2) {
+                    (GotoAction::Goto(state1), GotoAction::Goto(state2)) => {
+                        if !self.push_pending(state1, state2, pending) {
+                            self.log_conflict(root1, root2, symbol1, Conflict::Successors);
                             return Compatibility::Costly;
                         }
                     }
-                    i += 1;
-                    j += 1;
+                    (GotoAction::ShiftExtra, GotoAction::ShiftExtra) => {}
+                    _ => {
+                        self.log_conflict(root1, root2, symbol1, Conflict::UnequalGotos);
+                        return Compatibility::Costly;
+                    }
                 }
+                i += 1;
+                j += 1;
+            } else {
+                i += usize::from(symbol1 < symbol2);
+                j += usize::from(symbol1 > symbol2);
             }
         }
         Compatibility::Compatible
@@ -806,6 +807,7 @@ impl<'m, 'a> StateMerger<'m, 'a> {
 
     /// Why two entries for the same token can't be merged, if they can't. The pairs of states
     /// they shift to go onto `pending`.
+    #[inline]
     fn action_lists_conflict(
         &self,
         id1: ActionListId,
@@ -815,6 +817,41 @@ impl<'m, 'a> StateMerger<'m, 'a> {
         if id1.index() == id2.index() {
             return None;
         }
+        let action_lists = &self.minimizer.parse_table.action_lists;
+        match (action_lists.shifts(id1), action_lists.shifts(id2)) {
+            (ActionListShifts::Single(state1), ActionListShifts::Single(state2)) => {
+                if !self.push_pending(state1, state2, pending) {
+                    return Some(Conflict::Successors);
+                }
+                None
+            }
+            (ActionListShifts::Other, ActionListShifts::Other) => {
+                self.action_lists_conflict_slow(id1, id2, pending)
+            }
+            _ => Some(self.non_matching_conflict(id1, id2)),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn non_matching_conflict(&self, id1: ActionListId, id2: ActionListId) -> Conflict {
+        if log_enabled!(Level::Debug) {
+            let action_lists = &self.minimizer.parse_table.action_lists;
+            if action_lists.get(id1).len() != action_lists.get(id2).len() {
+                return Conflict::ActionCounts;
+            }
+        }
+        Conflict::UnequalActions
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn action_lists_conflict_slow(
+        &self,
+        id1: ActionListId,
+        id2: ActionListId,
+        pending: &mut Vec<(ParseStateId, ParseStateId)>,
+    ) -> Option<Conflict> {
         let action_lists = &self.minimizer.parse_table.action_lists;
         let actions1 = action_lists.get(id1);
         let actions2 = action_lists.get(id2);
@@ -1115,29 +1152,50 @@ impl Minimizer<'_> {
             };
 
             for id in state.terminal_entries.ids_mut() {
-                let current_actions = action_lists.get(*id);
-                if !current_actions.iter().any(|action| {
-                    matches!(
-                        action,
-                        ParseAction::Shift { state, .. } if unit_target(*state).is_some()
-                    )
-                }) {
-                    continue;
-                }
-
                 // A Shift onto a unit-reduction state (one whose only action reduces a
                 // single `symbol`) can skip it. Shift then reduce then goto is equivalent
                 // to shifting straight to the goto target for `symbol` in this case.
-                let mut actions = ActionList::from_slice(current_actions);
-                for action in &mut *actions {
-                    if let ParseAction::Shift { state: target, .. } = action {
-                        while let Some(new_target) = unit_target(*target) {
-                            *target = new_target;
+                match action_lists.shifts(*id) {
+                    ActionListShifts::None => {}
+                    ActionListShifts::Single(target) => {
+                        let Some(mut new_target) = unit_target(target) else {
+                            continue;
+                        };
+                        while let Some(next_target) = unit_target(new_target) {
+                            new_target = next_target;
                         }
+                        let index = action_lists.intern(
+                            &mut action_list_ids,
+                            &[ParseAction::Shift {
+                                state: new_target,
+                                is_repetition: false,
+                            }],
+                        );
+                        *id = ActionListId::new(index, id.reusable());
+                    }
+                    ActionListShifts::Other => {
+                        let current_actions = action_lists.get(*id);
+                        if !current_actions.iter().any(|action| {
+                            matches!(
+                                action,
+                                ParseAction::Shift { state, .. } if unit_target(*state).is_some()
+                            )
+                        }) {
+                            continue;
+                        }
+
+                        let mut actions = ActionList::from_slice(current_actions);
+                        for action in &mut *actions {
+                            if let ParseAction::Shift { state: target, .. } = action {
+                                while let Some(new_target) = unit_target(*target) {
+                                    *target = new_target;
+                                }
+                            }
+                        }
+                        let index = action_lists.intern(&mut action_list_ids, &actions);
+                        *id = ActionListId::new(index, id.reusable());
                     }
                 }
-                let index = action_lists.intern(&mut action_list_ids, &actions);
-                *id = ActionListId::new(index, id.reusable());
             }
         }
     }

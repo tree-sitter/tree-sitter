@@ -160,11 +160,43 @@ struct ListRange {
     len: u32,
 }
 
+/// Shift-shape classification of an entry in [`ActionListPool`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ActionListShifts {
+    /// Contains no `Shift` actions (deduplicated, so compatible iff pool indices match).
+    None,
+    /// Singleton `[ParseAction::Shift { state, is_repetition: false }]`.
+    Single(ParseStateId),
+    /// Repetition shift or multi-action list containing at least one `Shift`.
+    Other,
+}
+
+impl ActionListShifts {
+    fn classify(list: &[ParseAction]) -> Self {
+        match list {
+            [
+                ParseAction::Shift {
+                    state,
+                    is_repetition: false,
+                },
+            ] => Self::Single(*state),
+            actions
+                if actions
+                    .iter()
+                    .any(|action| matches!(action, ParseAction::Shift { .. })) =>
+            {
+                Self::Other
+            }
+            _ => Self::None,
+        }
+    }
+}
+
 /// De-duped storage for the parse table's terminal action lists.
 ///
 /// Every `(state, terminal)` entry has an action list, but across a grammar typically
 /// 98-99% of these lists are duplicates. Each entry holds an [`ActionListId`] pointing
-/// into  [`Self::ranges`], which points to a representative slice into [`Self::actions`].
+/// into [`Self::ranges`], which points to a representative slice into [`Self::actions`].
 ///
 /// The parse table builder interns each state's lists into this pool as it completes the
 /// state (every inline becomes an id). `minimize` then rewrites shift targets at the pool
@@ -174,6 +206,9 @@ struct ListRange {
 pub struct ActionListPool {
     actions: Vec<ParseAction>,
     ranges: Vec<ListRange>,
+    /// Shift-shape classification parallel to [`Self::ranges`], kept in lockstep by
+    /// [`Self::push`], [`Self::remap_marked_state_ids`], and [`Self::canonicalize`].
+    shifts: Vec<ActionListShifts>,
     remap_scratch: Vec<bool>,
 }
 
@@ -202,12 +237,18 @@ impl ActionListPool {
             offset,
             len: list.len() as u32,
         });
+        self.shifts.push(ActionListShifts::classify(list));
         index
     }
 
     pub fn get(&self, id: ActionListId) -> &[ParseAction] {
         let range = self.ranges[id.index()];
         &self.actions[range.offset as usize..(range.offset + range.len) as usize]
+    }
+
+    #[inline]
+    pub fn shifts(&self, id: ActionListId) -> ActionListShifts {
+        self.shifts[id.index()]
     }
 
     pub const fn len(&self) -> usize {
@@ -271,15 +312,37 @@ impl ActionListPool {
         ) {
             hash_table::Entry::Occupied(entry) => *entry.get(),
             hash_table::Entry::Vacant(entry) => {
-                let index = self.ranges.len() as u32;
-                let offset = self.actions.len() as u32;
-                self.actions.extend_from_slice(list);
-                self.ranges.push(ListRange {
-                    offset,
-                    len: list.len() as u32,
-                });
+                let index = self.push(list);
                 entry.insert(index);
                 index
+            }
+        }
+    }
+
+    fn remap_marked_state_ids(&mut self, mut f: impl FnMut(ParseStateId) -> ParseStateId) {
+        for (index, (&range, shifts)) in self.ranges.iter().zip(&mut self.shifts).enumerate() {
+            if !self.remap_scratch[index] {
+                continue;
+            }
+            match shifts {
+                ActionListShifts::None => {}
+                ActionListShifts::Single(state) => {
+                    let new_state = f(*state);
+                    *state = new_state;
+                    self.actions[range.offset as usize] = ParseAction::Shift {
+                        state: new_state,
+                        is_repetition: false,
+                    };
+                }
+                ActionListShifts::Other => {
+                    for action in &mut self.actions
+                        [range.offset as usize..(range.offset + range.len) as usize]
+                    {
+                        if let ParseAction::Shift { state, .. } = action {
+                            *state = f(*state);
+                        }
+                    }
+                }
             }
         }
     }
@@ -287,6 +350,7 @@ impl ActionListPool {
     pub fn canonicalize(&mut self, states: &mut [ParseState]) {
         let old_actions = std::mem::take(&mut self.actions);
         let old_ranges = std::mem::take(&mut self.ranges);
+        self.shifts.clear();
         let mut ids = ActionListInterner::default();
         // render's "no action" default
         self.intern(&mut ids, &[]);
@@ -694,18 +758,7 @@ impl ParseTable {
                 self.action_lists.remap_scratch[id.index()] = true;
             }
         }
-        for (index, range) in self.action_lists.ranges.iter().copied().enumerate() {
-            if !self.action_lists.remap_scratch[index] {
-                continue;
-            }
-            for action in &mut self.action_lists.actions
-                [range.offset as usize..(range.offset + range.len) as usize]
-            {
-                if let ParseAction::Shift { state, .. } = action {
-                    *state = f(*state);
-                }
-            }
-        }
+        self.action_lists.remap_marked_state_ids(f);
     }
 }
 
