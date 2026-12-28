@@ -27,6 +27,9 @@ use super::{
 };
 use crate::tables::{ActionListId, ActionListPool};
 
+const INDENT_SPACES: &str = "                                ";
+const LINE_BREAKS: &str = "\n                                ";
+
 const SMALL_STATE_THRESHOLD: usize = 64;
 /// The two highest symbol IDs are reserved for `ERROR` and `_ERROR`.
 const MAX_SYMBOL_COUNT: usize = u16::MAX as usize - 1;
@@ -48,6 +51,18 @@ pub enum RenderError {
     ABI(usize),
 }
 
+#[inline]
+fn push_indent(buffer: &mut String, indent_level: usize) {
+    let spaces = indent_level * 2;
+    if let Some(s) = INDENT_SPACES.get(..spaces) {
+        buffer.push_str(s);
+    } else {
+        for _ in 0..indent_level {
+            buffer.push_str("  ");
+        }
+    }
+}
+
 #[clippy::format_args]
 macro_rules! add {
     ($this: tt, $($arg: tt)*) => {{
@@ -57,9 +72,7 @@ macro_rules! add {
 
 macro_rules! add_whitespace {
     ($this:tt) => {{
-        for _ in 0..$this.indent_level {
-            write!(&mut $this.buffer, "  ").unwrap();
-        }
+        push_indent(&mut $this.buffer, $this.indent_level);
     }};
 }
 
@@ -108,7 +121,6 @@ struct Generator {
     reserved_word_set_ids_by_parse_state: Vec<usize>,
     field_names: Vec<StrId>,
     supertype_symbol_map: BTreeMap<Symbol, Vec<ChildType>>,
-    supertype_map: BTreeMap<String, Vec<ChildType>>,
     abi_version: usize,
     metadata: Option<Metadata>,
     str_pool: StrPool,
@@ -151,11 +163,17 @@ impl Generator {
         self.add_non_terminal_alias_map();
         self.add_primary_state_id_list();
 
-        if self.abi_version >= ABI_VERSION_WITH_RESERVED_WORDS && !self.supertype_map.is_empty() {
+        if self.abi_version >= ABI_VERSION_WITH_RESERVED_WORDS
+            && !self.supertype_symbol_map.is_empty()
+        {
             self.add_supertype_map();
         }
 
-        let buffer_offset_before_lex_functions = self.buffer.len();
+        // Render lex functions into a separate buffer so we know which large
+        // character sets are used before emitting their definitions ahead of
+        // the lex functions, avoiding a slice copy of the lex text.
+        let mut lex_buffer = String::new();
+        swap(&mut self.buffer, &mut lex_buffer);
 
         let mut main_lex_table = LexTable::default();
         swap(&mut main_lex_table, &mut self.main_lex_table);
@@ -167,15 +185,12 @@ impl Generator {
             self.add_lex_function("ts_lex_keywords", keyword_lex_table);
         }
 
-        // Once the lex functions are generated, and we've determined which large
-        // character sets are actually used, we can generate the large character set
-        // constants. Insert them into the output buffer before the lex functions.
-        let lex_functions = self.buffer[buffer_offset_before_lex_functions..].to_string();
-        self.buffer.truncate(buffer_offset_before_lex_functions);
+        swap(&mut self.buffer, &mut lex_buffer);
         for ix in 0..self.large_character_sets.len() {
             self.add_character_set(ix);
         }
-        self.buffer.push_str(&lex_functions);
+        self.buffer.push_str(&lex_buffer);
+        drop(lex_buffer);
 
         self.add_lex_modes();
 
@@ -334,14 +349,10 @@ impl Generator {
         }
 
         if self.abi_version >= ABI_VERSION_WITH_RESERVED_WORDS {
-            for (supertype, subtypes) in &self.supertype_symbol_map {
-                if let Some(supertype) = self.symbol_ids.get(supertype) {
-                    self.supertype_map
-                        .entry(supertype.clone())
-                        .or_insert_with(|| subtypes.clone());
-                }
-            }
-
+            let symbol_ids = &self.symbol_ids;
+            self.supertype_symbol_map
+                .retain(|supertype, _| symbol_ids.contains_key(supertype));
+        } else {
             self.supertype_symbol_map.clear();
         }
 
@@ -451,7 +462,11 @@ impl Generator {
             "#define PRODUCTION_ID_COUNT {}",
             self.parse_table.production_infos.len()
         );
-        add_line!(self, "#define SUPERTYPE_COUNT {}", self.supertype_map.len());
+        add_line!(
+            self,
+            "#define SUPERTYPE_COUNT {}",
+            self.supertype_symbol_map.len()
+        );
         add_line!(self, "");
     }
 
@@ -785,12 +800,38 @@ impl Generator {
     }
 
     fn add_supertype_map(&mut self) {
+        let mut supertype_string_map: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+        for (supertype, subtypes) in &self.supertype_symbol_map {
+            let supertype_id = self.symbol_ids[supertype].as_str();
+            let entries = supertype_string_map.entry(supertype_id).or_default();
+            for s in subtypes {
+                match s {
+                    ChildType::Normal(symbol) => {
+                        if let Some(id) = self.symbol_ids.get(symbol) {
+                            entries.insert(id.as_str());
+                        }
+                    }
+                    ChildType::Aliased(alias) => {
+                        if let Some(a) = self.alias_ids.get(alias) {
+                            entries.insert(a.as_str());
+                        } else {
+                            for sym in self.symbols_for_alias(*alias) {
+                                if let Some(id) = self.symbol_ids.get(&sym) {
+                                    entries.insert(id.as_str());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         add_line!(
             self,
             "static const TSSymbol ts_supertype_symbols[SUPERTYPE_COUNT] = {{"
         );
         indent!(self);
-        for supertype in self.supertype_map.keys() {
+        for supertype in supertype_string_map.keys() {
             add_line!(self, "{supertype},");
         }
         dedent!(self);
@@ -802,31 +843,8 @@ impl Generator {
         );
         indent!(self);
         let mut row_id = 0;
-        let mut supertype_ids = vec![0];
-        let mut supertype_string_map = BTreeMap::new();
-        for (supertype, subtypes) in &self.supertype_map {
-            supertype_string_map.insert(
-                supertype,
-                subtypes
-                    .iter()
-                    .flat_map(|s| match s {
-                        ChildType::Normal(symbol) => vec![self.symbol_ids.get(symbol).cloned()],
-                        ChildType::Aliased(alias) => {
-                            self.alias_ids.get(alias).cloned().map_or_else(
-                                || {
-                                    self.symbols_for_alias(*alias)
-                                        .into_iter()
-                                        .map(|s| self.symbol_ids.get(&s).cloned())
-                                        .collect()
-                                },
-                                |a| vec![Some(a)],
-                            )
-                        }
-                    })
-                    .flatten()
-                    .collect::<BTreeSet<String>>(),
-            );
-        }
+        let mut supertype_ids = Vec::with_capacity(supertype_string_map.len() + 1);
+        supertype_ids.push(0);
         for (supertype, subtypes) in &supertype_string_map {
             let length = subtypes.len();
             add_line!(
@@ -958,7 +976,15 @@ impl Generator {
             leading_simple_transition_count = 0;
         }
 
-        for (chars, action) in &state.advance_actions[leading_simple_transition_count..] {
+        let remaining = &state.advance_actions[leading_simple_transition_count..];
+        let line_break_owned;
+        let line_break: &str = if let Some(s) = LINE_BREAKS.get(..1 + (self.indent_level + 2) * 2) {
+            s
+        } else {
+            line_break_owned = format!("\n{}", "  ".repeat(self.indent_level + 2));
+            &line_break_owned
+        };
+        for (idx, (chars, action)) in remaining.iter().enumerate() {
             let chars = char_sets.get(*chars);
             add_whitespace!(self);
 
@@ -1014,7 +1040,9 @@ impl Generator {
 
             // Add this transition's character set to the set of ruled out characters,
             // which don't need to be checked for subsequent transitions in this state.
-            ruled_out_chars = ruled_out_chars.add(chars);
+            if idx + 1 < remaining.len() {
+                ruled_out_chars = ruled_out_chars.add(chars);
+            }
 
             let mut large_char_set_ix = None;
             let mut asserted_chars = simplified_chars;
@@ -1024,8 +1052,6 @@ impl Generator {
                 negated_chars = removals;
                 large_char_set_ix = Some(char_set_ix);
             }
-
-            let line_break = format!("\n{}", "  ".repeat(self.indent_level + 2));
 
             let has_positive_condition = large_char_set_ix.is_some() || !asserted_chars.is_empty();
             let has_negative_condition = !negated_chars.is_empty();
@@ -1070,7 +1096,7 @@ impl Generator {
                 // concise and readable to express it in terms of negated ranges.
                 let is_included = !asserted_chars.contains(char::MAX);
                 if is_included {
-                    self.add_character_range_conditions(&asserted_chars, true, &line_break);
+                    self.add_character_range_conditions(&asserted_chars, true, line_break);
                 } else {
                     // A null character in the set matches a null byte, but not the end of input,
                     // where the lookahead is also 0. Without one, the negation excludes both.
@@ -1083,7 +1109,7 @@ impl Generator {
                         if check_eof {
                             add!(self, "(!eof && ");
                         }
-                        self.add_character_range_conditions(&excluded, false, &line_break);
+                        self.add_character_range_conditions(&excluded, false, line_break);
                         if check_eof {
                             add!(self, ")");
                         }
@@ -1095,7 +1121,7 @@ impl Generator {
                 if has_positive_condition {
                     add!(self, ") &&{line_break}");
                 }
-                self.add_character_range_conditions(&negated_chars, false, &line_break);
+                self.add_character_range_conditions(&negated_chars, false, line_break);
             }
 
             if has_condition {
@@ -1174,7 +1200,6 @@ impl Generator {
     }
 
     fn add_character_set(&mut self, ix: usize) {
-        let characters = self.large_character_sets[ix].1.clone();
         let info = &self.large_character_set_info[ix];
         if !info.is_used {
             return;
@@ -1187,21 +1212,22 @@ impl Generator {
         );
 
         indent!(self);
-        for (ix, range) in characters.ranges().enumerate() {
-            let column = ix % 8;
+        let indent = self.indent_level;
+        for (i, range) in self.large_character_sets[ix].1.ranges().enumerate() {
+            let column = i % 8;
             if column == 0 {
-                if ix > 0 {
-                    add!(self, "\n");
+                if i > 0 {
+                    self.buffer.push('\n');
                 }
-                add_whitespace!(self);
+                push_indent(&mut self.buffer, indent);
             } else {
-                add!(self, " ");
+                self.buffer.push(' ');
             }
-            add!(self, "{{");
-            self.add_character(*range.start());
-            add!(self, ", ");
-            self.add_character(*range.end());
-            add!(self, "}},");
+            self.buffer.push('{');
+            Self::push_character(&mut self.buffer, *range.start());
+            self.buffer.push_str(", ");
+            Self::push_character(&mut self.buffer, *range.end());
+            self.buffer.push_str("},");
         }
         add!(self, "\n");
         dedent!(self);
@@ -1730,7 +1756,9 @@ impl Generator {
             add_line!(self, ".field_map_slices = ts_field_map_slices,");
             add_line!(self, ".field_map_entries = ts_field_map_entries,");
         }
-        if !self.supertype_map.is_empty() && self.abi_version >= ABI_VERSION_WITH_RESERVED_WORDS {
+        if !self.supertype_symbol_map.is_empty()
+            && self.abi_version >= ABI_VERSION_WITH_RESERVED_WORDS
+        {
             add_line!(self, ".supertype_map_slices = ts_supertype_map_slices,");
             add_line!(self, ".supertype_map_entries = ts_supertype_map_entries,");
             add_line!(self, ".supertype_symbols = ts_supertype_symbols,");
@@ -2035,20 +2063,25 @@ impl Generator {
     }
 
     fn add_character(&mut self, c: char) {
+        Self::push_character(&mut self.buffer, c);
+    }
+
+    #[inline]
+    fn push_character(buffer: &mut String, c: char) {
         match c {
-            '\'' => add!(self, "'\\''"),
-            '\\' => add!(self, "'\\\\'"),
-            '\u{000c}' => add!(self, "'\\f'"),
-            '\n' => add!(self, "'\\n'"),
-            '\t' => add!(self, "'\\t'"),
-            '\r' => add!(self, "'\\r'"),
+            '\'' => buffer.push_str("'\\''"),
+            '\\' => buffer.push_str("'\\\\'"),
+            '\u{000c}' => buffer.push_str("'\\f'"),
+            '\n' => buffer.push_str("'\\n'"),
+            '\t' => buffer.push_str("'\\t'"),
+            '\r' => buffer.push_str("'\\r'"),
             _ => {
                 if c == '\0' {
-                    add!(self, "0");
+                    buffer.push('0');
                 } else if c == ' ' || c.is_ascii_graphic() {
-                    add!(self, "'{c}'");
+                    write!(buffer, "'{c}'").unwrap();
                 } else {
-                    add!(self, "0x{:02x}", c as u32);
+                    write!(buffer, "0x{:02x}", c as u32).unwrap();
                 }
             }
         }
