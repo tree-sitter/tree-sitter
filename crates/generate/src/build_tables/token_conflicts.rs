@@ -6,7 +6,7 @@ use rustc_hash::FxHashSet;
 use crate::{
     build_tables::item::TokenSetDisplay,
     grammars::{LexicalGrammar, SyntaxGrammar},
-    nfa::{CharacterSet, CharacterSetPool, NfaCursor, NfaStateId, NfaTransition},
+    nfa::{CharacterSet, CharacterSetPool, NfaCursor, NfaState, NfaStateId, NfaTransition},
     rules::{SymbolView, TokenSet},
     strpool::StrPool,
 };
@@ -42,10 +42,10 @@ impl TokenConflictMap {
         // The NFA's pool can't be changed here, and the sets this analysis creates aren't needed
         // once the map is built. So they go into a copy of the pool, in which the NFA's ids stay
         // valid, and which is dropped at the end.
-        let char_sets = grammar.nfa.char_sets.clone();
-        let (starting_chars, completes_at_start) =
-            get_starting_chars(&mut cursor, grammar, &char_sets);
-        let following_chars = get_following_chars(&starting_chars, following_tokens);
+        let mut char_sets = grammar.nfa.char_sets.clone();
+        let boundary_sep_chars = compute_boundary_sep_chars(&mut cursor, grammar, &mut char_sets);
+        let start_info = get_start_info(&mut cursor, grammar, &char_sets, &boundary_sep_chars);
+        let following_chars = get_following_chars(&start_info, following_tokens);
 
         // Pre-compute O(1) lookup: NFA state ID->owning variable index.
         // Replaces repeated O(log n) binary searches in compute_conflict_status.
@@ -61,8 +61,7 @@ impl TokenConflictMap {
             cursor,
             grammar,
             char_sets,
-            starting_chars: &starting_chars,
-            completes_at_start: &completes_at_start,
+            start_info: &start_info,
             following_chars: &following_chars,
             nfa_state_to_var,
             visited_state_sets: FxHashSet::default(),
@@ -212,8 +211,9 @@ impl std::fmt::Debug for TokenConflictMapDisplay<'_> {
 
         let syntax_grammar = SyntaxGrammar::default();
         let mut cursor = NfaCursor::new(&self.1.nfa, &[]);
-        let (starting_chars, _) = get_starting_chars(&mut cursor, self.1, &self.1.nfa.char_sets);
-        let following_chars = get_following_chars(&starting_chars, self.2);
+        let empty = CharacterSet::empty();
+        let start_info = get_start_info(&mut cursor, self.1, &self.1.nfa.char_sets, &empty);
+        let following_chars = get_following_chars(&start_info, self.2);
 
         writeln!(f, "  following_tokens: {{")?;
         for (i, following_tokens) in self.2.iter().enumerate() {
@@ -227,11 +227,12 @@ impl std::fmt::Debug for TokenConflictMapDisplay<'_> {
         writeln!(f, "  }},")?;
 
         writeln!(f, "  starting_characters: {{")?;
-        for (i, chars) in starting_chars.iter().enumerate() {
+        for (i, info) in start_info.iter().enumerate() {
             writeln!(
                 f,
                 "    {:?}: {chars:?},",
                 self.3.resolve(self.1.variables[i].name),
+                chars = info.all,
             )?;
         }
         writeln!(f, "  }},")?;
@@ -270,27 +271,147 @@ const fn matrix_index(variable_count: usize, i: usize, j: usize) -> usize {
     variable_count * i + j
 }
 
+struct StartInfo {
+    all: CharacterSet,
+    body: CharacterSet,
+    body_ascii: u128,
+    body_has_non_ascii: bool,
+    has_separator: bool,
+    body_overlaps_separator: bool,
+    completes_at_start: bool,
+}
+
+impl StartInfo {
+    #[inline]
+    fn body_intersects(&self, other: &Self) -> bool {
+        if (self.body_ascii & other.body_ascii) != 0 {
+            return true;
+        }
+        if !self.body_has_non_ascii || !other.body_has_non_ascii {
+            return false;
+        }
+        self.body.does_intersect(&other.body)
+    }
+}
+
+fn ascii_summary(chars: &CharacterSet) -> (u128, bool) {
+    let mut mask = 0u128;
+    let mut has_non_ascii = false;
+    for range in chars.ranges() {
+        let start = *range.start() as u32;
+        let end = *range.end() as u32;
+        if end >= 128 {
+            has_non_ascii = true;
+        }
+        if start < 128 {
+            let hi = end.min(127);
+            let width = hi - start + 1;
+            let bits = if width == 128 {
+                u128::MAX
+            } else {
+                ((1u128 << width) - 1) << start
+            };
+            mask |= bits;
+        }
+    }
+    (mask, has_non_ascii)
+}
+
+/// Computes the set of separator characters that can be active simultaneously with a
+/// non-immediate token's body start.
+///
+/// `grammar.eof_start_state` consists solely of the shared separator prefix leading to
+/// `NfaState::EndOfInput`. Walking it finds every reachable separator NFA state set where
+/// a separator can finish (`EndOfInput` is present, meaning a non-immediate token's body is
+/// also active) and unions all separator transition characters available in those states.
+fn compute_boundary_sep_chars(
+    cursor: &mut NfaCursor,
+    grammar: &LexicalGrammar,
+    char_sets: &mut CharacterSetPool,
+) -> CharacterSet {
+    let mut boundary = CharacterSet::empty();
+    let mut visited = FxHashSet::default();
+    let mut queue = vec![vec![grammar.eof_start_state]];
+    visited.insert(hash_state_set(&queue[0]));
+
+    while let Some(state_set) = queue.pop() {
+        cursor.reset(&state_set);
+        let at_body_boundary = cursor
+            .state_ids
+            .iter()
+            .any(|id| matches!(grammar.nfa.states[id.index()], NfaState::EndOfInput));
+        if at_body_boundary {
+            for (chars, is_sep) in cursor.transition_chars() {
+                if is_sep {
+                    boundary = boundary.add(char_sets.get(chars));
+                }
+            }
+        }
+        for transition in cursor.transitions(char_sets) {
+            if visited.insert(hash_state_set(&transition.states)) {
+                queue.push(transition.states);
+            }
+        }
+    }
+    boundary
+}
+
+fn get_start_info(
+    cursor: &mut NfaCursor,
+    grammar: &LexicalGrammar,
+    char_sets: &CharacterSetPool,
+    boundary_sep_chars: &CharacterSet,
+) -> Vec<StartInfo> {
+    let mut result = Vec::with_capacity(grammar.variables.len());
+    for variable in &grammar.variables {
+        cursor.reset(&[variable.start_state]);
+        let completes_at_start = cursor.completions().next().is_some();
+        let mut sep = CharacterSet::empty();
+        let mut body = CharacterSet::empty();
+        for (chars, is_sep) in cursor.transition_chars() {
+            if is_sep {
+                sep = sep.add(char_sets.get(chars));
+            } else {
+                body = body.add(char_sets.get(chars));
+            }
+        }
+        let has_separator = !sep.is_empty();
+        let body_overlaps_separator = has_separator && body.does_intersect(boundary_sep_chars);
+        let all = if has_separator {
+            body.clone().add(&sep)
+        } else {
+            body.clone()
+        };
+        let (body_ascii, body_has_non_ascii) = ascii_summary(&body);
+        result.push(StartInfo {
+            all,
+            body,
+            body_ascii,
+            body_has_non_ascii,
+            has_separator,
+            body_overlaps_separator,
+            completes_at_start,
+        });
+    }
+    result
+}
+
+#[cfg(test)]
 fn get_starting_chars(
     cursor: &mut NfaCursor,
     grammar: &LexicalGrammar,
     char_sets: &CharacterSetPool,
 ) -> (Vec<CharacterSet>, Vec<bool>) {
-    let mut result = Vec::with_capacity(grammar.variables.len());
-    let mut completes_at_start = Vec::with_capacity(grammar.variables.len());
-    for variable in &grammar.variables {
-        cursor.reset(&[variable.start_state]);
-        completes_at_start.push(cursor.completions().next().is_some());
-        let mut all_chars = CharacterSet::empty();
-        for (chars, _) in cursor.transition_chars() {
-            all_chars = all_chars.add(char_sets.get(chars));
-        }
-        result.push(all_chars);
-    }
-    (result, completes_at_start)
+    let empty = CharacterSet::empty();
+    let info = get_start_info(cursor, grammar, char_sets, &empty);
+    (
+        info.iter().map(|s| s.all.clone()).collect(),
+        info.iter().map(|s| s.completes_at_start).collect(),
+    )
 }
 
 fn get_following_chars(
-    starting_chars: &[CharacterSet],
+    start_info: &[StartInfo],
     following_tokens: &[TokenSet],
 ) -> Vec<CharacterSet> {
     following_tokens
@@ -299,7 +420,7 @@ fn get_following_chars(
             let mut chars = CharacterSet::empty();
             for token in following_tokens.iter() {
                 if let SymbolView::Terminal(index) = token.view() {
-                    chars = chars.add(&starting_chars[usize::from(index)]);
+                    chars = chars.add(&start_info[usize::from(index)].all);
                 }
             }
             chars
@@ -327,8 +448,7 @@ struct ConflictAnalyzer<'a> {
     cursor: NfaCursor<'a>,
     grammar: &'a LexicalGrammar,
     char_sets: CharacterSetPool,
-    starting_chars: &'a [CharacterSet],
-    completes_at_start: &'a [bool],
+    start_info: &'a [StartInfo],
     following_chars: &'a [CharacterSet],
     nfa_state_to_var: Vec<usize>,
     visited_state_sets: FxHashSet<u64>,
@@ -337,21 +457,43 @@ struct ConflictAnalyzer<'a> {
 
 impl ConflictAnalyzer<'_> {
     fn compute_status(&mut self, i: usize, j: usize) -> (TokenConflictStatus, TokenConflictStatus) {
-        if !self.completes_at_start[i]
-            && !self.completes_at_start[j]
-            && !self.starting_chars[i].does_intersect(&self.starting_chars[j])
-        {
-            let s0 = if self.starting_chars[i].is_empty() {
-                TokenConflictStatus::empty()
+        let a = &self.start_info[i];
+        let b = &self.start_info[j];
+        if !a.completes_at_start && !b.completes_at_start {
+            let same_sep = a.has_separator == b.has_separator;
+            let disjoint = if same_sep {
+                // Both tokens either share the exact same separator prefix or have none.
+                // When neither body can start on a separator character active at a body
+                // boundary, leading separators advance both tokens in lockstep through
+                // identical separator states, so they can only interact if their bodies
+                // share a starting character.
+                !a.body_overlaps_separator && !b.body_overlaps_separator && !a.body_intersects(b)
             } else {
-                TokenConflictStatus::MATCHES_DIFFERENT_STRING
+                !a.all.does_intersect(&b.all)
             };
-            let s1 = if self.starting_chars[j].is_empty() {
-                TokenConflictStatus::empty()
-            } else {
-                TokenConflictStatus::MATCHES_DIFFERENT_STRING
-            };
-            return (s0, s1);
+            if disjoint {
+                let empty_a = if same_sep {
+                    a.body.is_empty()
+                } else {
+                    a.all.is_empty()
+                };
+                let empty_b = if same_sep {
+                    b.body.is_empty()
+                } else {
+                    b.all.is_empty()
+                };
+                let s0 = if empty_a {
+                    TokenConflictStatus::empty()
+                } else {
+                    TokenConflictStatus::MATCHES_DIFFERENT_STRING
+                };
+                let s1 = if empty_b {
+                    TokenConflictStatus::empty()
+                } else {
+                    TokenConflictStatus::MATCHES_DIFFERENT_STRING
+                };
+                return (s0, s1);
+            }
         }
 
         self.visited_state_sets.clear();
