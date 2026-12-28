@@ -202,15 +202,26 @@ static inline bool set_contains(const TSCharacterRange *ranges, uint32_t len, in
     goto next_state;         \
   }
 
-#define ADVANCE_MAP(...)                                              \
-  {                                                                   \
-    static const uint16_t map[] = { __VA_ARGS__ };                    \
-    for (uint32_t i = 0; i < sizeof(map) / sizeof(map[0]); i += 2) {  \
-      if (map[i] == lookahead) {                                      \
-        state = map[i + 1];                                           \
-        goto next_state;                                              \
-      }                                                               \
-    }                                                                 \
+static inline bool ts_advance_map(
+  const uint16_t *map,
+  size_t len,
+  int32_t lookahead,
+  TSStateId *state
+) {
+  for (const uint16_t *end = map + len; map < end; map += 2) {
+    if (map[0] == lookahead) {
+      *state = map[1];
+      return true;
+    }
+  }
+  return false;
+}
+
+#define ADVANCE_MAP(...)                                                     \
+  {                                                                          \
+    static const uint16_t map[] = { __VA_ARGS__ };                           \
+    if (ts_advance_map(map, sizeof(map) / sizeof(map[0]), lookahead, &state)) \
+      goto next_state;                                                       \
   }
 
 #define SKIP(state_value) \
