@@ -2,12 +2,12 @@ use std::{
     cmp,
     collections::{BTreeMap, BTreeSet},
     fmt::Write,
-    hash::{Hash, Hasher},
+    hash::{BuildHasher, Hash, Hasher},
     mem::swap,
 };
 
 use hashbrown::{HashTable, hash_table};
-use rustc_hash::{FxHashMap, FxHashSet, FxHasher};
+use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet, FxHasher};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -26,6 +26,7 @@ use super::{
 use crate::tables::{ActionListId, ActionListPool};
 
 const SMALL_STATE_THRESHOLD: usize = 64;
+const LARGE_LEX_STATE_THRESHOLD: usize = 300;
 /// The two highest symbol IDs are reserved for `ERROR` and `_ERROR`.
 const MAX_SYMBOL_COUNT: usize = u16::MAX as usize - 1;
 pub const ABI_VERSION_MIN: usize = 14;
@@ -157,7 +158,21 @@ impl Generator {
 
         let mut main_lex_table = LexTable::default();
         swap(&mut main_lex_table, &mut self.main_lex_table);
-        self.add_lex_function("ts_lex", main_lex_table);
+        if main_lex_table.states.len() <= LARGE_LEX_STATE_THRESHOLD
+            || !self.add_table_lex_function("ts_lex", &main_lex_table)
+        {
+            if main_lex_table.states.len() > LARGE_LEX_STATE_THRESHOLD {
+                add_line!(self, "#ifdef _MSC_VER");
+                add_line!(self, "#pragma optimize(\"\", off)");
+                add_line!(self, "#elif defined(__clang__)");
+                add_line!(self, "#pragma clang optimize off");
+                add_line!(self, "#elif defined(__GNUC__)");
+                add_line!(self, "#pragma GCC optimize (\"O0\", \"jump-tables\")");
+                add_line!(self, "#endif");
+                add_line!(self, "");
+            }
+            self.add_lex_function("ts_lex", main_lex_table);
+        }
 
         if self.syntax_grammar.word_token.is_some() {
             let mut keyword_lex_table = LexTable::default();
@@ -377,20 +392,6 @@ impl Generator {
         );
         add_line!(self, "#endif");
         add_line!(self, "");
-
-        // Compiling large lexer functions with optimization can be very slow, so
-        // disable most optimizations for large lexers. GCC 15 and later also
-        // disable jump tables at O0, which makes the lexer much slower at runtime.
-        if self.main_lex_table.states.len() > 300 {
-            add_line!(self, "#ifdef _MSC_VER");
-            add_line!(self, "#pragma optimize(\"\", off)");
-            add_line!(self, "#elif defined(__clang__)");
-            add_line!(self, "#pragma clang optimize off");
-            add_line!(self, "#elif defined(__GNUC__)");
-            add_line!(self, "#pragma GCC optimize (\"O0\", \"jump-tables\")");
-            add_line!(self, "#endif");
-            add_line!(self, "");
-        }
     }
 
     fn add_stats(&mut self) {
@@ -859,6 +860,603 @@ impl Generator {
         dedent!(self);
         add_line!(self, "}};");
         add_line!(self, "");
+    }
+
+    fn add_table_lex_function(&mut self, name: &str, lex_table: &LexTable) -> bool {
+        #[derive(Clone, PartialEq, Eq, Hash)]
+        enum CodeWord {
+            Num(u16),
+            Sym(Symbol),
+        }
+
+        const OP_END: u16 = 0x0000;
+        const OP_ACCEPT: u16 = 0x1000;
+        const OP_EOF: u16 = 0x2000;
+        const OP_CHAR_MAP: u16 = 0x3000;
+        const OP_CHAR1: u16 = 0x4000;
+        const OP_RANGE_BMP: u16 = 0x5000;
+        const OP_RANGE_WIDE: u16 = 0x6000;
+        const OP_LARGE_SET: u16 = 0x7000;
+        const OP_ANY: u16 = 0x8000;
+        const OP_NOT_CHARS: u16 = 0x9000;
+        const OP_LARGE_SET_EXCL: u16 = 0xa000;
+        const SKIP_BIT: u16 = 0x0800;
+
+        let state_count = lex_table.states.len();
+        if state_count == 0 || u16::try_from(state_count).is_err() {
+            return false;
+        }
+
+        let mut code = Vec::<CodeWord>::new();
+        let mut state_offsets = Vec::<u32>::with_capacity(state_count);
+        let mut dedup_table = HashTable::<(u32, u32)>::new();
+        let mut state_code = Vec::<CodeWord>::new();
+        let mut used_char_sets = Vec::<usize>::new();
+        let mut char_set_map = FxHashMap::<usize, u16>::default();
+        let mut chars_copy = CharacterSet::empty();
+        let mut large_set = CharacterSet::empty();
+
+        let emit_positive_ranges =
+            |out: &mut Vec<CodeWord>, chars: &CharacterSet, skip_flag: u16, target: u16| {
+                let mut single_chars = Vec::<u16>::new();
+                let mut bmp_ranges = Vec::<(u16, u16)>::new();
+                let mut wide_ranges = Vec::<(u32, u32)>::new();
+                for range in chars.ranges() {
+                    let start = *range.start() as u32;
+                    let end = *range.end() as u32;
+                    if u16::try_from(end).is_ok() {
+                        if start == end {
+                            single_chars.push(start as u16);
+                        } else if end == start + 1 {
+                            single_chars.push(start as u16);
+                            single_chars.push(end as u16);
+                        } else {
+                            bmp_ranges.push((start as u16, end as u16));
+                        }
+                    } else {
+                        wide_ranges.push((start, end));
+                    }
+                }
+                if single_chars.len() == 1 && single_chars[0] <= 0x07ff {
+                    out.push(CodeWord::Num(OP_CHAR1 | skip_flag | single_chars[0]));
+                    out.push(CodeWord::Num(target));
+                } else if !single_chars.is_empty() {
+                    for chunk in single_chars.chunks(0x07ff) {
+                        out.push(CodeWord::Num(
+                            OP_CHAR_MAP | skip_flag | (chunk.len() as u16),
+                        ));
+                        for &ch in chunk {
+                            out.push(CodeWord::Num(ch));
+                            out.push(CodeWord::Num(target));
+                        }
+                    }
+                }
+                for chunk in bmp_ranges.chunks(0x07ff) {
+                    out.push(CodeWord::Num(
+                        OP_RANGE_BMP | skip_flag | (chunk.len() as u16),
+                    ));
+                    for &(lo, hi) in chunk {
+                        out.push(CodeWord::Num(lo));
+                        out.push(CodeWord::Num(hi));
+                        out.push(CodeWord::Num(target));
+                    }
+                }
+                for (lo, hi) in wide_ranges {
+                    let hi_parts = ((lo >> 16) as u16) | (((hi >> 16) as u16) << 5);
+                    out.push(CodeWord::Num(OP_RANGE_WIDE | skip_flag));
+                    out.push(CodeWord::Num(hi_parts));
+                    out.push(CodeWord::Num((lo & 0xffff) as u16));
+                    out.push(CodeWord::Num((hi & 0xffff) as u16));
+                    out.push(CodeWord::Num(target));
+                }
+            };
+
+        for state in &lex_table.states {
+            state_code.clear();
+
+            if let Some(accept_action) = state.accept_action {
+                state_code.push(CodeWord::Num(OP_ACCEPT));
+                state_code.push(CodeWord::Sym(accept_action));
+            }
+
+            let mut leading_simple_count = 0;
+            let mut leading_simple_ranges = 0;
+            for (chars, action) in &state.advance_actions {
+                if action.in_main_token
+                    && chars.ranges().all(|r| {
+                        let start = *r.start() as u32;
+                        let end = *r.end() as u32;
+                        end <= start + 1 && u16::try_from(end).is_ok()
+                    })
+                {
+                    leading_simple_count += 1;
+                    leading_simple_ranges += chars.range_count();
+                } else {
+                    break;
+                }
+            }
+
+            let mut eof_target = state.eof_action.as_ref().map(|a| a.state);
+            if eof_target.is_none() && leading_simple_ranges >= 8 {
+                for (chars, action) in &state.advance_actions[..leading_simple_count] {
+                    if chars.contains('\0') {
+                        eof_target = Some(action.state);
+                        break;
+                    }
+                }
+            }
+            if let Some(target) = eof_target {
+                let Ok(target_u16) = u16::try_from(target) else {
+                    return false;
+                };
+                state_code.push(CodeWord::Num(OP_EOF));
+                state_code.push(CodeWord::Num(target_u16));
+            }
+
+            let mut ruled_out_chars = CharacterSet::empty();
+
+            if leading_simple_count > 0 {
+                let mut pairs = Vec::<(u16, u16)>::new();
+                for (chars, action) in &state.advance_actions[..leading_simple_count] {
+                    let Ok(target_u16) = u16::try_from(action.state) else {
+                        return false;
+                    };
+                    for range in chars.ranges() {
+                        let start = *range.start() as u16;
+                        let end = *range.end() as u16;
+                        pairs.push((start, target_u16));
+                        if end > start {
+                            pairs.push((end, target_u16));
+                        }
+                    }
+                    ruled_out_chars = ruled_out_chars.add(chars);
+                }
+                pairs.sort_unstable_by_key(|&(ch, _)| ch);
+                if pairs.len() == 1 && pairs[0].0 <= 0x07ff {
+                    state_code.push(CodeWord::Num(OP_CHAR1 | pairs[0].0));
+                    state_code.push(CodeWord::Num(pairs[0].1));
+                } else {
+                    for chunk in pairs.chunks(0x07ff) {
+                        state_code.push(CodeWord::Num(OP_CHAR_MAP | (chunk.len() as u16)));
+                        for &(ch, target) in chunk {
+                            state_code.push(CodeWord::Num(ch));
+                            state_code.push(CodeWord::Num(target));
+                        }
+                    }
+                }
+            }
+
+            for (chars, action) in &state.advance_actions[leading_simple_count..] {
+                let Ok(target_u16) = u16::try_from(action.state) else {
+                    return false;
+                };
+                let skip_flag = if action.in_main_token { 0 } else { SKIP_BIT };
+                let simplified_chars = chars.simplify_ignoring(&ruled_out_chars);
+
+                let mut best_large_char_set: Option<(usize, CharacterSet, CharacterSet)> = None;
+                if simplified_chars.range_count()
+                    >= super::build_tables::LARGE_CHARACTER_RANGE_COUNT
+                {
+                    for (ix, (_, set)) in self.large_character_sets.iter().enumerate().rev() {
+                        chars_copy.assign(&simplified_chars);
+                        large_set.assign(set);
+                        let intersection = chars_copy.remove_intersection(&mut large_set);
+                        if !intersection.is_empty() {
+                            let additions = chars_copy.simplify_ignoring(&ruled_out_chars);
+                            let removals = large_set.simplify_ignoring(&ruled_out_chars);
+                            if !removals
+                                .ranges()
+                                .all(|r| u16::try_from(*r.end() as u32).is_ok())
+                            {
+                                continue;
+                            }
+                            let total_range_count =
+                                additions.range_count() + removals.range_count();
+                            if total_range_count >= simplified_chars.range_count() {
+                                continue;
+                            }
+                            if let Some((_, best_additions, best_removals)) = &best_large_char_set {
+                                let best_range_count =
+                                    best_additions.range_count() + best_removals.range_count();
+                                if best_range_count <= total_range_count {
+                                    continue;
+                                }
+                            }
+                            best_large_char_set = Some((ix, additions, removals));
+                            if total_range_count == 0 {
+                                break;
+                            }
+                        }
+                    }
+                }
+
+                ruled_out_chars = ruled_out_chars.add(chars);
+
+                if let Some((char_set_ix, additions, removals)) = best_large_char_set {
+                    let local_ix = if let Some(&id) = char_set_map.get(&char_set_ix) {
+                        id
+                    } else {
+                        let Ok(id) = u16::try_from(used_char_sets.len()) else {
+                            return false;
+                        };
+                        if id > 0x07ff {
+                            return false;
+                        }
+                        used_char_sets.push(char_set_ix);
+                        char_set_map.insert(char_set_ix, id);
+                        id
+                    };
+                    if removals.is_empty() {
+                        state_code.push(CodeWord::Num(OP_LARGE_SET | skip_flag | local_ix));
+                    } else {
+                        let Ok(excl_len) = u16::try_from(removals.range_count()) else {
+                            return false;
+                        };
+                        state_code.push(CodeWord::Num(OP_LARGE_SET_EXCL | skip_flag | local_ix));
+                        state_code.push(CodeWord::Num(excl_len));
+                        for range in removals.ranges() {
+                            state_code.push(CodeWord::Num(*range.start() as u16));
+                            state_code.push(CodeWord::Num(*range.end() as u16));
+                        }
+                    }
+                    state_code.push(CodeWord::Num(target_u16));
+                    if !additions.is_empty() {
+                        emit_positive_ranges(&mut state_code, &additions, skip_flag, target_u16);
+                    }
+                } else if simplified_chars.is_empty() {
+                    state_code.push(CodeWord::Num(OP_ANY | skip_flag));
+                    state_code.push(CodeWord::Num(target_u16));
+                } else if simplified_chars.contains(char::MAX) {
+                    let excluded = simplified_chars.clone().negate();
+                    if excluded.is_empty() {
+                        state_code.push(CodeWord::Num(OP_ANY | skip_flag));
+                        state_code.push(CodeWord::Num(target_u16));
+                    } else {
+                        let mut excl_chars = Vec::<u16>::new();
+                        let mut fits = true;
+                        for range in excluded.ranges() {
+                            let start = *range.start() as u32;
+                            let end = *range.end() as u32;
+                            if u16::try_from(end).is_err() || end - start + 1 > 8 {
+                                fits = false;
+                                break;
+                            }
+                            for c in start..=end {
+                                excl_chars.push(c as u16);
+                                if excl_chars.len() > 8 {
+                                    fits = false;
+                                    break;
+                                }
+                            }
+                            if !fits {
+                                break;
+                            }
+                        }
+                        if fits {
+                            state_code.push(CodeWord::Num(
+                                OP_NOT_CHARS | skip_flag | (excl_chars.len() as u16),
+                            ));
+                            for ch in excl_chars {
+                                state_code.push(CodeWord::Num(ch));
+                            }
+                            state_code.push(CodeWord::Num(target_u16));
+                        } else {
+                            emit_positive_ranges(
+                                &mut state_code,
+                                &simplified_chars,
+                                skip_flag,
+                                target_u16,
+                            );
+                        }
+                    }
+                } else {
+                    emit_positive_ranges(&mut state_code, &simplified_chars, skip_flag, target_u16);
+                }
+            }
+
+            state_code.push(CodeWord::Num(OP_END));
+
+            let hash = FxBuildHasher.hash_one(state_code.as_slice());
+            let slice_at =
+                |&(off, len): &(u32, u32)| &code[off as usize..off as usize + len as usize];
+            let off = match dedup_table.entry(
+                hash,
+                |entry| slice_at(entry) == state_code.as_slice(),
+                |entry| FxBuildHasher.hash_one(slice_at(entry)),
+            ) {
+                hash_table::Entry::Occupied(entry) => entry.get().0,
+                hash_table::Entry::Vacant(entry) => {
+                    let Ok(off) = u32::try_from(code.len()) else {
+                        return false;
+                    };
+                    let len = state_code.len() as u32;
+                    code.extend(state_code.iter().cloned());
+                    entry.insert((off, len));
+                    off
+                }
+            };
+            state_offsets.push(off);
+        }
+
+        for &ix in &used_char_sets {
+            self.large_character_set_info[ix].is_used = true;
+        }
+
+        let offset_type = if state_offsets.iter().all(|&v| u16::try_from(v).is_ok()) {
+            "uint16_t"
+        } else {
+            "uint32_t"
+        };
+
+        add_line!(
+            self,
+            "static bool {name}(TSLexer *lexer, TSStateId state) {{"
+        );
+        indent!(self);
+
+        add_line!(self, "static const uint16_t code[] = {{");
+        indent!(self);
+        for chunk in code.chunks(16) {
+            add_whitespace!(self);
+            for (i, w) in chunk.iter().enumerate() {
+                if i > 0 {
+                    add!(self, " ");
+                }
+                match w {
+                    CodeWord::Num(v) => add!(self, "{v},"),
+                    CodeWord::Sym(sym) => add!(self, "{},", self.symbol_ids[sym]),
+                }
+            }
+            add!(self, "\n");
+        }
+        dedent!(self);
+        add_line!(self, "}};");
+
+        add_line!(self, "static const {offset_type} state_offsets[] = {{");
+        indent!(self);
+        for chunk in state_offsets.chunks(16) {
+            add_whitespace!(self);
+            for (i, &v) in chunk.iter().enumerate() {
+                if i > 0 {
+                    add!(self, " ");
+                }
+                add!(self, "{v},");
+            }
+            add!(self, "\n");
+        }
+        dedent!(self);
+        add_line!(self, "}};");
+
+        if !used_char_sets.is_empty() {
+            add_line!(
+                self,
+                "static const struct {{ const TSCharacterRange *ranges; uint32_t len; }} char_sets[] = {{"
+            );
+            indent!(self);
+            for &ix in &used_char_sets {
+                let set = &self.large_character_sets[ix].1;
+                let info = &self.large_character_set_info[ix];
+                add_line!(
+                    self,
+                    "{{{name}, {len}}},",
+                    name = info.constant_name,
+                    len = set.range_count()
+                );
+            }
+            dedent!(self);
+            add_line!(self, "}};");
+        }
+
+        add_line!(self, "bool result = false;");
+        add_line!(self, "if (state >= {state_count}) return false;");
+        add_line!(self, "for (;;) {{");
+        indent!(self);
+        add_line!(self, "uint32_t pc = state_offsets[state];");
+        add_line!(self, "uint16_t op = code[pc++];");
+        add_line!(self, "if (op == 0x1000) {{");
+        indent!(self);
+        add_line!(self, "ACCEPT_TOKEN(code[pc++]);");
+        add_line!(self, "op = code[pc++];");
+        dedent!(self);
+        add_line!(self, "}}");
+        add_line!(self, "int32_t lookahead = lexer->lookahead;");
+        add_line!(self, "bool eof = lookahead == 0 && lexer->eof(lexer);");
+        add_line!(self, "if (op == 0x2000) {{");
+        indent!(self);
+        add_line!(self, "uint16_t target = code[pc++];");
+        add_line!(self, "if (eof) {{");
+        indent!(self);
+        add_line!(self, "state = target;");
+        add_line!(self, "lexer->advance(lexer, false);");
+        add_line!(self, "continue;");
+        dedent!(self);
+        add_line!(self, "}}");
+        add_line!(self, "op = code[pc++];");
+        dedent!(self);
+        add_line!(self, "}}");
+        add_line!(self, "if (eof) return result;");
+        add_line!(self, "int32_t c = lookahead < 0 ? 0x10ffff : lookahead;");
+        add_line!(self, "bool skip = false;");
+        add_line!(self, "for (;;) {{");
+        indent!(self);
+        add_line!(self, "uint32_t tag = op >> 12;");
+        add_line!(self, "if (tag == 0) return result;");
+        add_line!(self, "skip = (op & 0x0800) != 0;");
+        add_line!(self, "uint32_t arg = op & 0x07ff;");
+        add_line!(self, "if (tag == 3) {{");
+        indent!(self);
+        add_line!(self, "if (arg <= 4) {{");
+        indent!(self);
+        add_line!(self, "for (uint32_t i = 0; i < arg; i++) {{");
+        indent!(self);
+        add_line!(self, "if (code[pc + i * 2] == c) {{");
+        indent!(self);
+        add_line!(self, "state = code[pc + i * 2 + 1];");
+        add_line!(self, "goto advance;");
+        dedent!(self);
+        add_line!(self, "}}");
+        dedent!(self);
+        add_line!(self, "}}");
+        dedent!(self);
+        add_line!(self, "}} else {{");
+        indent!(self);
+        add_line!(self, "uint32_t lo = 0, hi = arg;");
+        add_line!(self, "while (lo < hi) {{");
+        indent!(self);
+        add_line!(self, "uint32_t mid = lo + (hi - lo) / 2;");
+        add_line!(self, "int32_t mc = code[pc + mid * 2];");
+        add_line!(self, "if (mc == c) {{");
+        indent!(self);
+        add_line!(self, "state = code[pc + mid * 2 + 1];");
+        add_line!(self, "goto advance;");
+        dedent!(self);
+        add_line!(self, "}}");
+        add_line!(self, "if (mc < c) lo = mid + 1;");
+        add_line!(self, "else hi = mid;");
+        dedent!(self);
+        add_line!(self, "}}");
+        dedent!(self);
+        add_line!(self, "}}");
+        add_line!(self, "pc += arg * 2;");
+        dedent!(self);
+        add_line!(self, "}} else if (tag == 4) {{");
+        indent!(self);
+        add_line!(self, "uint16_t target = code[pc++];");
+        add_line!(self, "if (c == (int32_t)arg) {{");
+        indent!(self);
+        add_line!(self, "state = target;");
+        add_line!(self, "goto advance;");
+        dedent!(self);
+        add_line!(self, "}}");
+        dedent!(self);
+        add_line!(self, "}} else if (tag == 5) {{");
+        indent!(self);
+        add_line!(self, "for (uint32_t i = 0; i < arg; i++) {{");
+        indent!(self);
+        add_line!(self, "int32_t rlo = code[pc];");
+        add_line!(self, "int32_t rhi = code[pc + 1];");
+        add_line!(self, "uint16_t target = code[pc + 2];");
+        add_line!(self, "pc += 3;");
+        add_line!(self, "if (c >= rlo && c <= rhi) {{");
+        indent!(self);
+        add_line!(self, "state = target;");
+        add_line!(self, "goto advance;");
+        dedent!(self);
+        add_line!(self, "}}");
+        dedent!(self);
+        add_line!(self, "}}");
+        dedent!(self);
+        add_line!(self, "}} else if (tag == 6) {{");
+        indent!(self);
+        add_line!(self, "uint32_t hi_parts = code[pc];");
+        add_line!(
+            self,
+            "int32_t rlo = ((int32_t)(hi_parts & 0x1f) << 16) | code[pc + 1];"
+        );
+        add_line!(
+            self,
+            "int32_t rhi = ((int32_t)(hi_parts >> 5) << 16) | code[pc + 2];"
+        );
+        add_line!(self, "uint16_t target = code[pc + 3];");
+        add_line!(self, "pc += 4;");
+        add_line!(self, "if (c >= rlo && c <= rhi) {{");
+        indent!(self);
+        add_line!(self, "state = target;");
+        add_line!(self, "goto advance;");
+        dedent!(self);
+        add_line!(self, "}}");
+        dedent!(self);
+        if !used_char_sets.is_empty() {
+            add_line!(self, "}} else if (tag == 7) {{");
+            indent!(self);
+            add_line!(self, "uint16_t target = code[pc++];");
+            add_line!(
+                self,
+                "if (set_contains(char_sets[arg].ranges, char_sets[arg].len, lookahead)) {{"
+            );
+            indent!(self);
+            add_line!(self, "state = target;");
+            add_line!(self, "goto advance;");
+            dedent!(self);
+            add_line!(self, "}}");
+            dedent!(self);
+        }
+        add_line!(self, "}} else if (tag == 8) {{");
+        indent!(self);
+        add_line!(self, "state = code[pc++];");
+        add_line!(self, "goto advance;");
+        dedent!(self);
+        add_line!(self, "}} else if (tag == 9) {{");
+        indent!(self);
+        add_line!(self, "bool matched = true;");
+        add_line!(self, "for (uint32_t i = 0; i < arg; i++) {{");
+        indent!(self);
+        add_line!(self, "if (c == code[pc + i]) {{");
+        indent!(self);
+        add_line!(self, "matched = false;");
+        add_line!(self, "break;");
+        dedent!(self);
+        add_line!(self, "}}");
+        dedent!(self);
+        add_line!(self, "}}");
+        add_line!(self, "pc += arg;");
+        add_line!(self, "uint16_t target = code[pc++];");
+        add_line!(self, "if (matched) {{");
+        indent!(self);
+        add_line!(self, "state = target;");
+        add_line!(self, "goto advance;");
+        dedent!(self);
+        add_line!(self, "}}");
+        dedent!(self);
+        if !used_char_sets.is_empty() {
+            add_line!(self, "}} else if (tag == 10) {{");
+            indent!(self);
+            add_line!(self, "uint32_t excl_count = code[pc++];");
+            add_line!(self, "uint32_t excl_pc = pc;");
+            add_line!(self, "pc += excl_count * 2;");
+            add_line!(self, "uint16_t target = code[pc++];");
+            add_line!(
+                self,
+                "if (set_contains(char_sets[arg].ranges, char_sets[arg].len, lookahead)) {{"
+            );
+            indent!(self);
+            add_line!(self, "bool excluded = false;");
+            add_line!(self, "for (uint32_t i = 0; i < excl_count; i++) {{");
+            indent!(self);
+            add_line!(
+                self,
+                "if (c >= code[excl_pc + i * 2] && c <= code[excl_pc + i * 2 + 1]) {{"
+            );
+            indent!(self);
+            add_line!(self, "excluded = true;");
+            add_line!(self, "break;");
+            dedent!(self);
+            add_line!(self, "}}");
+            dedent!(self);
+            add_line!(self, "}}");
+            add_line!(self, "if (!excluded) {{");
+            indent!(self);
+            add_line!(self, "state = target;");
+            add_line!(self, "goto advance;");
+            dedent!(self);
+            add_line!(self, "}}");
+            dedent!(self);
+            add_line!(self, "}}");
+            dedent!(self);
+        }
+        add_line!(self, "}}");
+        add_line!(self, "op = code[pc++];");
+        dedent!(self);
+        add_line!(self, "}}");
+        add_line!(self, "advance:");
+        add_line!(self, "lexer->advance(lexer, skip);");
+        dedent!(self);
+        add_line!(self, "}}");
+        dedent!(self);
+        add_line!(self, "}}");
+        add_line!(self, "");
+
+        true
     }
 
     fn add_lex_function(&mut self, name: &str, lex_table: LexTable) {
