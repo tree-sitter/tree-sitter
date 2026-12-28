@@ -127,8 +127,11 @@ impl std::ops::DerefMut for ActionList {
 
 /// Index into [`ActionListPool::ranges`], with the high bit indicating whether the
 /// given [`ActionList`] is reusable.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(transparent)]
 pub struct ActionListId(u32);
+
+crate::impl_u32_slice_hash!(ActionListId);
 
 impl ActionListId {
     /// [`ActionListPool`] holds one entry per unique action list. In practice, there
@@ -375,8 +378,11 @@ impl ActionListPool {
 }
 
 /// Index into [`SymbolListPool::ranges`].
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(transparent)]
 pub struct SymbolListId(u32);
+
+crate::impl_u32_slice_hash!(SymbolListId);
 
 impl SymbolListId {
     #[must_use]

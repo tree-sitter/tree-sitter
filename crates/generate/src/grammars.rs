@@ -228,8 +228,11 @@ impl ProductionStep {
 
 // Extracted syntax grammar
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+#[repr(transparent)]
 pub struct ReservedWordSetId(pub u32);
+
+crate::impl_u32_slice_hash!(ReservedWordSetId);
 
 impl std::fmt::Display for ReservedWordSetId {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {

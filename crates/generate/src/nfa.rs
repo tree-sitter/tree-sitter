@@ -1,7 +1,7 @@
 use std::{
     borrow::Cow,
     cmp::{Ordering, max},
-    hash::{BuildHasher as _, Hash, Hasher},
+    hash::BuildHasher as _,
     iter::ExactSizeIterator,
     ops::{Range, RangeInclusive},
 };
@@ -24,8 +24,11 @@ pub struct CharacterSlice {
 
 /// The id of a set in a [`CharacterSetPool`]. Ids are canonical: two ids from the same pool are
 /// equal exactly when their sets are.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[repr(transparent)]
 pub struct CharacterSetId(u32);
+
+crate::impl_u32_slice_hash!(CharacterSetId);
 
 impl CharacterSetId {
     /// The empty set, which every pool has.
@@ -77,6 +80,8 @@ pub struct CharacterSetPool {
 #[repr(transparent)]
 pub struct NfaStateId(u32);
 
+crate::impl_u32_slice_hash!(NfaStateId);
+
 impl NfaStateId {
     #[must_use]
     pub const fn index(self) -> usize {
@@ -92,17 +97,6 @@ impl NfaStateId {
     const fn as_u32s(ids: &[Self]) -> &[u32] {
         // SAFETY: `NfaStateId` is a transparent `u32`.
         unsafe { &*(std::ptr::from_ref(ids) as *const [u32]) }
-    }
-}
-
-impl Hash for NfaStateId {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        self.0.hash(state);
-    }
-
-    // Hash a slice of ids in one block, like `[u32]` does, instead of id by id.
-    fn hash_slice<H: Hasher>(data: &[Self], state: &mut H) {
-        u32::hash_slice(Self::as_u32s(data), state);
     }
 }
 

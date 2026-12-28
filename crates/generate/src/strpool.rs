@@ -4,8 +4,11 @@ use hashbrown::{HashTable, hash_table::Entry};
 use rustc_hash::FxBuildHasher;
 
 /// Interned string id, a 1-based index into the pool's string table
-#[derive(Clone, Copy, PartialEq, PartialOrd, Ord, Hash, Debug, Eq)]
+#[derive(Clone, Copy, PartialEq, PartialOrd, Ord, Debug, Eq)]
+#[repr(transparent)]
 pub struct StrId(NonZeroU32);
+
+crate::impl_u32_slice_hash!(StrId);
 
 impl StrId {
     /// Dense 0-based index (ids are 1-based).

@@ -408,8 +408,11 @@ pub struct ParseItem<'a> {
 
 /// Interned lookahead set. Index into [`LookaheadSetPool`]. Ids are canonical,
 /// so id equality is equivalent to underlying [`TokenSet`] equality.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[repr(transparent)]
 pub struct LookaheadSetId(TokenSetId);
+
+crate::impl_u32_slice_hash!(LookaheadSetId);
 
 impl Default for LookaheadSetId {
     fn default() -> Self {

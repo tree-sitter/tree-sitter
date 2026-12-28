@@ -115,8 +115,11 @@ impl SymbolIndexer {
 }
 
 /// The id of a set in [`TokenSets`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[repr(transparent)]
 pub struct TokenSetId(u32);
+
+crate::impl_u32_slice_hash!(TokenSetId);
 
 impl TokenSetId {
     pub(crate) const ZERO: Self = Self(0);

@@ -14,6 +14,59 @@ use semver::Version;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+/// Marker for types with the exact layout of an initialized `u32` (4 bytes,
+/// 4-byte aligned, no padding, no interior mutability).
+///
+/// # Safety
+/// Every bit pattern of an implementing type must be 4 initialized bytes with
+/// size 4, alignment 4, and no interior mutability.
+pub(crate) unsafe trait U32Word: Copy {}
+// SAFETY: `u32` is 4 initialized bytes with alignment 4 and no interior mutability.
+unsafe impl U32Word for u32 {}
+// SAFETY: `NonZeroU32` is `#[repr(transparent)]` over `u32`.
+unsafe impl U32Word for std::num::NonZeroU32 {}
+
+/// Implements [`std::hash::Hash`] for a single-field 32-bit newtype so hashing a
+/// slice (`&[T]` / `Vec<T>`) hashes the backing `u32` words in bulk via
+/// `u32::hash_slice` instead of hashing element by element.
+macro_rules! impl_u32_slice_hash {
+    ($ty:ty) => {
+        const _: () = assert!(::std::mem::size_of::<$ty>() == ::std::mem::size_of::<u32>());
+        const _: () = assert!(::std::mem::align_of::<$ty>() == ::std::mem::align_of::<u32>());
+        const _: () = assert!(::std::mem::offset_of!($ty, 0) == 0);
+
+        // SAFETY: The `const` assertions above and `let Self(inner) = *self` +
+        // `assert_u32_word(&inner)` below prove at compile time that `$ty` is a
+        // single-field wrapper around a `U32Word` at offset 0 with size 4 and
+        // alignment 4, leaving no padding bytes or interior mutability.
+        unsafe impl crate::U32Word for $ty {}
+
+        impl ::std::hash::Hash for $ty {
+            #[inline]
+            fn hash<H: ::std::hash::Hasher>(&self, state: &mut H) {
+                #[inline]
+                const fn assert_u32_word<T: crate::U32Word>(_: &T) {}
+                let Self(inner) = *self;
+                assert_u32_word(&inner);
+                inner.hash(state);
+            }
+
+            #[inline]
+            fn hash_slice<H: ::std::hash::Hasher>(data: &[Self], state: &mut H) {
+                // SAFETY: Verified above that every element of `data` is a single
+                // `U32Word` at offset 0 with `size_of == 4` and `align_of == 4`,
+                // so `data` has the exact layout and alignment of `&[u32]`.
+                let words = unsafe {
+                    ::std::slice::from_raw_parts(data.as_ptr().cast::<u32>(), data.len())
+                };
+                u32::hash_slice(words, state);
+            }
+        }
+    };
+}
+
+pub(crate) use impl_u32_slice_hash;
+
 mod bitvec;
 mod build_tables;
 mod grammars;

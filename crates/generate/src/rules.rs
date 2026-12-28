@@ -67,11 +67,11 @@ pub struct MetadataParams {
 macro_rules! symbol_index {
     ($($name:ident => $kind:ident),+ $(,)?) => {
         $(
-            #[derive(
-                Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize,
-            )]
+            #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
             #[repr(transparent)]
             pub struct $name(u32);
+
+            crate::impl_u32_slice_hash!($name);
 
             impl From<$name> for u32 {
                 fn from(value: $name) -> Self {
@@ -119,8 +119,11 @@ symbol_index!(
 /// The kind (plus one, so no symbol is 0) is packed into the top bits of a `u32`,
 /// and the index into the rest. This allows symbols to be ordered by kind then
 /// index.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[repr(transparent)]
 pub struct Symbol(NonZeroU32);
+
+crate::impl_u32_slice_hash!(Symbol);
 
 /// How far [`Symbol`]'s kind is shifted up.
 const SYMBOL_KIND_SHIFT: u32 = 29;
