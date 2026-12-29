@@ -100,6 +100,8 @@ pub struct GrammarJSON {
     #[serde(default)]
     externals: Vec<RuleJSON>,
     #[serde(default)]
+    mergeable_externals: Vec<RuleJSON>,
+    #[serde(default)]
     extras: Vec<RuleJSON>,
     #[serde(default)]
     inline: Vec<String>,
@@ -129,6 +131,8 @@ pub enum ParseGrammarError {
     UnexpectedRuleInExtra(Box<str>),
     #[error("Grammar Error: Unexpected rule `{0}` in `token()` call in `externals`")]
     UnexpectedRuleInExternal(Box<str>),
+    #[error("Unexpected rule `{0}` in `token()` call in `mergeable_externals`")]
+    UnexpectedRuleInMergeableExternal(Box<str>),
     #[error(
         "Grammar Error: Unexpected rule `{symbol}` in `token()` call in reserved word set `{reserved_word_set}`"
     )]
@@ -209,6 +213,8 @@ impl InputGrammar {
                 .retain(|&r| !pool.rule_is_referenced(r, name, true));
             self.external_roots
                 .retain(|&r| !pool.rule_is_referenced(r, name, true));
+            self.mergeable_external_roots
+                .retain(|&r| !pool.rule_is_referenced(r, name, true));
             self.precedence_orderings.retain(|o| {
                 !o.iter()
                     .any(|e| matches!(e, PrecedenceEntry::Symbol(s) if *s == name))
@@ -256,6 +262,15 @@ pub(crate) fn parse_grammar(
         .map(|e| {
             pool.parse_rule(e, false, None, diagnostics)
                 .map_err(ParseGrammarError::UnexpectedRuleInExternal)
+        })
+        .collect::<ParseGrammarResult<Vec<_>>>()?;
+
+    let mergeable_external_roots = grammar_json
+        .mergeable_externals
+        .into_iter()
+        .map(|e| {
+            pool.parse_rule(e, false, None, diagnostics)
+                .map_err(ParseGrammarError::UnexpectedRuleInMergeableExternal)
         })
         .collect::<ParseGrammarResult<Vec<_>>>()?;
 
@@ -329,6 +344,7 @@ pub(crate) fn parse_grammar(
         name,
         variables,
         external_roots,
+        mergeable_external_roots,
         extra_roots,
         reserved_sets,
         supertype_names,

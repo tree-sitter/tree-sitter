@@ -260,6 +260,11 @@ pub fn build_tables(
         str_pool,
     );
     populate_used_symbols(&mut parse_table, syntax_grammar, lexical_grammar);
+    let check_all_externals_valid = optimizations
+        .contains(OptLevel::MergeStates | OptLevel::MergeExternals)
+        && syntax_grammar.external_tokens.len() >= 2
+        && syntax_grammar.external_tokens.iter().any(|e| e.mergeable)
+        && !any_non_error_state_has_all_externals(&parse_table, syntax_grammar);
     minimize_parse_table(
         &mut parse_table,
         syntax_grammar,
@@ -280,6 +285,21 @@ pub fn build_tables(
         str_pool,
     );
     populate_external_lex_states(&mut parse_table, syntax_grammar);
+    if check_all_externals_valid {
+        let external_count = syntax_grammar.external_tokens.len();
+        if let Some(all_id) = parse_table
+            .external_lex_states
+            .iter()
+            .position(|tokens| tokens.externals().count() == external_count)
+            && parse_table
+                .states
+                .iter()
+                .skip(1)
+                .any(|s| s.external_lex_state_id == all_id as u32)
+        {
+            diagnostics.push(Diagnostic::AllExternalsValidAfterMerge);
+        }
+    }
     mark_fragile_tokens(
         &mut parse_table,
         &token_conflict_map,
@@ -545,6 +565,81 @@ fn populate_external_lex_states(parse_table: &mut ParseTable, syntax_grammar: &S
         state_id_by_list[list_index] = NonMaxU32::new(id);
         state.external_lex_state_id = id;
     }
+}
+
+/// Checks whether any non-error parse state already has every external token valid.
+///
+/// Used as a baseline before [`minimize_parse_table`] so
+/// [`Diagnostic::AllExternalsValidAfterMerge`] only fires when merging `mergeable_externals`
+/// *creates* a non-error state with all external tokens valid simultaneously (which can confuse
+/// scanners that detect error recovery by checking whether all `valid_symbols` are `true`).
+///
+/// Only called when `mergeable_externals` is non-empty and `external_tokens.len() >= 2`.
+/// - Fast path: if no external has a `corresponding_internal_token`, `terminal_entries` keys are
+///   sorted with `Symbol::External(0..external_count)` first, so a single O(1) check on
+///   `keys[external_count - 1]` suffices per state.
+/// - General path: skips states with fewer than `external_count` terminal entries and deduplicates
+///   by `SymbolListId` before counting distinct external tokens.
+fn any_non_error_state_has_all_externals(
+    parse_table: &ParseTable,
+    syntax_grammar: &SyntaxGrammar,
+) -> bool {
+    let external_count = syntax_grammar.external_tokens.len();
+    let mut external_by_internal: Vec<Option<usize>> = Vec::new();
+    for (i, external_token) in syntax_grammar.external_tokens.iter().enumerate() {
+        if let Some(SymbolView::Terminal(index)) = external_token
+            .corresponding_internal_token
+            .map(Symbol::view)
+        {
+            let idx = usize::from(index);
+            if idx >= external_by_internal.len() {
+                external_by_internal.resize(idx + 1, None);
+            }
+            external_by_internal[idx] = Some(i);
+        }
+    }
+
+    if external_by_internal.is_empty() {
+        let last_external = Symbol::external(external_count - 1);
+        return parse_table.states.iter().skip(1).any(|state| {
+            let keys = state.terminal_entries.keys(&parse_table.symbol_lists);
+            keys.len() >= external_count && keys[external_count - 1] == last_external
+        });
+    }
+
+    let mut checked_lists = BitVec::with_capacity(parse_table.symbol_lists.len());
+    let mut seen_externals = BitVec::with_capacity(external_count);
+    for state in parse_table.states.iter().skip(1) {
+        if state.terminal_entries.len() < external_count {
+            continue;
+        }
+        let list_index = state.terminal_entries.symbols().index();
+        if !checked_lists.insert(list_index) {
+            continue;
+        }
+        seen_externals.unset_all();
+        let mut count = 0;
+        for token in state.terminal_entries.keys(&parse_table.symbol_lists) {
+            let ext_idx = match token.view() {
+                SymbolView::External(index) => Some(usize::from(index)),
+                SymbolView::Terminal(index) => external_by_internal
+                    .get(usize::from(index))
+                    .copied()
+                    .flatten(),
+                SymbolView::End | SymbolView::EndOfNonTerminalExtra => None,
+                SymbolView::NonTerminal(_) => unreachable!(),
+            };
+            if let Some(i) = ext_idx
+                && seen_externals.insert(i)
+            {
+                count += 1;
+            }
+        }
+        if count == external_count {
+            return true;
+        }
+    }
+    false
 }
 
 fn identify_keywords(

@@ -38,6 +38,7 @@ pub struct InputGrammar {
     pub name: StrId,
     pub variables: Vec<Variable>,
     pub external_roots: Vec<RuleId>,
+    pub mergeable_external_roots: Vec<RuleId>,
     pub extra_roots: Vec<RuleId>,
     pub reserved_sets: Vec<ReservedWordContext>,
     pub supertype_names: Vec<StrId>,
@@ -299,6 +300,7 @@ pub struct ExternalToken {
     pub name: StrId,
     pub kind: VariableType,
     pub corresponding_internal_token: Option<Symbol>,
+    pub mergeable: bool,
 }
 
 #[derive(Debug, Default)]

@@ -1,0 +1,19 @@
+=======================
+branch a with slash
+=======================
+
+a x /
+
+---
+
+(source_file (item))
+
+=======================
+branch b with regex
+=======================
+
+b x /foo/
+
+---
+
+(source_file (item) (regex))

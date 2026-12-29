@@ -31,7 +31,7 @@ use self::{
     intern_symbols::intern_symbols, process_inlines::process_inlines,
 };
 use super::{
-    Diagnostic,
+    Diagnostic, RedundantMergeableExternalReason,
     grammars::{InlinedProductionMap, LexicalGrammar, SyntaxGrammar},
     rules::{AliasMap, Precedence, Rule, RuleId},
     strpool::StrId,
@@ -40,7 +40,7 @@ use crate::{
     bitvec::BitVec,
     grammars::{InputGrammar, PrecedenceEntry, VariableType},
     nfa::NfaStateId,
-    rules::{Symbol, SymbolView},
+    rules::{Symbol, SymbolView, TokenSet},
     strpool::StrPool,
 };
 
@@ -174,7 +174,7 @@ pub fn prepare_grammar(
     validate_precedences(&g)?;
 
     let interned_meta = intern_symbols(&mut g, diagnostics)?;
-    let pending_tokens = extract_tokens(&mut g, &interned_meta)?;
+    let pending_tokens = extract_tokens(&mut g, &interned_meta, diagnostics)?;
     let (mut ext_meta, lexical_grammar) = pending_tokens.expand_and_commit(diagnostics)?;
     expand_repeats(&mut g, &mut ext_meta, &lexical_grammar)?;
 
@@ -184,6 +184,7 @@ pub fn prepare_grammar(
 
     let default_aliases = extract_default_aliases(&mut syntax_grammar, &lexical_grammar.variables);
     let inlines = process_inlines(&mut syntax_grammar, &lexical_grammar.variables, &str_pool)?;
+    validate_mergeable_externals(&syntax_grammar, &str_pool, diagnostics);
 
     Ok(PreparedGrammar {
         syntax_grammar,
@@ -346,6 +347,54 @@ fn validate_extras(
         }
     }
     Ok(())
+}
+
+/// Validate entries in `mergeable_externals`, emitting diagnostics for entries where:
+/// - token already in `extras`, which are valid in every mergeable state anyway
+/// - tokens unused in the grammar, which are only valid in the error state
+fn validate_mergeable_externals(
+    grammar: &SyntaxGrammar,
+    str_pool: &StrPool,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    if !grammar.external_tokens.iter().any(|e| e.mergeable) {
+        return;
+    }
+
+    let mut used = TokenSet::new();
+    if let Some(word) = grammar.word_token {
+        used.insert(word);
+    }
+    for step in &grammar.steps {
+        let sym = step.symbol();
+        if sym.non_terminal_index().is_none() {
+            used.insert(sym);
+        }
+    }
+    for set in &grammar.reserved_word_sets {
+        used.insert_all(set);
+    }
+
+    for (i, external) in grammar.external_tokens.iter().enumerate() {
+        if !external.mergeable {
+            continue;
+        }
+        let symbol = external
+            .corresponding_internal_token
+            .unwrap_or_else(|| Symbol::external(i));
+        let reason = if grammar.extra_symbols.contains(&symbol) {
+            RedundantMergeableExternalReason::Extra
+        } else if !used.contains(symbol) {
+            RedundantMergeableExternalReason::Unused
+        } else {
+            continue;
+        };
+        diagnostics.push(Diagnostic::RedundantMergeableExternal {
+            name: str_pool.resolve(external.name).into(),
+            reason,
+            source: None,
+        });
+    }
 }
 
 /// Which tokens and rules can match the empty string, checked as the extras reach them

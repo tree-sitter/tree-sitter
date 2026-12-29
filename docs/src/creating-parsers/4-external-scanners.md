@@ -293,6 +293,56 @@ bool tree_sitter_my_language_external_scanner_scan(
 
 ```
 
+## Merging External Tokens
+
+By default, Tree-sitter never merges two parse states that differ on which external tokens are valid. This guarantees that
+`valid_symbols[TOKEN]` is exact, but grammars with many external tokens can end up with significantly higher state counts
+and larger parsers.
+
+If you know your scanner does not rely on `valid_symbols[TOKEN]` being `false` to avoid matching `TOKEN` in the wrong
+place, you can list `TOKEN` in `mergeable_externals` in your `grammar.js`:
+
+```js
+grammar({
+  name: "my_language",
+
+  externals: $ => [$.raw_string, $.automatic_semicolon, "(", ")"],
+  mergeable_externals: $ => [$.raw_string, "(", ")"],
+
+  // ...
+});
+```
+
+Listing a token in mergeable_externals allows Tree-sitter to set `valid_symbols[TOKEN] = true` even in positions where
+the grammar does not expect `TOKEN`, including positions where your scanner would not otherwise be called. Tree-sitter
+cannot check your scanner code for correctness, so use this rule of thumb:
+
+> [!IMPORTANT]
+> Only include TOKEN in mergeable_externals if your scan function would still return the exact same tokens even if
+> `valid_symbols[TOKEN]` were true everywhere in the file.
+
+Usually safe to include:
+
+- Unambiguous syntax: tokens whose text cannot be mistaken for another token (e.g. `#=...=#` block comments,
+`r#"..."#` raw strings, or scanner-handled keywords).
+- Scanner-state-guarded tokens: tokens your scanner only emits when its own internal state allows them (e.g. string
+interpolation content or closing delimiters guarded by a delimiter stack).
+- Bookkeeping literals: string or pattern tokens (like `"("` or `")"`) listed in externals only so the scanner can
+track nesting, provided the scanner matches the exact same text as the literal rule. Tree-sitter still checks lexical
+conflicts between those literals and other internal tokens automatically.
+
+Do NOT include:
+
+- Context-sensitive or zero-width tokens that rely on valid_symbols to decide whether to match (e.g. automatic
+semicolons, indentation/dedentation tokens, or `/` distinguishing regex literals from division).
+- Context flags: tokens whose valid_symbols entry is read to change how other tokens are scanned (e.g.
+`if (valid_symbols[FOO])` or `if (!valid_symbols[FOO])` affecting a different token).
+- Error-recovery probes: never detect error recovery by checking whether a `mergeable_externals` token is valid
+alongside other real tokens. Instead, add a dedicated unused error-sentinel token to `externals`.
+
+You can pass `--no-merge-externals` to tree-sitter generate to disable external-token merging while keeping normal state
+merging enabled.
+
 ## Other External Scanner Details
 
 External scanners have priority over Tree-sitter's normal lexing process. When a token listed in the externals array is

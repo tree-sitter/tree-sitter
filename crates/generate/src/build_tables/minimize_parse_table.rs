@@ -46,6 +46,7 @@ pub fn minimize_parse_table(
             .reserved_word_sets
             .iter()
             .any(|set| !set.is_empty()),
+        merge_externals: optimizations.contains(OptLevel::MergeExternals),
         simple_aliases,
         str_pool,
     };
@@ -59,10 +60,11 @@ pub fn minimize_parse_table(
 /// The tokens that can be added to each state, as bitsets by [`SymbolIndexer::index`].
 ///
 /// A token can be added to a state unless:
-/// - it's an [external token](SymbolView::External), which changes what the external scanner is
-///   told is valid, or [`Symbol::EndOfNonTerminalExtra`], which stops the state from lexing.
-/// - it's [both internal and external][internal-external]: having it tells the external scanner
-///   that its external twin is valid.
+/// - it's a non-mergeable [external token](SymbolView::External), which changes what the external
+///   scanner is told is valid, or [`Symbol::EndOfNonTerminalExtra`], which stops the state from
+///   lexing.
+/// - it's [both internal and external][internal-external] (unless its external twin is opted into
+///   `mergeable_externals`): having it tells the external scanner that its external twin is valid.
 /// - it conflicts lexically with one of the state's [terminals](SymbolView::Terminal). A
 ///   [keyword](Minimizer::keywords) doesn't conflict with the [word
 ///   token](SyntaxGrammar::word_token), nor the word token with a keyword. [`Symbol::End`] is
@@ -125,15 +127,17 @@ impl TakeableTokens {
         let external_count = minimizer.syntax_grammar.external_tokens.len();
         debug_assert_eq!(indexer.index(Symbol::End), external_count);
         let mut unconditional = BitVec::new();
-        unconditional.resize(external_count, true);
         unconditional.resize(token_count, false);
         unconditional.set(indexer.index(Symbol::EndOfNonTerminalExtra), true);
-        for external in &minimizer.syntax_grammar.external_tokens {
-            if let Some(internal) = external
-                .corresponding_internal_token
-                .filter(|token| token.terminal_index().is_some())
-            {
-                unconditional.set(indexer.index(internal), true);
+        for (i, external) in minimizer.syntax_grammar.external_tokens.iter().enumerate() {
+            if !(minimizer.merge_externals && external.mergeable) {
+                unconditional.set(i, true);
+                if let Some(internal) = external
+                    .corresponding_internal_token
+                    .filter(|token| token.terminal_index().is_some())
+                {
+                    unconditional.set(indexer.index(internal), true);
+                }
             }
         }
 
@@ -1033,6 +1037,7 @@ struct Minimizer<'a> {
     token_conflict_map: &'a TokenConflictMap,
     keywords: &'a TokenSet,
     has_reserved_words: bool,
+    merge_externals: bool,
     simple_aliases: &'a AliasMap,
     str_pool: &'a StrPool,
 }

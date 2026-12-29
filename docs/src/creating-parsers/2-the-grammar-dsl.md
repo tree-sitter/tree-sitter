@@ -129,6 +129,13 @@ pick the subtree whose corresponding rule has the highest total *dynamic precede
 [*external scanner*][external-scanners]. External scanners allow you to write custom C code which runs during the lexing
 process to handle lexical rules (e.g. Python's indentation tokens) that cannot be described by regular expressions.
 
+- **`mergeable_externals`** — an optional array of tokens from `externals` that Tree-sitter is allowed to merge across
+parse states to reduce state counts and generated parser size. By default, Tree-sitter keeps parse states separate whenever
+they differ on which external tokens are valid so that `valid_symbols` in your scanner is exact. Adding a token here relaxes
+that guarantee so `valid_symbols[token]` may be `true` even where the grammar does not expect it. **Tree-sitter cannot verify
+that your scanner upholds this.** Only include tokens whose scanning logic would still behave identically if `valid_symbols[token]`
+were `true` anywhere in the file. See [merging external tokens][mergeable-externals] for what is and isn't safe.
+
 - **`precedences`** — an array of arrays of strings, where each array of strings defines named precedence levels in descending
 order. These names can be used in the `prec` functions to define precedence relative only to other names in the array, rather
 than globally. Can only be used with parse precedence, not lexical precedence.
@@ -158,6 +165,7 @@ corresponds to an empty array, signifying *no* keywords are reserved.
 [keyword-extraction]: ./3-writing-the-grammar.md#keyword-extraction
 [lexical vs parse]: ./3-writing-the-grammar.md#lexical-precedence-vs-parse-precedence
 [lr-conflict]: https://en.wikipedia.org/wiki/LR_parser#Conflicts_in_the_constructed_tables
+[mergeable-externals]: ./4-external-scanners.md#merging-external-tokens
 [named-vs-anonymous-nodes]: ../using-parsers/2-basic-parsing.md#named-vs-anonymous-nodes
 [rust regex]: https://docs.rs/regex/1.1.8/regex/#grouping-and-flags
 [static-node-types]: ../using-parsers/6-static-node-types.md

@@ -79,6 +79,15 @@
       }
     },
 
+    "mergeable_externals": {
+      "description": "A subset of tokens from `externals` that Tree-sitter may merge across parse states to reduce parser size.",
+      "type": "array",
+      "uniqueItems": true,
+      "items": {
+        "$ref": "#/definitions/rule"
+      }
+    },
+
     "inline": {
       "type": "array",
       "uniqueItems": true,

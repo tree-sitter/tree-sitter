@@ -152,10 +152,13 @@ struct Generate {
     /// to use the native `QuickJS` runtime
     pub js_runtime: Option<String>,
 
-    /// Disable optimizations when generating the parser. Currently, this only affects
-    /// the merging of compatible parse states.
+    /// Disable optimizations when generating the parser (merging compatible parse
+    /// states and merging across `mergeable_externals`).
     #[arg(long)]
     pub disable_optimizations: bool,
+    /// Disable merging parse states across tokens listed in `mergeable_externals`.
+    #[arg(long)]
+    pub no_merge_externals: bool,
 }
 
 #[derive(Args)]
@@ -933,6 +936,15 @@ impl Generate {
                         version.parse().expect("invalid abi version flag")
                     }
                 });
+        let optimizations = if self.disable_optimizations {
+            OptLevel::empty()
+        } else {
+            let mut opts = OptLevel::default();
+            if self.no_merge_externals {
+                opts.remove(OptLevel::MergeExternals);
+            }
+            opts
+        };
 
         let mut diagnostics = Vec::new();
         let result = tree_sitter_generate::generate_parser_in_directory(
@@ -943,11 +955,7 @@ impl Generate {
             self.report_states_for_rule.as_deref(),
             self.js_runtime.as_deref(),
             !self.no_parser,
-            if self.disable_optimizations {
-                OptLevel::empty()
-            } else {
-                OptLevel::default()
-            },
+            optimizations,
             &mut diagnostics,
         );
         if self.json_summary {

@@ -448,12 +448,13 @@ bitflags! {
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
     pub struct OptLevel: u32 {
         const MergeStates = 1 << 0;
+        const MergeExternals = 1 << 1;
     }
 }
 
 impl Default for OptLevel {
     fn default() -> Self {
-        Self::MergeStates
+        Self::MergeStates | Self::MergeExternals
     }
 }
 
@@ -490,6 +491,13 @@ pub enum Diagnostic {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         source: Option<SourceSnippet>,
     },
+    RedundantMergeableExternal {
+        name: Box<str>,
+        reason: RedundantMergeableExternalReason,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source: Option<SourceSnippet>,
+    },
+    AllExternalsValidAfterMerge,
 }
 
 impl Diagnostic {
@@ -501,8 +509,9 @@ impl Diagnostic {
             | Self::UnarySeq { source, .. }
             | Self::UnsupportedRegexFlag { source, .. }
             | Self::SupertypeInlined { source, .. }
-            | Self::NullCharacter { source, .. } => source.as_ref(),
-            Self::UnnecessaryConflicts(_) => None,
+            | Self::NullCharacter { source, .. }
+            | Self::RedundantMergeableExternal { source, .. } => source.as_ref(),
+            Self::UnnecessaryConflicts(_) | Self::AllExternalsValidAfterMerge => None,
         }
     }
 
@@ -513,8 +522,9 @@ impl Diagnostic {
             | Self::UnarySeq { source, .. }
             | Self::UnsupportedRegexFlag { source, .. }
             | Self::SupertypeInlined { source, .. }
-            | Self::NullCharacter { source, .. } => Some(source),
-            Self::UnnecessaryConflicts(_) => None,
+            | Self::NullCharacter { source, .. }
+            | Self::RedundantMergeableExternal { source, .. } => Some(source),
+            Self::UnnecessaryConflicts(_) | Self::AllExternalsValidAfterMerge => None,
         }
     }
 
@@ -588,6 +598,27 @@ impl Diagnostic {
                      it will only match a null byte.\nTo match end of input, use the `eof()` builtin."
                 )?;
             }
+            Self::RedundantMergeableExternal { name, reason, .. } => {
+                type R = RedundantMergeableExternalReason;
+                let detail = match reason {
+                    R::Duplicate => "listed more than once in `mergeable_externals`",
+                    R::Extra => "in `extras`, so it is already valid in every parse state",
+                    R::Unused => "unused in the grammar, so it is only valid in the error state",
+                };
+                write!(
+                    f,
+                    "external token `{name}` in `mergeable_externals` is {detail}. This entry has no effect."
+                )?;
+            }
+            Self::AllExternalsValidAfterMerge => {
+                write!(
+                    f,
+                    "merging external tokens caused a non-error parse state to mark all external \
+                    tokens as valid simultaneously. if the scanner detects error recovery by \
+                    checking whether all `valid_symbols` are true, add a dedicated unused \
+                    error-sentinel token to `externals`."
+                )?;
+            }
         }
         Ok(())
     }
@@ -598,6 +629,15 @@ impl Diagnostic {
 pub enum NullCharacterSource {
     String(Box<str>),
     Pattern(Box<str>),
+}
+
+/// Why an entry in `mergeable_externals` has no effect in a
+/// [`Diagnostic::RedundantMergeableExternal`].
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub enum RedundantMergeableExternalReason {
+    Duplicate,
+    Extra,
+    Unused,
 }
 
 /// Where the string or pattern in a [`Diagnostic::NullCharacter`] is, if it isn't a token on its

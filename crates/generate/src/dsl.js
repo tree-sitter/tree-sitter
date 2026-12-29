@@ -116,6 +116,7 @@ function collectSources(grammarObj) {
     rules,
     extras: (grammarObj.extras || []).map(visitRule),
     externals: (grammarObj.externals || []).map(visitRule),
+    mergeable_externals: (grammarObj.mergeable_externals || []).map(visitRule),
     reserved,
     precedences: (grammarObj.precedences || []).map(list =>
       Array.isArray(list) ? list.map(visitRule) : []
@@ -393,6 +394,7 @@ function grammar(baseGrammar, options) {
       extras: [normalize(/\s/, null)],
       conflicts: [],
       externals: [],
+      mergeable_externals: [],
       inline: [],
       supertypes: [],
       precedences: [],
@@ -435,6 +437,28 @@ function grammar(baseGrammar, options) {
   }
 
   const ruleBuilder = RuleBuilder(ruleMap);
+
+  let mergeable_externals = baseGrammar.mergeable_externals || [];
+  if (options.mergeable_externals) {
+    if (typeof options.mergeable_externals !== "function") {
+      throw new Error("Grammar's 'mergeable_externals' property must be a function.");
+    }
+
+    const mergeableExternalRules = options.mergeable_externals.call(
+      ruleBuilder,
+      ruleBuilder,
+      mergeable_externals
+    );
+
+    if (!Array.isArray(mergeableExternalRules)) {
+      throw new Error(
+        "Grammar's 'mergeable_externals' property must return an array of rules."
+      );
+    }
+
+    const fallback = findFunctionSource(options.mergeable_externals);
+    mergeable_externals = mergeableExternalRules.map(rule => normalize(rule, fallback));
+  }
 
   const name = options.name;
   if (typeof name !== "string") {
@@ -667,6 +691,7 @@ function grammar(baseGrammar, options) {
     conflicts,
     precedences,
     externals,
+    mergeable_externals,
     inline,
     supertypes,
     reserved,
