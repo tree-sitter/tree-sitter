@@ -3312,3 +3312,31 @@ fn test_parsing_after_balancing_tree_that_depends_on_column() {
         fresh.root_node().to_sexp()
     );
 }
+
+#[test]
+fn test_ambiguous_stack_merge_deep() {
+    let language = get_test_fixture_language("ambiguous_stack_merge");
+
+    let parallel_input = format!("p ; {}z", "x x x ".repeat(4_000));
+    let diamond_input = format!("p : {}z", "x x x ".repeat(4_000));
+
+    let handle = std::thread::Builder::new()
+        .stack_size(512 * 1024)
+        .spawn(move || {
+            let mut parser = Parser::new();
+            parser.set_language(&language).unwrap();
+
+            let tree = parser.parse(&parallel_input, None).unwrap();
+            let root = tree.root_node();
+            assert!(!root.has_error());
+            assert_eq!(root.named_child_count(), 1 + 4_000);
+
+            let tree = parser.parse(&diamond_input, None).unwrap();
+            let root = tree.root_node();
+            assert!(!root.has_error());
+            assert_eq!(root.named_child_count(), 1 + 2 * 4_000);
+        })
+        .unwrap();
+
+    handle.join().unwrap();
+}

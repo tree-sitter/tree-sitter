@@ -1,0 +1,75 @@
+==========================================
+Merging versions with many ambiguous items
+==========================================
+
+p ;
+x x x x x x x x x x x x
+x x x x x x x x x x x x
+x x x x x x x x x x x x
+x x x x x x x x x x x x
+x x x x x x x x x x x x
+x x x x x x x x x x x x
+x x x x x x x x x x x x
+x x x x x x x x x x x x
+x x x x x x x x x x x x
+x x x x x x x x x x x x
+z
+
+---
+
+(source_file
+  (context_a)
+  (item) (item) (item) (item)
+  (item) (item) (item) (item)
+  (item) (item) (item) (item)
+  (item) (item) (item) (item)
+  (item) (item) (item) (item)
+  (item) (item) (item) (item)
+  (item) (item) (item) (item)
+  (item) (item) (item) (item)
+  (item) (item) (item) (item)
+  (item) (item) (item) (item))
+
+=================================================
+Merging versions with a chain of diamond branches
+=================================================
+
+p :
+x x x x x x x x x x x x
+x x x x x x x x x x x x
+x x x x x x x x x x x x
+x x x x x x x x x x x x
+x x x x x x x x x x x x
+x x x x x x x x x x x x
+x x x x x x x x x x x x
+x x x x x x x x x x x x
+x x x x x x x x x x x x
+x x x x x x x x x x x x
+z
+
+---
+
+(source_file
+  (context_a)
+  (branch_1) (tail_1) (branch_1) (tail_1) (branch_1) (tail_1) (branch_1) (tail_1)
+  (branch_1) (tail_1) (branch_1) (tail_1) (branch_1) (tail_1) (branch_1) (tail_1)
+  (branch_1) (tail_1) (branch_1) (tail_1) (branch_1) (tail_1) (branch_1) (tail_1)
+  (branch_1) (tail_1) (branch_1) (tail_1) (branch_1) (tail_1) (branch_1) (tail_1)
+  (branch_1) (tail_1) (branch_1) (tail_1) (branch_1) (tail_1) (branch_1) (tail_1)
+  (branch_1) (tail_1) (branch_1) (tail_1) (branch_1) (tail_1) (branch_1) (tail_1)
+  (branch_1) (tail_1) (branch_1) (tail_1) (branch_1) (tail_1) (branch_1) (tail_1)
+  (branch_1) (tail_1) (branch_1) (tail_1) (branch_1) (tail_1) (branch_1) (tail_1)
+  (branch_1) (tail_1) (branch_1) (tail_1) (branch_1) (tail_1) (branch_1) (tail_1)
+  (branch_1) (tail_1) (branch_1) (tail_1) (branch_1) (tail_1) (branch_1) (tail_1))
+
+=============================================
+Merging versions across many zero-width links
+=============================================
+
+p , z
+
+---
+
+(source_file
+  (context_a)
+  (zw) (zw) (zw) (zw) (zw) (zw_end))
