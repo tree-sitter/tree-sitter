@@ -52,9 +52,7 @@ static void ts_lexer__set_column_data(Lexer *self, uint32_t val) {
  * @param self The lexer state.
  */
 static void ts_lexer__increment_column_data(Lexer *self) {
-  if (self->column_data.valid) {
-    self->column_data.value++;
-  }
+  self->column_data.value += self->column_data.valid;
 }
 
 /**
@@ -83,17 +81,23 @@ static void ts_lexer__clear_chunk(Lexer *self) {
   self->fast_advance_limit = 0;
 }
 
-// The end of the bytes `ts_lexer__advance` can read straight from the chunk: the end of the chunk
-// or of the current included range, whichever comes first.
+// The exclusive upper bound on `current_position.bytes` from which the fast advance path can
+// advance past the current character and read the next one straight from the chunk, or 0 when the
+// chunk is absent or the encoding has no fast path.
 static void ts_lexer__update_fast_advance_limit(Lexer *self) {
+  uint32_t margin =
+    self->input.encoding == TSInputEncodingUTF8 ? 1 :
+    (self->input.encoding == TSInputEncodingUTF16LE ||
+     self->input.encoding == TSInputEncodingUTF16BE) ? 3 : 0;
   if (
+    margin &&
     self->chunk &&
-    self->input.encoding == TSInputEncodingUTF8 &&
     self->current_included_range_index < self->included_range_count
   ) {
     uint32_t range_end = self->included_ranges[self->current_included_range_index].end_byte;
     uint32_t chunk_end = self->chunk_start + self->chunk_size;
-    self->fast_advance_limit = range_end < chunk_end ? range_end : chunk_end;
+    uint32_t limit = range_end < chunk_end ? range_end : chunk_end;
+    self->fast_advance_limit = limit > margin ? limit - margin : 0;
   } else {
     self->fast_advance_limit = 0;
   }
@@ -135,6 +139,22 @@ static void ts_lexer__get_lookahead(Lexer *self) {
     self->data.lookahead = chunk[0];
     self->lookahead_size = 1;
     return;
+  }
+
+  if (size >= 2 && (
+    self->input.encoding == TSInputEncodingUTF16LE ||
+    self->input.encoding == TSInputEncodingUTF16BE
+  )) {
+    uint16_t code_unit;
+    memcpy(&code_unit, chunk, sizeof(code_unit));
+    code_unit = self->input.encoding == TSInputEncodingUTF16LE
+      ? le16toh(code_unit)
+      : be16toh(code_unit);
+    if (!U16_IS_LEAD(code_unit)) {
+      self->data.lookahead = code_unit;
+      self->lookahead_size = 2;
+      return;
+    }
   }
 
   TSDecodeFunction decode =
@@ -190,6 +210,7 @@ static void ts_lexer_goto(Lexer *self, Length position) {
         .bytes = included_range->start_byte,
       };
     }
+    bool range_changed = self->current_included_range_index != index;
     self->current_included_range_index = index;
     // If the current position is outside of the current chunk of text,
     // then clear out the current chunk of text.
@@ -198,6 +219,8 @@ static void ts_lexer_goto(Lexer *self, Length position) {
       self->current_position.bytes >= self->chunk_start + self->chunk_size
     )) {
       ts_lexer__clear_chunk(self);
+    } else if (range_changed) {
+      ts_lexer__update_fast_advance_limit(self);
     }
 
     self->lookahead_size = 0;
@@ -217,7 +240,6 @@ static void ts_lexer_goto(Lexer *self, Length position) {
     self->lookahead_size = 1;
     self->data.lookahead = '\0';
   }
-  ts_lexer__update_fast_advance_limit(self);
 }
 
 /**
@@ -225,7 +247,7 @@ static void ts_lexer_goto(Lexer *self, Length position) {
  * @param self The lexer state.
  * @param skip Whether to mark the consumed codepoint as whitespace.
  */
-static void ts_lexer__do_advance(Lexer *self, bool skip) {
+static TS_NOINLINE void ts_lexer__do_advance(Lexer *self, bool skip) {
   if (ts_lexer__eof(&self->data)) return;
   if (self->lookahead_size) {
     if (self->data.lookahead == '\n') {
@@ -242,10 +264,12 @@ static void ts_lexer__do_advance(Lexer *self, bool skip) {
   }
 
   const TSRange *current_range = &self->included_ranges[self->current_included_range_index];
+  bool range_changed = false;
   while (
     self->current_position.bytes >= current_range->end_byte ||
     current_range->end_byte == current_range->start_byte
   ) {
+    range_changed = true;
     if (self->current_included_range_index < self->included_range_count) {
       self->current_included_range_index++;
     }
@@ -276,40 +300,68 @@ static void ts_lexer__do_advance(Lexer *self, bool skip) {
     self->data.lookahead = '\0';
     self->lookahead_size = 1;
   }
-  ts_lexer__update_fast_advance_limit(self);
+  if (range_changed) ts_lexer__update_fast_advance_limit(self);
 }
 
 // Advance to the next character in the source code, retrieving a new
 // chunk of source code if needed.
-static void ts_lexer__advance(TSLexer *_self, bool skip) {
+static inline TS_ALWAYS_INLINE void ts_lexer__advance_fast(
+  TSLexer *_self,
+  bool skip,
+  TSInputEncoding encoding
+) {
   Lexer *self = (Lexer *)_self;
-  if (!self->chunk) return;
-
-  const uint32_t next_position = self->current_position.bytes + 1;
+  const uint32_t size = encoding == TSInputEncodingUTF8 ? 1 : 2;
   if (
-    self->lookahead_size == 1 &&
+    self->lookahead_size == size &&
     self->data.lookahead != '\n' &&
-    next_position < self->fast_advance_limit
+    self->current_position.bytes < self->fast_advance_limit
   ) {
-    uint8_t next_byte = (uint8_t)self->chunk[next_position - self->chunk_start];
-    if (next_byte < 0x80) {
+    const uint8_t *next = (const uint8_t *)&self->chunk[
+      self->current_position.bytes - self->chunk_start + size
+    ];
+    int32_t next_char;
+    if (encoding == TSInputEncodingUTF8) {
+      next_char = next[0] < 0x80 ? next[0] : -1;
+    } else {
+      uint16_t code_unit;
+      memcpy(&code_unit, next, sizeof(code_unit));
+      code_unit = encoding == TSInputEncodingUTF16LE
+        ? le16toh(code_unit)
+        : be16toh(code_unit);
+      next_char = !U16_IS_LEAD(code_unit) ? code_unit : -1;
+    }
+    if (next_char >= 0) {
       ts_lexer__increment_column_data(self);
-      self->current_position.bytes++;
-      self->current_position.extent.column++;
+      self->current_position.bytes += size;
+      self->current_position.extent.column += size;
       if (skip) self->token_start_position = self->current_position;
-      self->data.lookahead = next_byte;
+      self->data.lookahead = next_char;
       return;
     }
   }
 
-  ts_lexer__do_advance(self, skip);
+  if (self->chunk) ts_lexer__do_advance(self, skip);
 }
 
-/// `ts_lexer__advance`, logging each character first.
+static void ts_lexer__advance(TSLexer *self, bool skip) {
+  ts_lexer__advance_fast(self, skip, TSInputEncodingUTF8);
+}
+
+static void ts_lexer__advance_utf16_le(TSLexer *self, bool skip) {
+  ts_lexer__advance_fast(self, skip, TSInputEncodingUTF16LE);
+}
+
+static void ts_lexer__advance_utf16_be(TSLexer *self, bool skip) {
+  ts_lexer__advance_fast(self, skip, TSInputEncodingUTF16BE);
+}
+
+/// Advance to the next character, logging each character first.
 static void ts_lexer__advance_logged(TSLexer *_self, bool skip) {
   Lexer *self = (Lexer *)_self;
-  if (self->chunk) ts_lexer__log_advance(self, skip);
-  ts_lexer__advance(_self, skip);
+  if (!self->chunk) return;
+  ts_lexer__log_advance(self, skip);
+  ts_lexer__do_advance(self, skip);
 }
 
 // Mark that a token match has completed. This can be called multiple
@@ -434,13 +486,22 @@ void ts_lexer_delete(Lexer *self) {
   ts_free(self->excluded_before);
 }
 
+static void ts_lexer__update_advance(Lexer *self) {
+  self->data.advance =
+    self->logger.log                               ? ts_lexer__advance_logged   :
+    self->input.encoding == TSInputEncodingUTF16LE ? ts_lexer__advance_utf16_le :
+    self->input.encoding == TSInputEncodingUTF16BE ? ts_lexer__advance_utf16_be :
+                                                     ts_lexer__advance;
+}
+
 void ts_lexer_set_logger(Lexer *self, TSLogger logger) {
   self->logger = logger;
-  self->data.advance = logger.log ? ts_lexer__advance_logged : ts_lexer__advance;
+  ts_lexer__update_advance(self);
 }
 
 void ts_lexer_set_input(Lexer *self, TSInput input) {
   self->input = input;
+  ts_lexer__update_advance(self);
   ts_lexer__clear_chunk(self);
   ts_lexer__invalidate_column_data(self);
   ts_lexer_goto(self, self->current_position);
@@ -548,6 +609,7 @@ bool ts_lexer_set_included_ranges(
 
   ts_lexer__invalidate_column_data(self);
   ts_lexer_goto(self, length_zero());
+  ts_lexer__update_fast_advance_limit(self);
   return true;
 }
 
