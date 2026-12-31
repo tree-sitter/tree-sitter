@@ -1097,3 +1097,158 @@ fn test_reuse_invalidates_scanner_token_when_included_range_expands() {
         "(document (span (open_delim) (close_delim)))"
     );
 }
+
+#[test]
+fn test_reuse_invalidates_scanner_token_when_included_range_added_after_gap() {
+    let language = get_test_fixture_language("external_lookahead_eof_boundary");
+    let mut parser = Parser::new();
+    parser.set_language(&language).unwrap();
+
+    let source = "`   `";
+
+    parser
+        .set_included_ranges(&[Range {
+            start_byte: 0,
+            end_byte: 1,
+            start_point: Point::new(0, 0),
+            end_point: Point::new(0, 1),
+        }])
+        .unwrap();
+    let tree1 = parser.parse(source, None).unwrap();
+    assert_eq!(tree1.root_node().to_sexp(), "(document (unclosed_delim))");
+
+    parser
+        .set_included_ranges(&[
+            Range {
+                start_byte: 0,
+                end_byte: 1,
+                start_point: Point::new(0, 0),
+                end_point: Point::new(0, 1),
+            },
+            Range {
+                start_byte: 4,
+                end_byte: 5,
+                start_point: Point::new(0, 4),
+                end_point: Point::new(0, 5),
+            },
+        ])
+        .unwrap();
+    let tree2 = parser.parse(source, Some(&tree1)).unwrap();
+    let fresh = parser.parse(source, None).unwrap();
+    assert_eq!(tree2.root_node().to_sexp(), fresh.root_node().to_sexp());
+    assert_eq!(
+        tree2.root_node().to_sexp(),
+        "(document (span (open_delim) (close_delim)))"
+    );
+
+    let span = tree2.root_node().child(0).unwrap();
+    assert_eq!(span.byte_range(), 0..5);
+    assert_eq!(span.child(0).unwrap().byte_range(), 0..1);
+    assert_eq!(span.child(1).unwrap().byte_range(), 4..5);
+    assert_eq!(
+        tree1.changed_ranges(&tree2).collect::<Vec<_>>(),
+        &[Range {
+            start_byte: 0,
+            end_byte: 5,
+            start_point: Point::new(0, 0),
+            end_point: Point::new(0, 5),
+        }]
+    );
+}
+
+#[test]
+fn test_reuse_invalidates_eof_token_when_included_range_added_after_gap() {
+    let mut parser = Parser::new();
+    parser.set_language(&get_language("javascript")).unwrap();
+
+    // First parse ends at `foo` (bytes 0..8), followed by excluded text after a gap.
+    let mut source = b"a(); foo   ".to_vec();
+    let range1 = Range {
+        start_byte: 0,
+        end_byte: 8,
+        start_point: Point::new(0, 0),
+        end_point: Point::new(0, 8),
+    };
+    parser.set_included_ranges(&[range1]).unwrap();
+    let mut tree1 = parser.parse(&source, None).unwrap();
+    let first_stmt_id = tree1.root_node().child(0).unwrap().id();
+    let first_stmt_child_id = tree1.root_node().child(0).unwrap().child(0).unwrap().id();
+    let eof_stmt_id = tree1.root_node().child(1).unwrap().id();
+    let eof_stmt_child_id = tree1.root_node().child(1).unwrap().child(0).unwrap().id();
+
+    // Editing excluded text after the gap without changing included ranges must still reuse both
+    // statements (including the EOF-touching `foo` statement).
+    let gap_edit_start = source.len();
+    source.extend_from_slice(b"  ");
+    tree1.edit(&InputEdit {
+        start_byte: gap_edit_start,
+        old_end_byte: gap_edit_start,
+        new_end_byte: source.len(),
+        start_position: Point::new(0, gap_edit_start),
+        old_end_position: Point::new(0, gap_edit_start),
+        new_end_position: Point::new(0, source.len()),
+    });
+    let mut tree_after_gap_edit = parser.parse(&source, Some(&tree1)).unwrap();
+    assert_eq!(
+        tree_after_gap_edit.root_node().child(0).unwrap().id(),
+        first_stmt_id
+    );
+    assert_eq!(
+        tree_after_gap_edit.root_node().child(1).unwrap().id(),
+        eof_stmt_id
+    );
+    assert_eq!(
+        tree1
+            .changed_ranges(&tree_after_gap_edit)
+            .collect::<Vec<_>>(),
+        &[]
+    );
+
+    // Appending a new included range after the gap (`bar` at bytes 13..16) must invalidate the
+    // EOF-touching `foo` statement while still reusing the earlier `a();` statement.
+    let edit_start = source.len();
+    source.extend_from_slice(b"bar");
+    tree_after_gap_edit.edit(&InputEdit {
+        start_byte: edit_start,
+        old_end_byte: edit_start,
+        new_end_byte: source.len(),
+        start_position: Point::new(0, edit_start),
+        old_end_position: Point::new(0, edit_start),
+        new_end_position: Point::new(0, source.len()),
+    });
+    let range2 = Range {
+        start_byte: edit_start,
+        end_byte: source.len(),
+        start_point: Point::new(0, edit_start),
+        end_point: Point::new(0, source.len()),
+    };
+    parser.set_included_ranges(&[range1, range2]).unwrap();
+
+    let tree2 = parser.parse(&source, Some(&tree_after_gap_edit)).unwrap();
+    let fresh = parser.parse(&source, None).unwrap();
+    assert_eq!(tree2.root_node().to_sexp(), fresh.root_node().to_sexp());
+    assert_eq!(
+        tree2.root_node().to_sexp(),
+        "(program (expression_statement (call_expression function: (identifier) arguments: (arguments))) (expression_statement (identifier)))"
+    );
+
+    let stmt0 = tree2.root_node().child(0).unwrap();
+    let stmt1 = tree2.root_node().child(1).unwrap();
+    // `stmt0` was reused verbatim (its children array was not reallocated, so its child's node id
+    // is unchanged), whereas `stmt1` was reparsed into the merged `foobar` identifier.
+    assert_eq!(stmt0.child(0).unwrap().id(), first_stmt_child_id);
+    assert_eq!(stmt0.byte_range(), 0..4);
+    assert_ne!(stmt1.child(0).unwrap().id(), eof_stmt_child_id);
+    assert_eq!(stmt1.byte_range(), 5..16);
+    assert_eq!(
+        tree_after_gap_edit
+            .changed_ranges(&tree2)
+            .collect::<Vec<_>>(),
+        &[Range {
+            start_byte: 8,
+            end_byte: 16,
+            start_point: Point::new(0, 8),
+            end_point: Point::new(0, 16),
+        }]
+    );
+}

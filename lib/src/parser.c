@@ -87,6 +87,7 @@ struct TSParser {
   TSParseOptions parse_options;
   TSParseState parse_state;
   uint32_t included_range_difference_index;
+  uint32_t old_included_range_end;
   bool has_scanner_error;
   bool canceled_balancing;
   bool has_error;
@@ -852,10 +853,6 @@ static Subtree ts_parser__reuse_node(
     uint32_t byte_offset = reusable_node_byte_offset(&self->reusable_node);
     uint32_t end_byte_offset = byte_offset + ts_subtree_total_bytes(result);
 
-    // Do not reuse an EOF node if the included ranges array has changes
-    // later on in the file.
-    if (ts_subtree_is_eof(result)) end_byte_offset = UINT32_MAX;
-
     if (byte_offset > position) {
       LOG("before_reusable_node symbol:%s", TREE_NAME(result));
       break;
@@ -884,13 +881,20 @@ static Subtree ts_parser__reuse_node(
       reason = "is_missing";
     } else if (ts_subtree_is_fragile(result)) {
       reason = "is_fragile";
-    } else if (ts_parser__has_included_range_difference(
-                 self,
-                 byte_offset,
-                 ts_subtree_is_eof(result)
-                   ? end_byte_offset
-                   : end_byte_offset + ts_subtree_lookahead_bytes(result)
-               )) {
+    } else if (
+      self->included_range_differences.size > 0 &&
+      ts_parser__has_included_range_difference(
+        self,
+        byte_offset,
+        // Do not reuse an EOF node, or any node whose lookahead reached EOF at the end of
+        // `old_tree`'s last included range, if the included ranges have changes later in the file.
+        ts_subtree_is_eof(result) ||
+        end_byte_offset > self->old_included_range_end ||
+        ts_subtree_lookahead_bytes(result) > self->old_included_range_end - end_byte_offset
+          ? UINT32_MAX
+          : end_byte_offset + ts_subtree_lookahead_bytes(result)
+      )
+    ) {
       reason = "contains_different_included_range";
     }
 
@@ -2231,6 +2235,7 @@ TSParser *ts_parser_new(void) {
   self->old_tree = NULL_SUBTREE;
   self->included_range_differences = (TSRangeArray) array_new();
   self->included_range_difference_index = 0;
+  self->old_included_range_end = UINT32_MAX;
   ts_parser__set_cached_token(self, 0, NULL_SUBTREE, NULL_SUBTREE);
   return self;
 }
@@ -2350,6 +2355,7 @@ void ts_parser_reset(TSParser *self) {
     self->finished_tree = NULL_SUBTREE;
   }
   self->accept_count = 0;
+  self->old_included_range_end = UINT32_MAX;
   self->has_scanner_error = false;
   self->has_error = false;
   self->canceled_balancing = false;
@@ -2394,6 +2400,9 @@ TSTree *ts_parser_parse(
         self->lexer.included_ranges, self->lexer.included_range_count,
         &self->included_range_differences
       );
+      self->old_included_range_end = old_tree->included_range_count > 0
+        ? old_tree->included_ranges[old_tree->included_range_count - 1].end_byte
+        : UINT32_MAX;
       reusable_node_reset(&self->reusable_node, old_tree->root);
       LOG("parse_after_edit");
       LOG_TREE(self->old_tree);
