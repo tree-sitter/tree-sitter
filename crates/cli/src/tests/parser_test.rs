@@ -8,7 +8,7 @@ use std::{
 
 use tree_sitter::{
     Decode, IncludedRangesError, InputEdit, LogType, ParseOptions, ParseState, Parser, Point,
-    Range, ffi,
+    Range, Tree, ffi,
 };
 use tree_sitter_generate::{ExtractTokensError, GenerateError, PrepareGrammarError};
 use tree_sitter_proc_macro::retry;
@@ -1841,6 +1841,123 @@ fn test_parsing_with_timeout_when_error_detected() {
     // 1000 + the length of the erroneous code.
     assert_eq!(offset, 1000 + erroneous_code.len());
     assert!(tree.is_none());
+}
+
+#[test]
+fn test_resumed_parse_with_errors() {
+    let mut parser = Parser::new();
+    parser.set_language(&get_language("javascript")).unwrap();
+
+    for line in [")[;\n", "b{'s'\n", ": let y = {:\n"] {
+        let code = line.repeat(50);
+        let expected = parser.parse(&code, None).unwrap();
+        let (resumed, pauses) = parse_with_pauses(&mut parser, &code, None);
+
+        assert!(pauses > 0);
+        assert_eq!(
+            resumed.root_node().to_sexp(),
+            expected.root_node().to_sexp(),
+            "{line:?}"
+        );
+    }
+}
+
+#[test]
+fn test_resumed_parse_with_different_included_ranges() {
+    let mut parser = Parser::new();
+    parser.set_language(&get_language("javascript")).unwrap();
+
+    let line = "function f() { a; b; c; }\n";
+    let code = line.repeat(100) + "x = foo   bar";
+    let range = |start: (usize, usize), end: (usize, usize)| Range {
+        start_byte: start.0 * line.len() + start.1,
+        start_point: Point::new(start.0, start.1),
+        end_byte: end.0 * line.len() + end.1,
+        end_point: Point::new(end.0, end.1),
+    };
+
+    // Exclude every `b;` and the final `bar`.
+    let (b_start, b_end) = (18, 20);
+    let mut old_ranges = vec![range((0, 0), (0, b_start))];
+    old_ranges.extend((1..100).map(|row| range((row - 1, b_end), (row, b_start))));
+    old_ranges.push(range((99, b_end), (100, 7)));
+    parser.set_included_ranges(&old_ranges).unwrap();
+    let old_tree = parser.parse(&code, None).unwrap();
+
+    // Include them, but not the gap before `bar`, so that `foo` becomes `foobar`.
+    parser
+        .set_included_ranges(&[range((0, 0), (100, 7)), range((100, 10), (100, 13))])
+        .unwrap();
+    let expected = parser.parse(&code, None).unwrap();
+    let (resumed, pauses) = parse_with_pauses(&mut parser, &code, Some(&old_tree));
+
+    assert!(pauses > 0);
+    assert_eq!(
+        resumed.root_node().to_sexp(),
+        expected.root_node().to_sexp()
+    );
+}
+
+#[test]
+fn test_resumed_parse_after_leading_hidden_extras() {
+    let (parser_name, parser_code) = generate_parser(
+        r#"
+            {
+                "name": "leading_hidden_extras",
+                "extras": [{ "type": "SYMBOL", "name": "_skip" }],
+                "rules": {
+                    "source_file": { "type": "STRING", "value": "a" },
+                    "_skip": { "type": "PATTERN", "value": "\\." }
+                }
+            }
+            "#,
+    )
+    .unwrap();
+    let language = get_test_language(&parser_name, &parser_code, None);
+
+    allocations::record(|| {
+        let mut parser = Parser::new();
+        parser.set_language(&language).unwrap();
+
+        // Over 100 hidden extras before the first visible node keep stack version 0 in state 1
+        // with `node_count_since_error == 0` and no external scanner. Resuming must still
+        // recognize the paused parse rather than re-entering new-parse setup and leaking
+        // `old_tree`.
+        let code = format!("{}a", ".".repeat(120));
+        let mut old_tree = parser.parse(&code, None).unwrap();
+        assert!(!old_tree.root_node().has_error());
+        assert_eq!(old_tree.root_node().to_sexp(), "(source_file)");
+        old_tree.edit(&InputEdit {
+            start_byte: code.len() - 1,
+            old_end_byte: code.len(),
+            new_end_byte: code.len(),
+            start_position: Point::new(0, code.len() - 1),
+            old_end_position: Point::new(0, code.len()),
+            new_end_position: Point::new(0, code.len()),
+        });
+        let (resumed, pauses) = parse_with_pauses(&mut parser, &code, Some(&old_tree));
+
+        assert!(pauses > 0);
+        assert!(!resumed.root_node().has_error());
+        assert_eq!(resumed.root_node().to_sexp(), "(source_file)");
+    });
+}
+
+/// Parses `code`, pausing whenever the progress callback is called, and returns the number of
+/// pauses.
+fn parse_with_pauses(parser: &mut Parser, code: &str, old_tree: Option<&Tree>) -> (Tree, usize) {
+    let mut pauses = 0;
+    loop {
+        let tree = parser.parse_with_options(
+            &mut |offset, _| &code.as_bytes()[offset.min(code.len())..],
+            old_tree,
+            Some(ParseOptions::new().progress_callback(&mut |_| ControlFlow::Break(()))),
+        );
+        if let Some(tree) = tree {
+            return (tree, pauses);
+        }
+        pauses += 1;
+    }
 }
 
 // Included Ranges

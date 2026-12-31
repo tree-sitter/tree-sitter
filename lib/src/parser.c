@@ -63,6 +63,15 @@ typedef struct {
 
 typedef Array(MissingTokenCandidate) MissingTokenCandidateArray;
 
+typedef enum {
+  // No parse in progress, the next `ts_parser_parse` starts fresh.
+  ParseStatusNone,
+  // Paused between `ts_parser__advance` calls, resume at `paused_version`.
+  ParseStatusPaused,
+  // Paused inside `ts_parser__balance_subtree`, resume balancing without resetting `tree_stack`.
+  ParseStatusBalancing,
+} ParseStatus;
+
 struct TSParser {
   Lexer lexer;
   Stack *stack;
@@ -88,8 +97,10 @@ struct TSParser {
   TSParseState parse_state;
   uint32_t included_range_difference_index;
   uint32_t old_included_range_end;
+  uint32_t last_position;
+  StackVersion paused_version;
+  ParseStatus parse_status;
   bool has_scanner_error;
-  bool canceled_balancing;
   bool has_error;
   bool logging;
 };
@@ -1768,7 +1779,7 @@ static void ts_parser__handle_error(
   LOG_STACK();
 }
 
-static bool ts_parser__check_progress(TSParser *self, Subtree *lookahead, const uint32_t *position, uint32_t operations) {
+static bool ts_parser__check_progress(TSParser *self, const uint32_t *position, uint32_t operations) {
   self->operation_count += operations;
   if (self->operation_count >= OP_COUNT_PER_PARSER_CALLBACK_CHECK) {
     self->operation_count = 0;
@@ -1781,9 +1792,6 @@ static bool ts_parser__check_progress(TSParser *self, Subtree *lookahead, const 
     self->operation_count == 0 &&
     (self->parse_options.progress_callback && self->parse_options.progress_callback(&self->parse_state))
   ) {
-    if (lookahead && lookahead->ptr) {
-      ts_subtree_release(&self->tree_pool, *lookahead);
-    }
     return false;
   }
   return true;
@@ -1837,12 +1845,6 @@ static bool ts_parser__advance(
       else {
         ts_language_table_entry(self->language, state, ts_builtin_sym_end, &table_entry);
       }
-    }
-
-    // If a progress callback was provided, then check every
-    // time a fixed number of parse actions has been processed.
-    if (!ts_parser__check_progress(self, &lookahead, &position, 1)) {
-      return false;
     }
 
     // Process each parse action for the current lookahead token in
@@ -1920,6 +1922,7 @@ static bool ts_parser__advance(
       ts_stack_renumber_version(self->stack, last_reduction_version, version);
       LOG_STACK();
       state = ts_stack_state(self->stack, version);
+      self->operation_count++;
 
       // At the end of a non-terminal extra rule, the lexer will return a
       // null subtree, because the parser needs to perform a fixed reduction
@@ -2123,10 +2126,10 @@ static bool ts_parser__balance_subtree(TSParser *self) {
   Subtree finished_tree = self->finished_tree;
   IncludedText included = ts_lexer_included_text(&self->lexer);
 
-  // If we haven't canceled balancing in progress before, then we want to clear the tree stack and
+  // If we aren't resuming balancing already in progress, then we want to clear the tree stack and
   // push the initial finished tree onto it. Otherwise, if we're resuming balancing after a
   // cancellation, we don't want to clear the tree stack.
-  if (!self->canceled_balancing) {
+  if (self->parse_status != ParseStatusBalancing) {
     array_clear(&self->tree_pool.tree_stack);
     array_clear(&self->balance_positions);
     if (ts_subtree_child_count(finished_tree) > 0 && finished_tree.ptr->ref_count == 1) {
@@ -2141,7 +2144,7 @@ static bool ts_parser__balance_subtree(TSParser *self) {
   bool has_positions = self->balance_positions.size > 0;
 
   while (self->tree_pool.tree_stack.size > 0) {
-    if (!ts_parser__check_progress(self, NULL, NULL, 1)) {
+    if (!ts_parser__check_progress(self, NULL, 1)) {
       return false;
     }
 
@@ -2169,7 +2172,7 @@ static bool ts_parser__balance_subtree(TSParser *self) {
           // size since larger values of i take longer to process. Shifting by 4 empirically provides good check
           // intervals (e.g. 193 operations when i=3100) to prevent blocking during large compressions.
           uint32_t operations = i >> 4 > 0 ? i >> 4 : 1;
-          if (!ts_parser__check_progress(self, NULL, NULL, operations)) {
+          if (!ts_parser__check_progress(self, NULL, operations)) {
             return false;
           }
         }
@@ -2205,15 +2208,6 @@ static bool ts_parser__balance_subtree(TSParser *self) {
   return true;
 }
 
-static bool ts_parser_has_outstanding_parse(TSParser *self) {
-  return (
-    self->canceled_balancing ||
-    self->external_scanner_payload ||
-    ts_stack_state(self->stack, 0) != 1 ||
-    ts_stack_node_count_since_error(self->stack, 0) != 0
-  );
-}
-
 // Parser - Public
 
 TSParser *ts_parser_new(void) {
@@ -2227,9 +2221,11 @@ TSParser *ts_parser_new(void) {
   self->reusable_node = reusable_node_new();
   self->dot_graph_file = NULL;
   self->language = NULL;
+  self->last_position = 0;
+  self->paused_version = 0;
+  self->parse_status = ParseStatusNone;
   self->has_scanner_error = false;
   self->has_error = false;
-  self->canceled_balancing = false;
   self->external_scanner_payload = NULL;
   self->operation_count = 0;
   self->old_tree = NULL_SUBTREE;
@@ -2355,10 +2351,14 @@ void ts_parser_reset(TSParser *self) {
     self->finished_tree = NULL_SUBTREE;
   }
   self->accept_count = 0;
+  array_clear(&self->included_range_differences);
+  self->included_range_difference_index = 0;
   self->old_included_range_end = UINT32_MAX;
+  self->last_position = 0;
+  self->paused_version = 0;
+  self->parse_status = ParseStatusNone;
   self->has_scanner_error = false;
   self->has_error = false;
-  self->canceled_balancing = false;
   self->parse_options = (TSParseOptions) {0};
   self->parse_state = (TSParseState) {0};
 }
@@ -2380,51 +2380,56 @@ TSTree *ts_parser_parse(
   }
 
   ts_lexer_set_input(&self->lexer, input);
-  array_clear(&self->included_range_differences);
-  self->included_range_difference_index = 0;
-
   self->operation_count = 0;
 
-  if (ts_parser_has_outstanding_parse(self)) {
-    LOG("resume_parsing");
-    if (self->canceled_balancing) goto balance;
-  } else {
-    ts_parser__external_scanner_create(self);
-    if (self->has_scanner_error) goto exit;
+  switch (self->parse_status) {
+    case ParseStatusBalancing:
+      LOG("resume_balancing");
+      goto balance;
+    case ParseStatusPaused:
+      LOG("resume_parsing");
+      self->parse_status = ParseStatusNone;
+      break;
+    case ParseStatusNone:
+      ts_parser__external_scanner_create(self);
+      if (self->has_scanner_error) goto exit;
 
-    if (old_tree) {
-      ts_subtree_retain(old_tree->root);
-      self->old_tree = old_tree->root;
-      ts_range_array_get_changed_ranges(
-        old_tree->included_ranges, old_tree->included_range_count,
-        self->lexer.included_ranges, self->lexer.included_range_count,
-        &self->included_range_differences
-      );
-      self->old_included_range_end = old_tree->included_range_count > 0
-        ? old_tree->included_ranges[old_tree->included_range_count - 1].end_byte
-        : UINT32_MAX;
-      reusable_node_reset(&self->reusable_node, old_tree->root);
-      LOG("parse_after_edit");
-      LOG_TREE(self->old_tree);
-      for (uint32_t i = 0; i < self->included_range_differences.size; i++) {
-        TSRange *range = array_get(&self->included_range_differences, i);
-        LOG("different_included_range %u - %u", range->start_byte, range->end_byte);
+      if (old_tree) {
+        ts_subtree_retain(old_tree->root);
+        self->old_tree = old_tree->root;
+        ts_range_array_get_changed_ranges(
+          old_tree->included_ranges, old_tree->included_range_count,
+          self->lexer.included_ranges, self->lexer.included_range_count,
+          &self->included_range_differences
+        );
+        self->old_included_range_end = old_tree->included_range_count > 0
+          ? old_tree->included_ranges[old_tree->included_range_count - 1].end_byte
+          : UINT32_MAX;
+        reusable_node_reset(&self->reusable_node, old_tree->root);
+        LOG("parse_after_edit");
+        LOG_TREE(self->old_tree);
+        for (uint32_t i = 0; i < self->included_range_differences.size; i++) {
+          TSRange *range = array_get(&self->included_range_differences, i);
+          LOG("different_included_range %u - %u", range->start_byte, range->end_byte);
+        }
+      } else {
+        reusable_node_clear(&self->reusable_node);
+        LOG("new_parse");
       }
-    } else {
-      reusable_node_clear(&self->reusable_node);
-      LOG("new_parse");
-    }
+      break;
   }
 
-  uint32_t position = 0, last_position = 0, version_count = 0;
+  uint32_t position = 0, version_count = 0;
   do {
+    // A resumed parse continues with the version that was next when it was paused.
+    StackVersion first_version = self->paused_version;
+    self->paused_version = 0;
     for (
-      StackVersion version = 0;
+      StackVersion version = first_version;
       version_count = ts_stack_version_count(self->stack),
       version < version_count;
       version++
     ) {
-      bool allow_node_reuse = version_count == 1;
       while (ts_stack_is_active(self->stack, version)) {
         LOG(
           "process version:%u, version_count:%u, state:%d, row:%u, col:%u",
@@ -2436,10 +2441,18 @@ TSTree *ts_parser_parse(
         );
 
         uint32_t position_before_advance = ts_stack_position(self->stack, version).bytes;
-        if (!ts_parser__advance(self, version, allow_node_reuse)) {
-          if (self->has_scanner_error) goto exit;
+
+        // If a progress callback was provided, then check every time a fixed number of parse
+        // actions has been processed. Only pause between two advances: pausing within one would
+        // drop its lookahead, which could be lexed differently in the state reached by then.
+        if (!ts_parser__check_progress(self, &position_before_advance, 1)) {
+          self->paused_version = version;
+          self->parse_status = ParseStatusPaused;
           return NULL;
         }
+
+        bool allow_node_reuse = ts_stack_version_count(self->stack) == 1;
+        if (!ts_parser__advance(self, version, allow_node_reuse)) goto exit;
 
         LOG_STACK();
 
@@ -2450,10 +2463,10 @@ TSTree *ts_parser_parse(
         // and the nodes this version then reduces on that token wouldn't be marked fragile.
         position = ts_stack_position(self->stack, version).bytes;
         if (
-          position > last_position ||
-          (version > 0 && position == last_position && position > position_before_advance)
+          position > self->last_position ||
+          (version > 0 && position == self->last_position && position > position_before_advance)
         ) {
-          last_position = position;
+          self->last_position = position;
           break;
         }
       }
@@ -2485,10 +2498,10 @@ TSTree *ts_parser_parse(
 balance:
   ts_assert(self->finished_tree.ptr);
   if (!ts_parser__balance_subtree(self)) {
-    self->canceled_balancing = true;
+    self->parse_status = ParseStatusBalancing;
     return NULL;
   }
-  self->canceled_balancing = false;
+  self->parse_status = ParseStatusNone;
   LOG("done");
   LOG_TREE(self->finished_tree);
 
