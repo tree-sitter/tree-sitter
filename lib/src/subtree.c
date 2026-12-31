@@ -502,72 +502,103 @@ void ts_subtree_summarize_children(
   uint32_t lookahead_end_byte = 0;
 
   const Subtree *children = ts_subtree_children(self);
-  for (uint32_t i = 0; i < self.ptr->child_count; i++) {
+  uint32_t child_count = self.ptr->child_count;
+  for (uint32_t i = 0; i < child_count; i++) {
     Subtree child = children[i];
-
-    if (
-      (i == 0 || self.ptr->size.extent.row == 0) &&
-      ts_subtree_depends_on_column(child)
-    ) {
-      self.ptr->depends_on_column = true;
-    }
-
-    if (ts_subtree_has_external_scanner_state_change(child)) {
-      self.ptr->has_external_scanner_state_change = true;
-    }
-
-    if (i == 0) {
-      self.ptr->padding = ts_subtree_padding(child);
-      self.ptr->size = ts_subtree_size(child);
-    } else {
-      self.ptr->size = length_add(self.ptr->size, ts_subtree_total_size(child));
-    }
-
-    uint32_t child_lookahead_end_byte =
-      self.ptr->padding.bytes +
-      self.ptr->size.bytes +
-      ts_subtree_lookahead_bytes(child);
-    if (child_lookahead_end_byte > lookahead_end_byte) {
-      lookahead_end_byte = child_lookahead_end_byte;
-    }
-
-    uint32_t grandchild_count = ts_subtree_child_count(child);
-    self.ptr->error_cost += ts_subtree_error_cost(child);
-
-    self.ptr->dynamic_precedence += ts_subtree_dynamic_precedence(child);
-    self.ptr->visible_descendant_count += ts_subtree_visible_descendant_count(child);
-
-    if (
-      !ts_subtree_extra(child) &&
-      ts_subtree_symbol(child) != 0 &&
-      alias_sequence &&
-      alias_sequence[structural_index] != 0
-    ) {
-      self.ptr->visible_descendant_count++;
-      self.ptr->visible_child_count++;
-      if (ts_language_symbol_metadata(language, alias_sequence[structural_index]).named) {
-        self.ptr->named_child_count++;
+    if (child.data.is_inline) {
+      if (child.data.depends_on_column && (i == 0 || self.ptr->size.extent.row == 0)) {
+        self.ptr->depends_on_column = true;
       }
-    } else if (ts_subtree_visible(child)) {
-      self.ptr->visible_descendant_count++;
-      self.ptr->visible_child_count++;
-      if (ts_subtree_named(child)) self.ptr->named_child_count++;
-    } else if (grandchild_count > 0) {
-      self.ptr->visible_child_count += child.ptr->visible_child_count;
-      self.ptr->named_child_count += child.ptr->named_child_count;
+
+      if (i == 0) {
+        self.ptr->padding = ts_subtree_padding(child);
+        self.ptr->size = ts_subtree_size(child);
+      } else {
+        self.ptr->size = length_add(self.ptr->size, ts_subtree_total_size(child));
+      }
+
+      uint32_t child_lookahead_end_byte = self.ptr->size.bytes + child.data.lookahead_bytes;
+      if (child_lookahead_end_byte > lookahead_end_byte) {
+        lookahead_end_byte = child_lookahead_end_byte;
+      }
+
+      if (
+        alias_sequence &&
+        !child.data.extra &&
+        child.data.symbol != 0 &&
+        alias_sequence[structural_index] != 0
+      ) {
+        self.ptr->visible_descendant_count++;
+        self.ptr->visible_child_count++;
+        self.ptr->named_child_count +=
+          ts_language_symbol_metadata(language, alias_sequence[structural_index]).named;
+      } else if (child.data.visible) {
+        self.ptr->visible_descendant_count++;
+        self.ptr->visible_child_count++;
+        self.ptr->named_child_count += child.data.named;
+      }
+
+      structural_index += !child.data.extra;
+    } else {
+      const SubtreeHeapData *child_data = child.ptr;
+      if (child_data->depends_on_column && (i == 0 || self.ptr->size.extent.row == 0)) {
+        self.ptr->depends_on_column = true;
+      }
+      if (child_data->has_external_scanner_state_change) {
+        self.ptr->has_external_scanner_state_change = true;
+      }
+
+      if (i == 0) {
+        self.ptr->padding = child_data->padding;
+        self.ptr->size = child_data->size;
+      } else {
+        self.ptr->size = length_add(self.ptr->size, length_add(child_data->padding, child_data->size));
+      }
+
+      uint32_t child_lookahead_end_byte = self.ptr->size.bytes + child_data->lookahead_bytes;
+      if (child_lookahead_end_byte > lookahead_end_byte) {
+        lookahead_end_byte = child_lookahead_end_byte;
+      }
+
+      self.ptr->error_cost += ts_subtree_error_cost(child);
+
+      uint32_t grandchild_count = child_data->child_count;
+      if (grandchild_count > 0) {
+        self.ptr->dynamic_precedence += child_data->dynamic_precedence;
+        self.ptr->visible_descendant_count += child_data->visible_descendant_count;
+      }
+
+      if (
+        alias_sequence &&
+        !child_data->extra &&
+        child_data->symbol != 0 &&
+        alias_sequence[structural_index] != 0
+      ) {
+        self.ptr->visible_descendant_count++;
+        self.ptr->visible_child_count++;
+        self.ptr->named_child_count +=
+          ts_language_symbol_metadata(language, alias_sequence[structural_index]).named;
+      } else if (child_data->visible) {
+        self.ptr->visible_descendant_count++;
+        self.ptr->visible_child_count++;
+        self.ptr->named_child_count += child_data->named;
+      } else if (grandchild_count > 0) {
+        self.ptr->visible_child_count += child_data->visible_child_count;
+        self.ptr->named_child_count += child_data->named_child_count;
+      }
+
+      if (child_data->has_external_tokens) self.ptr->has_external_tokens = true;
+
+      if (child_data->symbol == ts_builtin_sym_error) {
+        self.ptr->fragile_left = self.ptr->fragile_right = true;
+        self.ptr->parse_state = TS_TREE_STATE_NONE;
+      }
+
+      structural_index += !child_data->extra;
     }
-
-    if (ts_subtree_has_external_tokens(child)) self.ptr->has_external_tokens = true;
-
-    if (ts_subtree_is_error(child)) {
-      self.ptr->fragile_left = self.ptr->fragile_right = true;
-      self.ptr->parse_state = TS_TREE_STATE_NONE;
-    }
-
-    if (!ts_subtree_extra(child)) structural_index++;
   }
 
-  self.ptr->lookahead_bytes = lookahead_end_byte - self.ptr->size.bytes - self.ptr->padding.bytes;
+  self.ptr->lookahead_bytes = child_count > 0 ? lookahead_end_byte - self.ptr->size.bytes : 0;
 
   if (
     self.ptr->symbol == ts_builtin_sym_error ||
@@ -580,9 +611,9 @@ void ts_subtree_summarize_children(
     }
   }
 
-  if (self.ptr->child_count > 0) {
+  if (child_count > 0) {
     Subtree first_child = children[0];
-    Subtree last_child = children[self.ptr->child_count - 1];
+    Subtree last_child = children[child_count - 1];
 
     self.ptr->first_leaf.symbol = ts_subtree_leaf_symbol(first_child);
     self.ptr->first_leaf.parse_state = ts_subtree_leaf_parse_state(first_child);
@@ -591,16 +622,14 @@ void ts_subtree_summarize_children(
     if (ts_subtree_fragile_right(last_child)) self.ptr->fragile_right = true;
 
     if (
-      self.ptr->child_count >= 2 &&
+      child_count >= 2 &&
       !self.ptr->visible &&
       !self.ptr->named &&
       ts_subtree_symbol(first_child) == self.ptr->symbol
     ) {
-      if (ts_subtree_repeat_depth(first_child) > ts_subtree_repeat_depth(last_child)) {
-        self.ptr->repeat_depth = ts_subtree_repeat_depth(first_child) + 1;
-      } else {
-        self.ptr->repeat_depth = ts_subtree_repeat_depth(last_child) + 1;
-      }
+      uint32_t first_depth = ts_subtree_repeat_depth(first_child);
+      uint32_t last_depth = ts_subtree_repeat_depth(last_child);
+      self.ptr->repeat_depth = (first_depth > last_depth ? first_depth : last_depth) + 1;
     }
   }
 }
