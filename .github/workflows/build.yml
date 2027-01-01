@@ -242,7 +242,7 @@ jobs:
 
     - name: Build C library and Rust crate (illumos gmake)
       if: matrix.platform == 'illumos-x64'
-      uses: vmactions/omnios-vm@v1.3.8
+      uses: vmactions/omnios-vm@v1.3.9
       with:
         release: r151056-build
         copyback: false
