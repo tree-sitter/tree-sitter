@@ -1,6 +1,5 @@
 use crate::{
-    grammars::{InputGrammar, LexicalVariable, ProductionStore},
-    prepare_grammar::extract_tokens::ExtractedGrammarMeta,
+    grammars::{LexicalVariable, SyntaxGrammar},
     rules::{Alias, AliasMap, Symbol, SymbolView},
 };
 
@@ -20,33 +19,41 @@ struct SymbolStatus {
 //   ensures that the children of an `ERROR` node have symbols that are consistent with the way that
 //   they would appear in a valid syntax tree.
 pub(super) fn extract_default_aliases(
-    g: &InputGrammar,
-    meta: &ExtractedGrammarMeta,
+    syntax_grammar: &mut SyntaxGrammar,
     lexical_variables: &[LexicalVariable],
-    out: &mut ProductionStore,
 ) -> AliasMap {
     let mut terminal_status_list = vec![SymbolStatus::default(); lexical_variables.len()];
-    let mut non_terminal_status_list = vec![SymbolStatus::default(); g.variables.len()];
-    let mut external_status_list = vec![SymbolStatus::default(); meta.external_tokens.len()];
+    let mut non_terminal_status_list =
+        vec![SymbolStatus::default(); syntax_grammar.variables.len()];
+    let mut external_status_list =
+        vec![SymbolStatus::default(); syntax_grammar.external_tokens.len()];
+
+    let mut is_inlined = vec![false; syntax_grammar.variables.len()];
+    for symbol in &syntax_grammar.variables_to_inline {
+        if let Some(index) = symbol.non_terminal_index() {
+            is_inlined[usize::from(index)] = true;
+        }
+    }
 
     // For each grammar symbol, find all of the aliases under which the symbol appears,
     // and determine whether or not the symbol ever appears *unaliased*.
-    for prod in &out.productions {
-        for step in &out.steps[prod.step_range()] {
+    for prod in &syntax_grammar.productions {
+        for step in &syntax_grammar.steps[prod.step_range()] {
             let symbol = step.symbol();
             let status = match symbol.view() {
                 SymbolView::External(index) => &mut external_status_list[usize::from(index)],
-                SymbolView::NonTerminal(index) => &mut non_terminal_status_list[usize::from(index)],
+                SymbolView::NonTerminal(index) => {
+                    // Default aliases don't work for inlined variables.
+                    if is_inlined[usize::from(index)] {
+                        continue;
+                    }
+                    &mut non_terminal_status_list[usize::from(index)]
+                }
                 SymbolView::Terminal(index) => &mut terminal_status_list[usize::from(index)],
                 SymbolView::End | SymbolView::EndOfNonTerminalExtra => {
                     panic!("Unexpected end token")
                 }
             };
-
-            // Default aliases don't work for inlined variables.
-            if meta.inline.contains(&symbol) {
-                continue;
-            }
 
             if let Some(alias) = step.alias() {
                 if let Some(count_for_alias) = status
@@ -64,7 +71,7 @@ pub(super) fn extract_default_aliases(
         }
     }
 
-    for symbol in &meta.extra_symbols {
+    for symbol in &syntax_grammar.extra_symbols {
         let status = match symbol.view() {
             SymbolView::External(index) => &mut external_status_list[usize::from(index)],
             SymbolView::NonTerminal(index) => &mut non_terminal_status_list[usize::from(index)],
@@ -77,18 +84,18 @@ pub(super) fn extract_default_aliases(
     }
 
     let symbols_with_statuses = terminal_status_list
-        .iter_mut()
+        .iter()
         .enumerate()
         .map(|(i, status)| (Symbol::terminal(i), status))
         .chain(
             non_terminal_status_list
-                .iter_mut()
+                .iter()
                 .enumerate()
                 .map(|(i, status)| (Symbol::non_terminal(i), status)),
         )
         .chain(
             external_status_list
-                .iter_mut()
+                .iter()
                 .enumerate()
                 .map(|(i, status)| (Symbol::external(i), status)),
         );
@@ -98,49 +105,38 @@ pub(super) fn extract_default_aliases(
     // default aliases in a map that will be returned.
     let mut result = AliasMap::default();
     for (symbol, status) in symbols_with_statuses {
-        if status.appears_unaliased {
-            status.aliases.clear();
-        } else if let Some(default_entry) = status
-            .aliases
-            .iter()
-            .enumerate()
-            .max_by_key(|(i, (_, count))| (count, -(*i as i64)))
-            .map(|(_, entry)| *entry)
+        if !status.appears_unaliased
+            && let Some(default_alias) = status
+                .aliases
+                .iter()
+                .enumerate()
+                .max_by_key(|(i, (_, count))| (count, -(*i as i64)))
+                .map(|(_, (alias, _))| *alias)
         {
-            status.aliases.clear();
-            status.aliases.push(default_entry);
-            result.insert(symbol, default_entry.0);
+            result.insert(symbol, default_alias);
         }
     }
 
     // Wherever a symbol is aliased as its default alias, remove the usage of the alias,
     // because it will now be redundant.
     let mut alias_positions_to_clear = Vec::new();
-    for &(p_start, p_end) in &out.var_prods {
+    for &(p_start, p_end) in &syntax_grammar.var_prods {
         alias_positions_to_clear.clear();
 
-        let productions = &out.productions[p_start as usize..p_end as usize];
+        let productions = &syntax_grammar.productions[p_start as usize..p_end as usize];
         for (i, prod) in productions.iter().enumerate() {
-            for (j, step) in out.steps[prod.step_range()].iter().enumerate() {
-                let symbol = step.symbol();
-                let status = match symbol.view() {
-                    SymbolView::External(index) => &external_status_list[usize::from(index)],
-                    SymbolView::Terminal(index) => &terminal_status_list[usize::from(index)],
-                    SymbolView::NonTerminal(index) => &non_terminal_status_list[usize::from(index)],
-                    SymbolView::End | SymbolView::EndOfNonTerminalExtra => {
-                        panic!("Unexpected end token")
-                    }
-                };
-
+            for (j, step) in syntax_grammar.steps[prod.step_range()].iter().enumerate() {
                 // If this step is aliased as the symbol's default alias, then remove that alias.
-                if step.alias().is_some() && step.alias() == status.aliases.first().map(|t| t.0) {
+                if let Some(alias) = step.alias()
+                    && result.get(&step.symbol()) == Some(&alias)
+                {
                     let mut other_productions_must_use_this_alias_at_this_index = false;
                     for (other_i, other_prod) in productions.iter().enumerate() {
-                        let other_steps = &out.steps[other_prod.step_range()];
+                        let other_steps = &syntax_grammar.steps[other_prod.step_range()];
                         if other_i != i
                             && other_steps.len() > j
-                            && other_steps[j].alias() == step.alias()
-                            && result.get(&other_steps[j].symbol()) != step.alias().as_ref()
+                            && other_steps[j].alias() == Some(alias)
+                            && result.get(&other_steps[j].symbol()) != Some(&alias)
                         {
                             other_productions_must_use_this_alias_at_this_index = true;
                             break;
@@ -155,7 +151,7 @@ pub(super) fn extract_default_aliases(
         }
 
         for &step_index in &alias_positions_to_clear {
-            out.steps[step_index].set_alias(None);
+            syntax_grammar.steps[step_index].set_alias(None);
         }
     }
 
@@ -166,16 +162,16 @@ pub(super) fn extract_default_aliases(
 mod tests {
     use super::*;
     use crate::{
-        grammars::{Production, ProductionStep, Variable, VariableType},
+        grammars::{Production, ProductionStep, SyntaxVariable, VariableType},
         nfa::NfaStateId,
-        rules::{Precedence, RulePool},
+        rules::Precedence,
+        strpool::StrPool,
     };
 
     #[test]
     fn test_extract_simple_aliases() {
-        let mut pool = RulePool::default();
+        let mut pool = StrPool::default();
         let dummy = pool.intern("_");
-        let root = pool.blank();
 
         let mut lexical_variables = Vec::new();
         let t0 = add_lexical_variable(&mut pool, &mut lexical_variables, "t0");
@@ -199,34 +195,38 @@ mod tests {
             aliased(&mut pool, t3, "a6"),
         ];
 
-        let mut out = ProductionStore::default();
+        let mut syntax_grammar = SyntaxGrammar {
+            variables: (0..2)
+                .map(|_| SyntaxVariable {
+                    name: dummy,
+                    kind: VariableType::Named,
+                })
+                .collect(),
+            ..Default::default()
+        };
         for steps in [v1, v2] {
-            let ps = out.productions.len() as u32;
-            let steps_start = out.steps.len() as u32;
-            out.steps.extend_from_slice(&steps);
-            out.productions.push(Production {
+            let ps = syntax_grammar.productions.len() as u32;
+            let steps_start = syntax_grammar.steps.len() as u32;
+            syntax_grammar.steps.extend_from_slice(&steps);
+            syntax_grammar.productions.push(Production {
                 steps_start,
                 steps_len: steps.len() as u32,
                 dynamic_precedence: 0,
                 requires_eof_lookahead: false,
             });
-            out.var_prods.push((ps, out.productions.len() as u32));
+            syntax_grammar
+                .var_prods
+                .push((ps, syntax_grammar.productions.len() as u32));
         }
 
-        let g = InputGrammar {
-            variables: (0..2).map(|_| Variable { name: dummy, root }).collect(),
-            pool,
-            ..Default::default()
-        };
-        let meta = ExtractedGrammarMeta::default();
-        let pool_map = extract_default_aliases(&g, &meta, &lexical_variables, &mut out);
+        let pool_map = extract_default_aliases(&mut syntax_grammar, &lexical_variables);
 
         // t0 -> a1, t2 -> a3 (v1 wins the tie from appearing first), t3 -> a6 (used twice)
         // t1 -> none (appears unaliased in v2).
         let default = |s| {
             pool_map
                 .get(&s)
-                .map(|a| (g.pool.resolve(a.value), a.is_named))
+                .map(|a| (pool.resolve(a.value), a.is_named))
         };
         assert_eq!(pool_map.len(), 3);
         assert_eq!(default(Symbol::terminal(0)), Some(("a1", true)));
@@ -236,9 +236,9 @@ mod tests {
 
         // Steps carrying their symbol's default are cleared. The rest keep their alias.
         let step_alias = |i: usize| {
-            out.steps[i]
+            syntax_grammar.steps[i]
                 .alias()
-                .map(|a| (g.pool.resolve(a.value), a.is_named))
+                .map(|a| (pool.resolve(a.value), a.is_named))
         };
         assert_eq!(step_alias(0), None); //               v1 t0(a1) = default
         assert_eq!(step_alias(1), Some(("a2", true))); // v1 t1(a2), no default
@@ -252,7 +252,7 @@ mod tests {
     }
 
     fn add_lexical_variable(
-        pool: &mut RulePool,
+        pool: &mut StrPool,
         variables: &mut Vec<LexicalVariable>,
         name: &str,
     ) -> Symbol {
@@ -266,7 +266,7 @@ mod tests {
         symbol
     }
 
-    fn aliased(pool: &mut RulePool, symbol: Symbol, name: &str) -> ProductionStep {
+    fn aliased(pool: &mut StrPool, symbol: Symbol, name: &str) -> ProductionStep {
         let value = pool.intern(name);
         ProductionStep::pack(
             symbol,

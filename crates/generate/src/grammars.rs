@@ -7,14 +7,11 @@ use super::{
 use crate::{
     nfa::NfaState,
     node_types::ChildType,
-    rules::{
-        Alias, AliasMap, Associativity, ExternalTokenIndex, NonTerminalIndex, Precedence, RuleId,
-        RulePool, SymbolType, SymbolView, TerminalIndex,
-    },
+    rules::{Alias, AliasMap, Associativity, NonTerminalIndex, Precedence, RuleId, RulePool},
     strpool::StrId,
 };
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum VariableType {
     Hidden,
     Auxiliary,
@@ -77,12 +74,12 @@ pub struct LexicalGrammar {
     pub has_null_character: bool,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct ProductionStep {
-    pub sym_index: u32,
+    pub symbol: Symbol,
     pub prec_val: i32,
-    pub alias: u32,
-    pub field: u32,
+    pub alias: Option<StrId>,
+    pub field: Option<StrId>,
     pub reserved: u16,
     pub flags: u8,
 }
@@ -91,29 +88,27 @@ const _: () = assert!(std::mem::size_of::<ProductionStep>() == 20);
 
 #[rustfmt::skip]
 impl ProductionStep {
-    // `FStep::flags` bit layout
-    //     - 0-2 kind (`SymbolType`)
-    //     - 3-4 precedence tag (None 00, Integer 01, Name 10)
-    //     - 5-6 associativity  (None 00, Left 01, Right 10)
-    //     - 7   alias `is_named`
-    pub(crate) const KIND_MASK: u8    = 0b0000_0111;
-    pub(crate) const PREC_INTEGER: u8 = 0b0000_1000;
-    pub(crate) const PREC_NAME: u8    = 0b0001_0000;
-    pub(crate) const PREC_MASK: u8    = 0b0001_1000;
-    pub(crate) const ASSOC_LEFT: u8   = 0b0010_0000;
-    pub(crate) const ASSOC_RIGHT: u8  = 0b0100_0000;
-    pub(crate) const ASSOC_MASK: u8   = 0b0110_0000;
-    pub(crate) const ALIAS_NAMED: u8  = 0b1000_0000;
+    // `ProductionStep::flags` bit layout
+    //     - 0-1 precedence tag (None 00, Integer 01, Name 10)
+    //     - 2-3 associativity  (None 00, Left 01, Right 10)
+    //     - 4   alias `is_named`
+    pub(crate) const PREC_INTEGER: u8 = 0b0000_0001;
+    pub(crate) const PREC_NAME: u8    = 0b0000_0010;
+    pub(crate) const PREC_MASK: u8    = 0b0000_0011;
+    pub(crate) const ASSOC_LEFT: u8   = 0b0000_0100;
+    pub(crate) const ASSOC_RIGHT: u8  = 0b0000_1000;
+    pub(crate) const ASSOC_MASK: u8   = 0b0000_1100;
+    pub(crate) const ALIAS_NAMED: u8  = 0b0001_0000;
 
-    /// `FStep::reserved` sentinel, meaning no reserved word set at all. Only the augmented
-    /// start production carries it, and it must never index the reserved-sets table.
+    /// `ProductionStep::reserved` sentinel, meaning no reserved word set at all. Only the
+    /// augmented start production carries it, and it must never index the reserved-sets table.
     pub const NO_RESERVED_WORDS: u16 = u16::MAX;
 }
 
 impl ProductionStep {
-    /// Pack a production step's components into its flat `FStep` representation.
+    /// Pack a production step's components into its compact representation.
     #[must_use]
-    pub fn pack(
+    pub const fn pack(
         symbol: Symbol,
         prec: Precedence,
         assoc: Option<Associativity>,
@@ -121,44 +116,30 @@ impl ProductionStep {
         field: Option<StrId>,
         reserved: u16,
     ) -> Self {
-        let (kind, sym_index) = match symbol.view() {
-            SymbolView::External(index) => (SymbolType::External, index.into()),
-            SymbolView::End => (SymbolType::End, 0),
-            SymbolView::EndOfNonTerminalExtra => (SymbolType::EndOfNonTerminalExtra, 0),
-            SymbolView::Terminal(index) => (SymbolType::Terminal, index.into()),
-            SymbolView::NonTerminal(index) => (SymbolType::NonTerminal, index.into()),
-        };
         let mut step = Self {
-            sym_index,
+            symbol,
+            prec_val: 0,
+            alias: None,
+            field,
             reserved,
-            flags: kind as u8,
-            ..Default::default()
+            flags: 0,
         };
         step.set_precedence(prec);
         step.set_associativity(assoc);
         step.set_alias(alias);
-        step.set_field(field);
         step
     }
 
+    #[inline]
     #[must_use]
     pub const fn symbol(self) -> Symbol {
-        match self.flags & Self::KIND_MASK {
-            0 => ExternalTokenIndex::new(self.sym_index).symbol(),
-            1 => Symbol::End,
-            2 => Symbol::EndOfNonTerminalExtra,
-            3 => TerminalIndex::new(self.sym_index).symbol(),
-            _ => NonTerminalIndex::new(self.sym_index).symbol(),
-        }
+        self.symbol
     }
 
+    #[inline]
     #[must_use]
     pub const fn non_terminal_index(self) -> Option<NonTerminalIndex> {
-        if self.flags & Self::KIND_MASK == SymbolType::NonTerminal as u8 {
-            Some(NonTerminalIndex::new(self.sym_index))
-        } else {
-            None
-        }
+        self.symbol.non_terminal_index()
     }
 
     #[must_use]
@@ -198,30 +179,40 @@ impl ProductionStep {
         self.flags = (self.flags & !Self::ASSOC_MASK) | bits;
     }
 
+    #[inline]
     #[must_use]
-    pub fn alias(self) -> Option<Alias> {
-        (self.alias != 0).then(|| Alias {
-            value: StrId::from_raw(self.alias),
-            is_named: self.flags & Self::ALIAS_NAMED != 0,
-        })
+    pub const fn alias(self) -> Option<Alias> {
+        match self.alias {
+            Some(value) => Some(Alias {
+                value,
+                is_named: self.flags & Self::ALIAS_NAMED != 0,
+            }),
+            None => None,
+        }
     }
 
-    pub fn set_alias(&mut self, alias: Option<Alias>) {
-        self.alias = alias.map_or(0, |a| a.value.raw());
-        self.set_alias_named(alias.is_some_and(|a| a.is_named));
+    pub const fn set_alias(&mut self, alias: Option<Alias>) {
+        if let Some(a) = alias {
+            self.alias = Some(a.value);
+            self.set_alias_named(a.is_named);
+        } else {
+            self.alias = None;
+            self.set_alias_named(false);
+        }
     }
 
     pub const fn set_alias_named(&mut self, named: bool) {
         self.flags = (self.flags & !Self::ALIAS_NAMED) | if named { Self::ALIAS_NAMED } else { 0 };
     }
 
+    #[inline]
     #[must_use]
-    pub fn field(self) -> Option<StrId> {
-        (self.field != 0).then(|| StrId::from_raw(self.field))
+    pub const fn field(self) -> Option<StrId> {
+        self.field
     }
 
-    pub fn set_field(&mut self, field: Option<StrId>) {
-        self.field = field.map_or(0, StrId::raw);
+    pub const fn set_field(&mut self, field: Option<StrId>) {
+        self.field = field;
     }
 
     pub fn child_type(&self, default_aliases: &AliasMap) -> ChildType {
@@ -237,8 +228,11 @@ impl ProductionStep {
 
 // Extracted syntax grammar
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+#[repr(transparent)]
 pub struct ReservedWordSetId(pub u32);
+
+crate::impl_u32_slice_hash!(ReservedWordSetId);
 
 impl std::fmt::Display for ReservedWordSetId {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -274,23 +268,6 @@ impl Production {
             dynamic_precedence: self.dynamic_precedence,
             requires_eof_lookahead: self.requires_eof_lookahead,
         }
-    }
-}
-
-/// Flattened output: one backing store of steps, productions as `[start, len)`
-/// ranges into it, and per-variable production ranges.
-#[derive(Clone, Default)]
-pub struct ProductionStore {
-    pub steps: Vec<ProductionStep>,
-    pub productions: Vec<Production>,
-    pub var_prods: Vec<(u32, u32)>,
-}
-
-impl ProductionStore {
-    /// The production at this position in [`Self::productions`].
-    #[must_use]
-    pub fn production(&self, id: u32) -> ProdRef<'_> {
-        self.productions[id as usize].contents(&self.steps)
     }
 }
 

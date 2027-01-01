@@ -120,7 +120,6 @@ streaming-iterator = "0.1.9"
 tempfile = "3.25.0"
 thiserror = "2.0.18"
 tiny_http = "0.12.0"
-topological-sort = "0.2.2"
 walkdir = "2.5.0"
 
 tree-sitter = { path = "./lib", version = "0.28.0" }

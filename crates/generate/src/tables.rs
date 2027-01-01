@@ -1,17 +1,23 @@
 use std::{collections::BTreeMap, hash::BuildHasher as _};
 
 use super::{
-    nfa::CharacterSet,
+    nfa::CharacterSetId,
+    nonmax::NonMaxU32,
     rules::{Alias, Symbol, TokenSet},
     strpool::StrId,
 };
 
+/// The index of a production's aliases and field map in [`ParseTable::production_infos`].
 pub type ProductionInfoId = u32;
+/// The index of a parse state in [`ParseTable::states`].
 pub type ParseStateId = u32;
+/// The index of a lex state in [`LexTable::states`].
 pub type LexStateId = u32;
+/// The id of a parse state's core: the items of its kernel, without their lookaheads.
+pub type CoreId = u32;
 
 use hashbrown::{HashTable, hash_table};
-use rustc_hash::{FxBuildHasher, FxHashMap};
+use rustc_hash::FxBuildHasher;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ParseAction {
@@ -47,7 +53,7 @@ impl GotoAction {
 }
 
 /// Action list for one parse table entry. Holds entries with <= 1 action inline.
-#[derive(Clone, Debug, Default, Eq)]
+#[derive(Clone, Debug, Default)]
 pub enum ActionList {
     #[default]
     Empty,
@@ -56,6 +62,7 @@ pub enum ActionList {
 }
 
 impl ActionList {
+    #[inline]
     pub fn push(&mut self, action: ParseAction) {
         match self {
             Self::Empty => *self = Self::One(action),
@@ -64,6 +71,7 @@ impl ActionList {
         }
     }
 
+    #[inline]
     pub fn pop(&mut self) -> Option<ParseAction> {
         match self {
             Self::Empty => None,
@@ -74,10 +82,6 @@ impl ActionList {
             }
             Self::Many(actions) => actions.pop(),
         }
-    }
-
-    pub fn clear(&mut self) {
-        *self = Self::Empty;
     }
 
     pub fn keep_last(&mut self) {
@@ -99,6 +103,8 @@ impl ActionList {
 
 impl std::ops::Deref for ActionList {
     type Target = [ParseAction];
+
+    #[inline]
     fn deref(&self) -> &[ParseAction] {
         match self {
             Self::Empty => &[],
@@ -109,6 +115,7 @@ impl std::ops::Deref for ActionList {
 }
 
 impl std::ops::DerefMut for ActionList {
+    #[inline]
     fn deref_mut(&mut self) -> &mut [ParseAction] {
         match self {
             Self::Empty => &mut [],
@@ -118,30 +125,13 @@ impl std::ops::DerefMut for ActionList {
     }
 }
 
-impl PartialEq for ActionList {
-    fn eq(&self, other: &Self) -> bool {
-        self[..] == other[..]
-    }
-}
-
-impl std::hash::Hash for ActionList {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        self[..].hash(state);
-    }
-}
-
-impl<'a> IntoIterator for &'a ActionList {
-    type Item = &'a ParseAction;
-    type IntoIter = std::slice::Iter<'a, ParseAction>;
-    fn into_iter(self) -> Self::IntoIter {
-        self.iter()
-    }
-}
-
 /// Index into [`ActionListPool::ranges`], with the high bit indicating whether the
 /// given [`ActionList`] is reusable.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(transparent)]
 pub struct ActionListId(u32);
+
+crate::impl_u32_slice_hash!(ActionListId);
 
 impl ActionListId {
     /// [`ActionListPool`] holds one entry per unique action list. In practice, there
@@ -173,11 +163,43 @@ struct ListRange {
     len: u32,
 }
 
+/// Shift-shape classification of an entry in [`ActionListPool`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ActionListShifts {
+    /// Contains no `Shift` actions (deduplicated, so compatible iff pool indices match).
+    None,
+    /// Singleton `[ParseAction::Shift { state, is_repetition: false }]`.
+    Single(ParseStateId),
+    /// Repetition shift or multi-action list containing at least one `Shift`.
+    Other,
+}
+
+impl ActionListShifts {
+    fn classify(list: &[ParseAction]) -> Self {
+        match list {
+            [
+                ParseAction::Shift {
+                    state,
+                    is_repetition: false,
+                },
+            ] => Self::Single(*state),
+            actions
+                if actions
+                    .iter()
+                    .any(|action| matches!(action, ParseAction::Shift { .. })) =>
+            {
+                Self::Other
+            }
+            _ => Self::None,
+        }
+    }
+}
+
 /// De-duped storage for the parse table's terminal action lists.
 ///
 /// Every `(state, terminal)` entry has an action list, but across a grammar typically
 /// 98-99% of these lists are duplicates. Each entry holds an [`ActionListId`] pointing
-/// into  [`Self::ranges`], which points to a representative slice into [`Self::actions`].
+/// into [`Self::ranges`], which points to a representative slice into [`Self::actions`].
 ///
 /// The parse table builder interns each state's lists into this pool as it completes the
 /// state (every inline becomes an id). `minimize` then rewrites shift targets at the pool
@@ -187,7 +209,26 @@ struct ListRange {
 pub struct ActionListPool {
     actions: Vec<ParseAction>,
     ranges: Vec<ListRange>,
+    /// Shift-shape classification parallel to [`Self::ranges`], kept in lockstep by
+    /// [`Self::push`], [`Self::remap_marked_state_ids`], and [`Self::canonicalize`].
+    shifts: Vec<ActionListShifts>,
     remap_scratch: Vec<bool>,
+}
+
+/// Fast deduplicator for [`ActionListPool::intern`].
+///
+/// Most terminal entries are singletons: `ShiftExtra`, non-repetition `Shift`,
+/// or a `Reduce` repeated across many consecutive lookaheads in a state.
+/// `ShiftExtra` and non-repetition `Shift` singletons are tracked in dedicated
+/// direct slots (never entering the hash table), other singletons check a
+/// 1-entry last-seen cache, and remaining lists are deduplicated by 4-byte
+/// pool index in a `HashTable`.
+#[derive(Default)]
+pub struct ActionListInterner {
+    table: HashTable<u32>,
+    shift_ids: Vec<Option<NonMaxU32>>,
+    shift_extra_id: Option<NonMaxU32>,
+    last_one: Option<(ParseAction, u32)>,
 }
 
 impl ActionListPool {
@@ -199,6 +240,7 @@ impl ActionListPool {
             offset,
             len: list.len() as u32,
         });
+        self.shifts.push(ActionListShifts::classify(list));
         index
     }
 
@@ -207,59 +249,140 @@ impl ActionListPool {
         &self.actions[range.offset as usize..(range.offset + range.len) as usize]
     }
 
+    #[inline]
+    pub fn shifts(&self, id: ActionListId) -> ActionListShifts {
+        self.shifts[id.index()]
+    }
+
     pub const fn len(&self) -> usize {
         self.ranges.len()
     }
 
-    pub fn intern(&mut self, dedup: &mut FxHashMap<ActionList, u32>, list: ActionList) -> u32 {
-        if let Some(&index) = dedup.get(&list) {
-            index
-        } else {
-            let index = self.push(&list);
-            dedup.insert(list, index);
-            index
+    #[inline]
+    pub fn intern(&mut self, dedup: &mut ActionListInterner, list: &[ParseAction]) -> u32 {
+        if let &[action] = list {
+            match action {
+                ParseAction::ShiftExtra => {
+                    if let Some(id) = dedup.shift_extra_id {
+                        return id.get();
+                    }
+                    let id = self.push(list);
+                    dedup.shift_extra_id = NonMaxU32::new(id);
+                    return id;
+                }
+                ParseAction::Shift {
+                    state,
+                    is_repetition: false,
+                } => {
+                    let s = state as usize;
+                    if let Some(Some(id)) = dedup.shift_ids.get(s) {
+                        return id.get();
+                    }
+                    let id = self.push(list);
+                    if s >= dedup.shift_ids.len() {
+                        dedup.shift_ids.resize(s + 1, None);
+                    }
+                    dedup.shift_ids[s] = NonMaxU32::new(id);
+                    return id;
+                }
+                _ => {
+                    if let Some((last_action, last_id)) = dedup.last_one
+                        && last_action == action
+                    {
+                        return last_id;
+                    }
+                    let id = self.intern_table(dedup, list);
+                    dedup.last_one = Some((action, id));
+                    return id;
+                }
+            }
+        }
+        self.intern_table(dedup, list)
+    }
+
+    fn intern_table(&mut self, dedup: &mut ActionListInterner, list: &[ParseAction]) -> u32 {
+        let hash = FxBuildHasher.hash_one(list);
+        let actions = &self.actions;
+        let ranges = &self.ranges;
+        let slice_of = |idx: u32| {
+            let range = ranges[idx as usize];
+            &actions[range.offset as usize..(range.offset + range.len) as usize]
+        };
+        match dedup.table.entry(
+            hash,
+            |&idx| slice_of(idx) == list,
+            |&idx| FxBuildHasher.hash_one(slice_of(idx)),
+        ) {
+            hash_table::Entry::Occupied(entry) => *entry.get(),
+            hash_table::Entry::Vacant(entry) => {
+                let index = self.push(list);
+                entry.insert(index);
+                index
+            }
+        }
+    }
+
+    fn remap_marked_state_ids(&mut self, mut f: impl FnMut(ParseStateId) -> ParseStateId) {
+        for (index, (&range, shifts)) in self.ranges.iter().zip(&mut self.shifts).enumerate() {
+            if !self.remap_scratch[index] {
+                continue;
+            }
+            match shifts {
+                ActionListShifts::None => {}
+                ActionListShifts::Single(state) => {
+                    let new_state = f(*state);
+                    *state = new_state;
+                    self.actions[range.offset as usize] = ParseAction::Shift {
+                        state: new_state,
+                        is_repetition: false,
+                    };
+                }
+                ActionListShifts::Other => {
+                    for action in &mut self.actions
+                        [range.offset as usize..(range.offset + range.len) as usize]
+                    {
+                        if let ParseAction::Shift { state, .. } = action {
+                            *state = f(*state);
+                        }
+                    }
+                }
+            }
         }
     }
 
     pub fn canonicalize(&mut self, states: &mut [ParseState]) {
         let old_actions = std::mem::take(&mut self.actions);
         let old_ranges = std::mem::take(&mut self.ranges);
-        let mut ids = FxHashMap::default();
+        self.shifts.clear();
+        let mut ids = ActionListInterner::default();
         // render's "no action" default
-        self.intern(&mut ids, ActionList::Empty);
-        let mut old_to_new = vec![u32::MAX; old_ranges.len()];
+        self.intern(&mut ids, &[]);
+        let mut old_to_new: Vec<Option<NonMaxU32>> = vec![None; old_ranges.len()];
         for state in states {
             for id in state.terminal_entries.ids_mut() {
                 let old_index = id.index();
-                let mut new_index = old_to_new[old_index];
-                // INVARIANT: [`ParseTableEntry::index`] can never return `u32::MAX`
-                if new_index == u32::MAX {
+                let new_index = if let Some(mapped) = old_to_new[old_index] {
+                    mapped.get()
+                } else {
                     let range = old_ranges[old_index];
-                    let list = ActionList::from_slice(
-                        &old_actions[range.offset as usize..(range.offset + range.len) as usize],
-                    );
-                    new_index = self.intern(&mut ids, list);
-                    old_to_new[old_index] = new_index;
-                }
+                    let list =
+                        &old_actions[range.offset as usize..(range.offset + range.len) as usize];
+                    let mapped = self.intern(&mut ids, list);
+                    old_to_new[old_index] = NonMaxU32::new(mapped);
+                    mapped
+                };
                 *id = ActionListId::new(new_index, id.reusable());
             }
         }
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct ParseTableEntry {
-    pub actions: ActionList,
-    pub reusable: bool,
-}
-
-/// A parse state's entries, one per symbol, sorted by symbol.
-#[derive(Clone, Debug)]
-pub struct ParseStateEntries<V>(Vec<(Symbol, V)>);
-
 /// Index into [`SymbolListPool::ranges`].
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(transparent)]
 pub struct SymbolListId(u32);
+
+crate::impl_u32_slice_hash!(SymbolListId);
 
 impl SymbolListId {
     #[must_use]
@@ -378,20 +501,6 @@ impl TerminalEntries {
         pool.get(self.symbols)
     }
 
-    pub fn iter<'a>(
-        &'a self,
-        pool: &'a SymbolListPool,
-    ) -> impl Iterator<Item = (&'a Symbol, &'a ActionListId)> {
-        self.keys(pool).iter().zip(&self.ids)
-    }
-
-    pub fn iter_mut<'a>(
-        &'a mut self,
-        pool: &'a SymbolListPool,
-    ) -> impl Iterator<Item = (&'a Symbol, &'a mut ActionListId)> {
-        pool.get(self.symbols).iter().zip(&mut self.ids)
-    }
-
     #[must_use]
     pub fn contains_key(&self, pool: &SymbolListPool, symbol: Symbol) -> bool {
         self.keys(pool).binary_search(&symbol).is_ok()
@@ -401,7 +510,7 @@ impl TerminalEntries {
     pub fn insert(&mut self, pool: &mut SymbolListPool, symbol: Symbol, id: ActionListId) {
         match self.keys(pool).binary_search(&symbol) {
             Ok(index) => self.ids[index] = id,
-            Err(_) => self.insert_sorted(pool, &[(symbol, id)]),
+            Err(_) => self.insert_sorted(pool, &[(symbol, id)], &mut Vec::new()),
         }
     }
 
@@ -410,6 +519,7 @@ impl TerminalEntries {
         &mut self,
         pool: &mut SymbolListPool,
         new_entries: &[(Symbol, ActionListId)],
+        merged_symbols: &mut Vec<Symbol>,
     ) {
         debug_assert!(new_entries.is_sorted_by(|a, b| a.0 < b.0));
         if new_entries.is_empty() {
@@ -422,7 +532,8 @@ impl TerminalEntries {
                 .all(|(symbol, _)| symbols.binary_search(symbol).is_err()),
         );
         let len = symbols.len() + new_entries.len();
-        let mut merged_symbols = Vec::with_capacity(len);
+        merged_symbols.clear();
+        merged_symbols.reserve(len);
         let mut merged_ids = Vec::with_capacity(len);
         let mut new_entries = new_entries.iter().peekable();
         for (&symbol, &id) in symbols.iter().zip(&self.ids) {
@@ -437,27 +548,23 @@ impl TerminalEntries {
             merged_symbols.push(new_symbol);
             merged_ids.push(new_id);
         }
-        self.symbols = pool.intern(&merged_symbols);
+        self.symbols = pool.intern(merged_symbols);
         self.ids = merged_ids;
     }
 }
 
-/// A parse state's non-terminal entries: what to do after reducing to each non-terminal.
-pub type NonterminalEntries = ParseStateEntries<GotoAction>;
+/// A parse state's non-terminal entries: what to do after reducing to each non-terminal,
+/// sorted by symbol.
+#[derive(Clone, Debug, Default)]
+pub struct NonterminalEntries(Vec<(Symbol, GotoAction)>);
 
-impl<V> Default for ParseStateEntries<V> {
-    fn default() -> Self {
-        Self(Vec::new())
-    }
-}
-
-impl<V> ParseStateEntries<V> {
+impl NonterminalEntries {
     #[must_use]
     pub const fn len(&self) -> usize {
         self.0.len()
     }
 
-    pub fn iter(&self) -> impl Iterator<Item = (&Symbol, &V)> {
+    pub fn iter(&self) -> impl Iterator<Item = (&Symbol, &GotoAction)> {
         self.0.iter().map(|(symbol, value)| (symbol, value))
     }
 
@@ -471,21 +578,26 @@ impl<V> ParseStateEntries<V> {
     }
 
     #[must_use]
-    pub fn get(&self, symbol: Symbol) -> Option<&V> {
+    pub fn get(&self, symbol: Symbol) -> Option<&GotoAction> {
         let index = self.position(symbol).ok()?;
         Some(&self.0[index].1)
     }
 
     /// Sets the value for `symbol`.
-    pub fn insert(&mut self, symbol: Symbol, value: V) {
+    pub fn insert(&mut self, symbol: Symbol, value: GotoAction) {
         match self.position(symbol) {
             Ok(index) => self.0[index].1 = value,
             Err(index) => self.0.insert(index, (symbol, value)),
         }
     }
 
+    /// Sets the action of the entry at `index`.
+    pub fn set_at(&mut self, index: usize, value: GotoAction) {
+        self.0[index].1 = value;
+    }
+
     /// Adds an entry for `symbol`, which must sort after every symbol these have.
-    pub fn push(&mut self, symbol: Symbol, value: V) {
+    pub fn push(&mut self, symbol: Symbol, value: GotoAction) {
         debug_assert!(self.0.last().is_none_or(|&(last, _)| last < symbol));
         self.0.push((symbol, value));
     }
@@ -495,16 +607,17 @@ impl<V> ParseStateEntries<V> {
     }
 
     #[must_use]
-    pub fn as_slice(&self) -> &[(Symbol, V)] {
+    pub fn as_slice(&self) -> &[(Symbol, GotoAction)] {
         &self.0
     }
 
     /// Merges `other` into these entries, both sorted by symbol, keeping this one's entry for a
     /// symbol both have. `new_entries` is a buffer for `other`'s entries that this one lacks.
-    pub fn merge_sorted(&mut self, other: &[(Symbol, V)], new_entries: &mut Vec<(Symbol, V)>)
-    where
-        V: Copy,
-    {
+    pub fn merge_sorted(
+        &mut self,
+        other: &[(Symbol, GotoAction)],
+        new_entries: &mut Vec<(Symbol, GotoAction)>,
+    ) {
         // Most merges are between lists with the same symbols.
         if self.0.len() == other.len()
             && self
@@ -532,10 +645,7 @@ impl<V> ParseStateEntries<V> {
 
     /// Inserts `new_entries`, sorted by symbol, into `self`, also sorted by symbol, which
     /// have none of their symbols.
-    pub fn insert_sorted(&mut self, new_entries: &[(Symbol, V)])
-    where
-        V: Copy,
-    {
+    pub fn insert_sorted(&mut self, new_entries: &[(Symbol, GotoAction)]) {
         debug_assert!(new_entries.is_sorted_by_key(|&(symbol, _)| symbol));
         let Some(&filler) = new_entries.first() else {
             return;
@@ -553,15 +663,6 @@ impl<V> ParseStateEntries<V> {
     }
 }
 
-impl<V> IntoIterator for ParseStateEntries<V> {
-    type Item = (Symbol, V);
-    type IntoIter = std::vec::IntoIter<(Symbol, V)>;
-
-    fn into_iter(self) -> Self::IntoIter {
-        self.0.into_iter()
-    }
-}
-
 #[derive(Clone, Debug, Default)]
 pub struct ParseState {
     pub id: ParseStateId,
@@ -570,11 +671,11 @@ pub struct ParseState {
     pub reserved_words: TokenSet,
     pub lex_state_id: LexStateId,
     pub external_lex_state_id: LexStateId,
-    pub core_id: u32,
+    pub core_id: CoreId,
     pub has_eof_gated_reduce: bool,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct FieldLocation {
     pub index: u32,
     pub inherited: bool,
@@ -603,27 +704,16 @@ pub struct AdvanceAction {
     pub in_main_token: bool,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LexState {
     pub accept_action: Option<Symbol>,
-    pub eof_action: Option<AdvanceAction>,
-    pub advance_actions: Vec<(CharacterSet, AdvanceAction)>,
+    pub eof_state: Option<LexStateId>,
+    pub advance_actions: Vec<(CharacterSetId, AdvanceAction)>,
 }
 
 #[derive(Debug, PartialEq, Eq, Default)]
 pub struct LexTable {
     pub states: Vec<LexState>,
-}
-
-impl ParseTableEntry {
-    #[must_use]
-    #[allow(clippy::new_without_default)]
-    pub const fn new() -> Self {
-        Self {
-            reusable: true,
-            actions: ActionList::Empty,
-        }
-    }
 }
 
 impl ParseState {
@@ -654,49 +744,27 @@ impl ParseState {
                 }
             }))
     }
-
-    pub fn update_nonterminal_references<F>(&mut self, mut f: F)
-    where
-        F: FnMut(ParseStateId, &Self) -> ParseStateId,
-    {
-        let mut updates = Vec::new();
-        for (index, (_, action)) in self.nonterminal_entries.iter().enumerate() {
-            if let GotoAction::Goto(other_state) = action {
-                let result = f(*other_state, self);
-                if result != *other_state {
-                    updates.push((index, result));
-                }
-            }
-        }
-        for (index, new_state) in updates {
-            self.nonterminal_entries.0[index].1 = GotoAction::Goto(new_state);
-        }
-    }
 }
 
 impl ParseTable {
-    pub fn remap_terminal_references(&mut self, mut f: impl FnMut(ParseStateId) -> ParseStateId) {
+    /// Remaps every referenced [`ParseStateId`] in both nonterminal goto entries and live
+    /// terminal action lists in-place.
+    pub fn remap_state_ids(&mut self, mut f: impl FnMut(ParseStateId) -> ParseStateId) {
         self.action_lists
             .remap_scratch
             .resize(self.action_lists.len(), false);
         self.action_lists.remap_scratch.fill(false);
-        for state in &self.states {
+        for state in &mut self.states {
+            for (_, action) in &mut state.nonterminal_entries.0 {
+                if let GotoAction::Goto(target) = action {
+                    *target = f(*target);
+                }
+            }
             for id in state.terminal_entries.ids() {
                 self.action_lists.remap_scratch[id.index()] = true;
             }
         }
-        for (index, range) in self.action_lists.ranges.iter().copied().enumerate() {
-            if !self.action_lists.remap_scratch[index] {
-                continue;
-            }
-            for action in &mut self.action_lists.actions
-                [range.offset as usize..(range.offset + range.len) as usize]
-            {
-                if let ParseAction::Shift { state, .. } = action {
-                    *state = f(*state);
-                }
-            }
-        }
+        self.action_lists.remap_marked_state_ids(f);
     }
 }
 
@@ -704,7 +772,7 @@ impl ParseTable {
 mod tests {
     use super::*;
 
-    // `remap_terminal_references` must remap only the pool slots some state references.
+    // `remap_state_ids` must remap only the pool slots some state references.
     // Dead slots (e.g. left by remove_unit_reductions' COW) can hold Shift targets
     // outside the remap's domain, so touching them would panic or corrupt. Here, slot 0
     // is live, slot 1 is dead, and the closure is defined only for state 0. A regressed
@@ -734,7 +802,7 @@ mod tests {
 
         // Slot 1 is unreferenced, so `f` must never see state 1 (else this indexes out of bounds).
         let replacement = [7];
-        table.remap_terminal_references(|state| replacement[state as usize]);
+        table.remap_state_ids(|state| replacement[state as usize]);
 
         assert!(matches!(
             table.action_lists.get(ActionListId::new(0, false))[0],

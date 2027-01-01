@@ -8,7 +8,7 @@ use std::num::NonZeroU32;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    bitvec::{BitVec, SetBitsIter},
+    bitvec::BitVec,
     grammars::VariableType,
     strpool::{StrId, StrPool},
 };
@@ -67,11 +67,11 @@ pub struct MetadataParams {
 macro_rules! symbol_index {
     ($($name:ident => $kind:ident),+ $(,)?) => {
         $(
-            #[derive(
-                Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize,
-            )]
+            #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
             #[repr(transparent)]
             pub struct $name(u32);
+
+            crate::impl_u32_slice_hash!($name);
 
             impl From<$name> for u32 {
                 fn from(value: $name) -> Self {
@@ -119,8 +119,11 @@ symbol_index!(
 /// The kind (plus one, so no symbol is 0) is packed into the top bits of a `u32`,
 /// and the index into the rest. This allows symbols to be ordered by kind then
 /// index.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[repr(transparent)]
 pub struct Symbol(NonZeroU32);
+
+crate::impl_u32_slice_hash!(Symbol);
 
 /// How far [`Symbol`]'s kind is shifted up.
 const SYMBOL_KIND_SHIFT: u32 = 29;
@@ -754,7 +757,7 @@ impl Ord for TokenSet {
 
 impl TokenSet {
     #[must_use]
-    pub const fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             terminal_bits: BitVec::new(),
             external_bits: BitVec::new(),
@@ -774,9 +777,10 @@ impl TokenSet {
     }
 
     pub fn iter(&self) -> impl Iterator<Item = Symbol> + '_ {
-        SetBitsIter::new(self.terminal_bits.as_slice())
+        self.terminal_bits
+            .iter_ones()
             .map(Symbol::terminal)
-            .chain(SetBitsIter::new(self.external_bits.as_slice()).map(Symbol::external))
+            .chain(self.external_bits.iter_ones().map(Symbol::external))
             .chain(if self.eof { Some(Symbol::End) } else { None })
             .chain(if self.end_of_nonterminal_extra {
                 Some(Symbol::EndOfNonTerminalExtra)
@@ -786,11 +790,15 @@ impl TokenSet {
     }
 
     pub fn terminals(&self) -> impl Iterator<Item = TerminalIndex> + '_ {
-        SetBitsIter::new(self.terminal_bits.as_slice()).map(|i| TerminalIndex(i as u32))
+        self.terminal_bits
+            .iter_ones()
+            .map(|i| TerminalIndex(i as u32))
     }
 
     pub fn externals(&self) -> impl Iterator<Item = ExternalTokenIndex> + '_ {
-        SetBitsIter::new(self.external_bits.as_slice()).map(|i| ExternalTokenIndex(i as u32))
+        self.external_bits
+            .iter_ones()
+            .map(|i| ExternalTokenIndex(i as u32))
     }
 
     #[inline]
@@ -798,12 +806,8 @@ impl TokenSet {
     pub fn contains(&self, symbol: Symbol) -> bool {
         match symbol.view() {
             SymbolView::NonTerminal(_) => panic!("Cannot store non-terminals in a TokenSet"),
-            SymbolView::Terminal(index) => {
-                self.terminal_bits.get(usize::from(index)).unwrap_or(false)
-            }
-            SymbolView::External(index) => {
-                self.external_bits.get(usize::from(index)).unwrap_or(false)
-            }
+            SymbolView::Terminal(index) => self.terminal_bits.contains(usize::from(index)),
+            SymbolView::External(index) => self.external_bits.contains(usize::from(index)),
             SymbolView::End => self.eof,
             SymbolView::EndOfNonTerminalExtra => self.end_of_nonterminal_extra,
         }
@@ -812,7 +816,7 @@ impl TokenSet {
     #[inline]
     #[must_use]
     pub fn contains_terminal(&self, index: usize) -> bool {
-        self.terminal_bits.get(index).unwrap_or(false)
+        self.terminal_bits.contains(index)
     }
 
     /// Raw u64 word slice backing the terminal bitset.
@@ -864,14 +868,7 @@ impl TokenSet {
                 };
             }
         };
-        if other_index < vec.len() && vec[other_index] {
-            vec.set(other_index, false);
-            while vec.last() == Some(false) {
-                vec.pop();
-            }
-            return true;
-        }
-        false
+        other_index < vec.len() && vec.remove(other_index)
     }
 
     #[must_use]
@@ -934,4 +931,4 @@ impl FromIterator<Symbol> for TokenSet {
     }
 }
 
-pub type AliasMap = std::collections::BTreeMap<Symbol, Alias>;
+pub type AliasMap = rustc_hash::FxHashMap<Symbol, Alias>;

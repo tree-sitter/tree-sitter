@@ -7,11 +7,7 @@ mod intern_symbols;
 mod pattern;
 mod process_inlines;
 
-use std::{
-    cmp::Ordering,
-    collections::{BTreeSet, hash_map},
-    mem,
-};
+use std::{cmp::Ordering, collections::hash_map, mem};
 
 pub use expand_repeats::ExpandRepeatsError;
 #[cfg(test)]
@@ -22,7 +18,6 @@ pub use expand_tokens::{
 };
 pub use extract_tokens::{ExtractTokensError, NonTerminalWordTokenError};
 pub use flatten_grammar::FlattenGrammarError;
-use indexmap::IndexMap;
 pub use intern_symbols::InternSymbolsError;
 pub use pattern::{PatternSpan, RegexError, RegexErrorKind};
 pub use process_inlines::ProcessInlinesError;
@@ -38,13 +33,12 @@ use self::{
 use super::{
     Diagnostic,
     grammars::{InlinedProductionMap, LexicalGrammar, SyntaxGrammar},
-    prepare_grammar::flatten_grammar::{FlattenState, assemble_syntax_grammar},
     rules::{AliasMap, Precedence, Rule, RuleId},
     strpool::StrId,
 };
 use crate::{
     bitvec::BitVec,
-    grammars::{InputGrammar, PrecedenceEntry, ProductionStore, VariableType},
+    grammars::{InputGrammar, PrecedenceEntry, VariableType},
     nfa::NfaStateId,
     rules::{Symbol, SymbolView},
     strpool::StrPool,
@@ -184,17 +178,13 @@ pub fn prepare_grammar(
     let (mut ext_meta, lexical_grammar) = pending_tokens.expand_and_commit(diagnostics)?;
     expand_repeats(&mut g, &mut ext_meta, &lexical_grammar)?;
 
-    let mut state = FlattenState::default();
-    let mut out = ProductionStore::default();
-    flatten_grammar(&g, &ext_meta, &mut state, &mut out)?;
-    validate_single_symbol_cycles(&g, &out)?;
-    validate_extras(&g, &ext_meta.extra_symbols, &lexical_grammar, &out)?;
+    let (mut syntax_grammar, str_pool) = flatten_grammar(g, ext_meta)?;
+    validate_single_symbol_cycles(&syntax_grammar, &str_pool)?;
+    validate_extras(&syntax_grammar, &lexical_grammar, &str_pool)?;
 
-    let default_aliases =
-        extract_default_aliases(&g, &ext_meta, &lexical_grammar.variables, &mut out);
-    let inlines = process_inlines(&g, &ext_meta, &lexical_grammar.variables, &mut out)?;
+    let default_aliases = extract_default_aliases(&mut syntax_grammar, &lexical_grammar.variables);
+    let inlines = process_inlines(&mut syntax_grammar, &lexical_grammar.variables, &str_pool)?;
 
-    let (syntax_grammar, str_pool) = assemble_syntax_grammar(g, ext_meta, out);
     Ok(PreparedGrammar {
         syntax_grammar,
         lexical_grammar,
@@ -204,36 +194,45 @@ pub fn prepare_grammar(
     })
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum VisitState {
+    Unvisited,
+    OnPath,
+    Done,
+}
+
 /// Check for recursion cycles in the grammar that can cause infinite loops while parsing. A
 /// cycle occurs when a non-terminal can derive itself through a chain of one or more
 /// single-symbol productions (e.g., A -> A, or A -> B, B -> A).
 fn validate_single_symbol_cycles(
-    grammar: &InputGrammar,
-    productions: &ProductionStore,
+    grammar: &SyntaxGrammar,
+    str_pool: &StrPool,
 ) -> Result<(), SingleSymbolCycleError> {
-    let mut epsilon_transitions = IndexMap::new();
-    for (variable, &(start, end)) in grammar.variables.iter().zip(&productions.var_prods) {
-        let symbols = productions.productions[start as usize..end as usize]
+    let var_count = grammar.variables.len();
+    let mut transitions: Vec<Vec<usize>> = Vec::with_capacity(var_count);
+    for &(start, end) in &grammar.var_prods {
+        let mut nexts: Vec<usize> = grammar.productions[start as usize..end as usize]
             .iter()
-            // Only a production containing exactly one nonterminal adds an edge
-            .filter_map(|p| match productions.steps[p.step_range()] {
-                [step] => step.non_terminal_index(),
+            // Only a production containing exactly one nonterminal adds an edge.
+            .filter_map(|p| match grammar.steps[p.step_range()] {
+                [step] => step.non_terminal_index().map(usize::from),
                 _ => None,
             })
-            .map(|index| grammar.variables[usize::from(index)].name)
-            .collect::<BTreeSet<_>>();
-        epsilon_transitions.insert(variable.name, symbols);
+            .collect();
+        nexts.sort_unstable_by_key(|&idx| grammar.variables[idx].name);
+        nexts.dedup();
+        transitions.push(nexts);
     }
 
-    let mut visited = BTreeSet::new();
-    for &start_symbol in epsilon_transitions.keys() {
-        let mut path = Vec::new();
-        if let Some((start_idx, end_idx)) =
-            get_cycle(start_symbol, &epsilon_transitions, &mut visited, &mut path)
+    let mut state = vec![VisitState::Unvisited; var_count];
+    let mut path = Vec::new();
+    for start in 0..var_count {
+        if state[start] == VisitState::Unvisited
+            && let Some(cycle_start) = get_cycle(start, &transitions, &mut state, &mut path)
         {
-            let cycle_symbols = path[start_idx..=end_idx]
+            let cycle_symbols = path[cycle_start..]
                 .iter()
-                .map(|&s| grammar.pool.resolve(s).to_string().into())
+                .map(|&idx| str_pool.resolve(grammar.variables[idx].name).into())
                 .collect();
             return Err(SingleSymbolCycleError(cycle_symbols));
         }
@@ -244,32 +243,32 @@ fn validate_single_symbol_cycles(
 
 /// Perform a depth-first search to detect cycles in single state transitions.
 fn get_cycle(
-    current: StrId,
-    transitions: &IndexMap<StrId, BTreeSet<StrId>>,
-    visited: &mut BTreeSet<StrId>,
-    path: &mut Vec<StrId>,
-) -> Option<(usize, usize)> {
-    if let Some(first_idx) = path.iter().position(|s| *s == current) {
-        path.push(current);
-        return Some((first_idx, path.len() - 1));
+    current: usize,
+    transitions: &[Vec<usize>],
+    state: &mut [VisitState],
+    path: &mut Vec<usize>,
+) -> Option<usize> {
+    match state[current] {
+        VisitState::OnPath => {
+            let first_idx = path.iter().position(|&v| v == current).unwrap();
+            path.push(current);
+            return Some(first_idx);
+        }
+        VisitState::Done => return None,
+        VisitState::Unvisited => {}
     }
 
-    if visited.contains(&current) {
-        return None;
-    }
-
+    state[current] = VisitState::OnPath;
     path.push(current);
-    visited.insert(current);
 
-    if let Some(next_symbols) = transitions.get(&current) {
-        for next in next_symbols {
-            if let Some(cycle) = get_cycle(*next, transitions, visited, path) {
-                return Some(cycle);
-            }
+    for &next in &transitions[current] {
+        if let Some(cycle_start) = get_cycle(next, transitions, state, path) {
+            return Some(cycle_start);
         }
     }
 
     path.pop();
+    state[current] = VisitState::Done;
     None
 }
 
@@ -280,13 +279,12 @@ fn get_cycle(
 /// - end with `eof()`, if it is a non-terminal. Nothing after an extra checks where it ended, so
 ///   the parser ends one without looking at the next token.
 fn validate_extras(
-    grammar: &InputGrammar,
-    extra_symbols: &[Symbol],
+    grammar: &SyntaxGrammar,
     lexical_grammar: &LexicalGrammar,
-    productions: &ProductionStore,
+    str_pool: &StrPool,
 ) -> ValidateExtrasResult<()> {
-    let mut empty = EmptyMatches::new(lexical_grammar, productions);
-    for symbol in extra_symbols {
+    let mut empty = EmptyMatches::new(lexical_grammar, grammar);
+    for symbol in &grammar.extra_symbols {
         let (matches_empty, name) = match symbol.view() {
             SymbolView::Terminal(index) => {
                 let index = usize::from(index);
@@ -304,33 +302,32 @@ fn validate_extras(
             SymbolView::End | SymbolView::EndOfNonTerminalExtra => unreachable!(),
         };
         if matches_empty {
-            Err(EmptyStringExtraError(grammar.pool.resolve(name).into()))?;
+            Err(EmptyStringExtraError(str_pool.resolve(name).into()))?;
         }
     }
 
     // The rules that can end a non-terminal extra, by index. A rule without `eof()` is fine
     // wherever it ends an extra, so the walks from different extras share these.
-    let mut reached = BitVec::new();
-    reached.resize(productions.var_prods.len(), false);
+    let mut reached = BitVec::with_capacity(grammar.var_prods.len());
     let mut stack = Vec::new();
-    for extra in extra_symbols
+    for extra in grammar
+        .extra_symbols
         .iter()
         .filter_map(|symbol| symbol.non_terminal_index())
     {
         let extra = usize::from(extra);
-        if reached[extra] {
+        if !reached.insert(extra) {
             continue;
         }
-        reached.set(extra, true);
         stack.push(extra);
         while let Some(index) = stack.pop() {
-            let (start, end) = productions.var_prods[index];
+            let (start, end) = grammar.var_prods[index];
             for id in start..end {
-                let production = productions.production(id);
+                let production = grammar.production(id);
                 if production.requires_eof_lookahead {
                     Err(EofEndingExtraError {
-                        extra: grammar.pool.resolve(grammar.variables[extra].name).into(),
-                        rule: grammar.pool.resolve(grammar.variables[index].name).into(),
+                        extra: str_pool.resolve(grammar.variables[extra].name).into(),
+                        rule: str_pool.resolve(grammar.variables[index].name).into(),
                     })?;
                 }
                 // A rule in the last step ends the extra wherever this production does. A rule in
@@ -341,9 +338,8 @@ fn validate_extras(
                     .last()
                     .and_then(|step| step.non_terminal_index());
                 if let Some(next) = last_rule.map(usize::from)
-                    && !reached[next]
+                    && reached.insert(next)
                 {
-                    reached.set(next, true);
                     stack.push(next);
                 }
             }
@@ -355,7 +351,7 @@ fn validate_extras(
 /// Which tokens and rules can match the empty string, checked as the extras reach them
 struct EmptyMatches<'a> {
     lexical_grammar: &'a LexicalGrammar,
-    productions: &'a ProductionStore,
+    grammar: &'a SyntaxGrammar,
     /// The NFA states reached so far while checking a token
     reached: Vec<NfaStateId>,
     /// Rules that have been checked, or are being checked
@@ -369,10 +365,10 @@ struct EmptyMatches<'a> {
 }
 
 impl<'a> EmptyMatches<'a> {
-    const fn new(lexical_grammar: &'a LexicalGrammar, productions: &'a ProductionStore) -> Self {
+    fn new(lexical_grammar: &'a LexicalGrammar, grammar: &'a SyntaxGrammar) -> Self {
         Self {
             lexical_grammar,
-            productions,
+            grammar,
             reached: Vec::new(),
             checked_rules: BitVec::new(),
             empty_rules: BitVec::new(),
@@ -405,8 +401,8 @@ impl<'a> EmptyMatches<'a> {
     /// A rule that's still being checked counts as not matching, which cuts cycles. If it
     /// turns out to match, answers found while it was open are dropped and rechecked.
     fn rule(&mut self, index: usize) -> bool {
-        if self.checked_rules.len() == 0 {
-            let rules = self.productions.var_prods.len();
+        if self.checked_rules.is_empty() {
+            let rules = self.grammar.var_prods.len();
             self.checked_rules.resize(rules, false);
             self.empty_rules.resize(rules, false);
         }
@@ -414,11 +410,11 @@ impl<'a> EmptyMatches<'a> {
             self.checked_rules.set(index, true);
             let since = self.provisional.len();
             self.depth += 1;
-            let (start, end) = self.productions.var_prods[index];
-            let empty = self.productions.productions[start as usize..end as usize]
+            let (start, end) = self.grammar.var_prods[index];
+            let empty = self.grammar.productions[start as usize..end as usize]
                 .iter()
                 .any(|p| {
-                    self.productions.steps[p.step_range()]
+                    self.grammar.steps[p.step_range()]
                         .iter()
                         .all(|step| self.symbol(step.symbol()))
                 });

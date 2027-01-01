@@ -6,10 +6,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::{
-    grammars::{
-        InputGrammar, ProdRef, Production, ProductionStep, ProductionStore, SyntaxGrammar,
-        SyntaxVariable,
-    },
+    grammars::{InputGrammar, ProdRef, Production, ProductionStep, SyntaxGrammar, SyntaxVariable},
     prepare_grammar::extract_tokens::ExtractedGrammarMeta,
     rules::{Alias, Associativity, Precedence, Rule, RuleId, RulePool, Symbol, TokenSet},
     strpool::{StrId, StrPool},
@@ -98,12 +95,12 @@ impl ChoiceCursor {
 
 /// Reusable scratch for enumerating and flattening one production path at a time.
 #[derive(Default)]
-pub(super) struct FlattenState {
+struct FlattenState {
     steps: Vec<ProductionStep>,
     choices: ChoiceCursor,
     dyn_prec: i32,
     dead: bool,
-    /// The positions in [`ProductionStore::productions`] of the current variable's
+    /// The positions in [`SyntaxGrammar::productions`] of the current variable's
     /// productions, by the hash of their [`ProdRef`].
     emitted: HashTable<u32>,
 }
@@ -244,7 +241,7 @@ fn apply(
 /// Append the completed path as a production unless this variable already has an
 /// identical one. A path with `eof()` anywhere but the final step is discarded,
 /// since such a production could never be completed.
-fn emit(st: &mut FlattenState, out: &mut ProductionStore) -> bool {
+fn emit(st: &mut FlattenState, out: &mut SyntaxGrammar) -> bool {
     let last = st.steps.len().saturating_sub(1);
     let Some(eof_index) = st
         .steps
@@ -262,7 +259,7 @@ fn emit(st: &mut FlattenState, out: &mut ProductionStore) -> bool {
 
 fn emit_ready(
     st: &mut FlattenState,
-    out: &mut ProductionStore,
+    out: &mut SyntaxGrammar,
     requires_eof_lookahead: bool,
 ) -> bool {
     let production = ProdRef {
@@ -292,11 +289,9 @@ fn emit_ready(
 }
 
 pub(super) fn flatten_grammar(
-    g: &InputGrammar,
-    meta: &ExtractedGrammarMeta,
-    st: &mut FlattenState,
-    out: &mut ProductionStore,
-) -> FlattenGrammarResult<()> {
+    g: InputGrammar,
+    meta: ExtractedGrammarMeta,
+) -> FlattenGrammarResult<(SyntaxGrammar, StrPool)> {
     if meta.reserved_sets.len() > usize::from(u16::MAX) {
         Err(FlattenGrammarError::TooManyReservedWordSets(
             meta.reserved_sets.len(),
@@ -309,86 +304,6 @@ pub(super) fn flatten_grammar(
         .enumerate()
         .map(|(i, (name, _))| (*name, i as u16))
         .collect();
-    for v in &g.variables {
-        let prod_start = out.productions.len() as u32;
-        let mut dropped_for_eof = false;
-        st.reset_variable();
-        loop {
-            apply(
-                &g.pool,
-                &reserved_ids,
-                v.root,
-                FlattenCtx::default(),
-                true,
-                st,
-            )
-            .map_err(|ctx| FlattenGrammarError::NoReservedWordSet {
-                name: g.pool.resolve(ctx).into(),
-                rule: g.pool.resolve(v.name).into(),
-            })?;
-            if !st.dead {
-                dropped_for_eof |= !emit(st, out);
-            }
-            if !st.choices.advance() {
-                break;
-            }
-            st.reset_path();
-        }
-        if dropped_for_eof && prod_start == out.productions.len() as u32 {
-            return Err(FlattenGrammarError::NoReachableProductions(
-                g.pool.resolve(v.name).to_string().into(),
-            ));
-        }
-        out.var_prods
-            .push((prod_start, out.productions.len() as u32));
-    }
-    check(g, meta, out)
-}
-
-/// Post-flatten checks. No empty productions used in variables, and no recursive inlines.
-fn check(
-    g: &InputGrammar,
-    meta: &ExtractedGrammarMeta,
-    out: &ProductionStore,
-) -> FlattenGrammarResult<()> {
-    // Which variables appear in some production, by index. A step naming a non-terminal
-    // that has no variable (as in some hand-built test grammars) uses none of them.
-    let mut used = vec![false; out.var_prods.len()];
-    for step in &out.steps {
-        if let Some(index) = step.symbol().non_terminal_index()
-            && let Some(slot) = used.get_mut(usize::from(index))
-        {
-            *slot = true;
-        }
-    }
-    for (i, &(p_start, p_end)) in out.var_prods.iter().enumerate() {
-        let symbol = Symbol::non_terminal(i);
-        let inlined = meta.inline.contains(&symbol);
-        for p in &out.productions[p_start as usize..p_end as usize] {
-            if used[i] && p.steps_len == 0 && !p.requires_eof_lookahead {
-                Err(FlattenGrammarError::EmptyString(
-                    g.pool.resolve(g.variables[i].name).to_string().into(),
-                ))?;
-            }
-            if inlined
-                && out.steps[p.step_range()]
-                    .iter()
-                    .any(|s| s.symbol() == symbol)
-            {
-                Err(FlattenGrammarError::RecursiveInline(
-                    g.pool.resolve(g.variables[i].name).to_string().into(),
-                ))?;
-            }
-        }
-    }
-    Ok(())
-}
-
-pub(super) fn assemble_syntax_grammar(
-    g: InputGrammar,
-    meta: ExtractedGrammarMeta,
-    out: ProductionStore,
-) -> (SyntaxGrammar, StrPool) {
     let mut reserved_word_sets = meta
         .reserved_sets
         .iter()
@@ -404,26 +319,92 @@ pub(super) fn assemble_syntax_grammar(
         .map(|(v, &kind)| SyntaxVariable { name: v.name, kind })
         .collect::<Vec<_>>();
 
-    let interner = g.pool.into_interner();
+    let mut out = SyntaxGrammar {
+        variables,
+        extra_symbols: meta.extra_symbols,
+        expected_conflicts: meta.conflicts,
+        external_tokens: meta.external_tokens,
+        supertype_symbols: meta.supertypes,
+        variables_to_inline: meta.inline,
+        word_token: meta.word,
+        precedence_orderings: g.precedence_orderings,
+        reserved_word_sets,
+        steps: Vec::new(),
+        productions: Vec::new(),
+        var_prods: Vec::with_capacity(g.variables.len()),
+    };
+    let mut st = FlattenState::default();
+    for v in &g.variables {
+        let prod_start = out.productions.len() as u32;
+        let mut dropped_for_eof = false;
+        st.reset_variable();
+        loop {
+            apply(
+                &g.pool,
+                &reserved_ids,
+                v.root,
+                FlattenCtx::default(),
+                true,
+                &mut st,
+            )
+            .map_err(|ctx| FlattenGrammarError::NoReservedWordSet {
+                name: g.pool.resolve(ctx).into(),
+                rule: g.pool.resolve(v.name).into(),
+            })?;
+            if !st.dead {
+                dropped_for_eof |= !emit(&mut st, &mut out);
+            }
+            if !st.choices.advance() {
+                break;
+            }
+            st.reset_path();
+        }
+        if dropped_for_eof && prod_start == out.productions.len() as u32 {
+            return Err(FlattenGrammarError::NoReachableProductions(
+                g.pool.resolve(v.name).to_string().into(),
+            ));
+        }
+        out.var_prods
+            .push((prod_start, out.productions.len() as u32));
+    }
+    let str_pool = g.pool.into_interner();
+    check(&out, &str_pool)?;
+    Ok((out, str_pool))
+}
 
-    (
-        SyntaxGrammar {
-            variables,
-            extra_symbols: meta.extra_symbols,
-            expected_conflicts: meta.conflicts,
-            external_tokens: meta.external_tokens,
-            supertype_symbols: meta.supertypes,
-            variables_to_inline: meta.inline,
-            word_token: meta.word,
-            precedence_orderings: g.precedence_orderings,
-            reserved_word_sets,
-
-            steps: out.steps,
-            productions: out.productions,
-            var_prods: out.var_prods,
-        },
-        interner,
-    )
+/// Post-flatten checks. No empty productions used in variables, and no recursive inlines.
+fn check(out: &SyntaxGrammar, str_pool: &StrPool) -> FlattenGrammarResult<()> {
+    // Which variables appear in some production, by index. A step naming a non-terminal
+    // that has no variable (as in some hand-built test grammars) uses none of them.
+    let mut used = vec![false; out.var_prods.len()];
+    for step in &out.steps {
+        if let Some(index) = step.symbol().non_terminal_index()
+            && let Some(slot) = used.get_mut(usize::from(index))
+        {
+            *slot = true;
+        }
+    }
+    for (i, &(p_start, p_end)) in out.var_prods.iter().enumerate() {
+        let symbol = Symbol::non_terminal(i);
+        let inlined = out.variables_to_inline.contains(&symbol);
+        for p in &out.productions[p_start as usize..p_end as usize] {
+            if used[i] && p.steps_len == 0 && !p.requires_eof_lookahead {
+                Err(FlattenGrammarError::EmptyString(
+                    str_pool.resolve(out.variables[i].name).to_string().into(),
+                ))?;
+            }
+            if inlined
+                && out.steps[p.step_range()]
+                    .iter()
+                    .any(|s| s.symbol() == symbol)
+            {
+                Err(FlattenGrammarError::RecursiveInline(
+                    str_pool.resolve(out.variables[i].name).to_string().into(),
+                ))?;
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -809,10 +790,7 @@ mod tests {
         g: InputGrammar,
         meta: ExtractedGrammarMeta,
     ) -> FlattenGrammarResult<(SyntaxGrammar, StrPool)> {
-        let mut st = FlattenState::default();
-        let mut out = ProductionStore::default();
-        flatten_grammar(&g, &meta, &mut st, &mut out)?;
-        Ok(assemble_syntax_grammar(g, meta, out))
+        flatten_grammar(g, meta)
     }
 
     fn flatten_named(
