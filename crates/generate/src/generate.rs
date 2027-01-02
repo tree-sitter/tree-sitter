@@ -14,12 +14,65 @@ use semver::Version;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+/// Marker for types with the exact layout of an initialized `u32` (4 bytes,
+/// 4-byte aligned, no padding, no interior mutability).
+///
+/// # Safety
+/// Every bit pattern of an implementing type must be 4 initialized bytes with
+/// size 4, alignment 4, and no interior mutability.
+pub(crate) unsafe trait U32Word: Copy {}
+// SAFETY: `u32` is 4 initialized bytes with alignment 4 and no interior mutability.
+unsafe impl U32Word for u32 {}
+// SAFETY: `NonZeroU32` is `#[repr(transparent)]` over `u32`.
+unsafe impl U32Word for std::num::NonZeroU32 {}
+
+/// Implements [`std::hash::Hash`] for a single-field 32-bit newtype so hashing a
+/// slice (`&[T]` / `Vec<T>`) hashes the backing `u32` words in bulk via
+/// `u32::hash_slice` instead of hashing element by element.
+macro_rules! impl_u32_slice_hash {
+    ($ty:ty) => {
+        const _: () = assert!(::std::mem::size_of::<$ty>() == ::std::mem::size_of::<u32>());
+        const _: () = assert!(::std::mem::align_of::<$ty>() == ::std::mem::align_of::<u32>());
+        const _: () = assert!(::std::mem::offset_of!($ty, 0) == 0);
+
+        // SAFETY: The `const` assertions above and `let Self(inner) = *self` +
+        // `assert_u32_word(&inner)` below prove at compile time that `$ty` is a
+        // single-field wrapper around a `U32Word` at offset 0 with size 4 and
+        // alignment 4, leaving no padding bytes or interior mutability.
+        unsafe impl crate::U32Word for $ty {}
+
+        impl ::std::hash::Hash for $ty {
+            #[inline]
+            fn hash<H: ::std::hash::Hasher>(&self, state: &mut H) {
+                #[inline]
+                const fn assert_u32_word<T: crate::U32Word>(_: &T) {}
+                let Self(inner) = *self;
+                assert_u32_word(&inner);
+                inner.hash(state);
+            }
+
+            #[inline]
+            fn hash_slice<H: ::std::hash::Hasher>(data: &[Self], state: &mut H) {
+                // SAFETY: Verified above that every element of `data` is a single
+                // `U32Word` at offset 0 with `size_of == 4` and `align_of == 4`,
+                // so `data` has the exact layout and alignment of `&[u32]`.
+                let words = unsafe {
+                    ::std::slice::from_raw_parts(data.as_ptr().cast::<u32>(), data.len())
+                };
+                u32::hash_slice(words, state);
+            }
+        }
+    };
+}
+
+pub(crate) use impl_u32_slice_hash;
+
 mod bitvec;
 mod build_tables;
-mod dedup;
 mod grammars;
 mod nfa;
 mod node_types;
+mod nonmax;
 pub mod parse_grammar;
 mod prepare_grammar;
 #[cfg(feature = "qjs-rt")]
@@ -395,12 +448,13 @@ bitflags! {
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
     pub struct OptLevel: u32 {
         const MergeStates = 1 << 0;
+        const MergeExternals = 1 << 1;
     }
 }
 
 impl Default for OptLevel {
     fn default() -> Self {
-        Self::MergeStates
+        Self::MergeStates | Self::MergeExternals
     }
 }
 
@@ -437,6 +491,13 @@ pub enum Diagnostic {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         source: Option<SourceSnippet>,
     },
+    RedundantMergeableExternal {
+        name: Box<str>,
+        reason: RedundantMergeableExternalReason,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source: Option<SourceSnippet>,
+    },
+    AllExternalsValidAfterMerge,
 }
 
 impl Diagnostic {
@@ -448,8 +509,9 @@ impl Diagnostic {
             | Self::UnarySeq { source, .. }
             | Self::UnsupportedRegexFlag { source, .. }
             | Self::SupertypeInlined { source, .. }
-            | Self::NullCharacter { source, .. } => source.as_ref(),
-            Self::UnnecessaryConflicts(_) => None,
+            | Self::NullCharacter { source, .. }
+            | Self::RedundantMergeableExternal { source, .. } => source.as_ref(),
+            Self::UnnecessaryConflicts(_) | Self::AllExternalsValidAfterMerge => None,
         }
     }
 
@@ -460,8 +522,9 @@ impl Diagnostic {
             | Self::UnarySeq { source, .. }
             | Self::UnsupportedRegexFlag { source, .. }
             | Self::SupertypeInlined { source, .. }
-            | Self::NullCharacter { source, .. } => Some(source),
-            Self::UnnecessaryConflicts(_) => None,
+            | Self::NullCharacter { source, .. }
+            | Self::RedundantMergeableExternal { source, .. } => Some(source),
+            Self::UnnecessaryConflicts(_) | Self::AllExternalsValidAfterMerge => None,
         }
     }
 
@@ -535,6 +598,27 @@ impl Diagnostic {
                      it will only match a null byte.\nTo match end of input, use the `eof()` builtin."
                 )?;
             }
+            Self::RedundantMergeableExternal { name, reason, .. } => {
+                type R = RedundantMergeableExternalReason;
+                let detail = match reason {
+                    R::Duplicate => "listed more than once in `mergeable_externals`",
+                    R::Extra => "in `extras`, so it is already valid in every parse state",
+                    R::Unused => "unused in the grammar, so it is only valid in the error state",
+                };
+                write!(
+                    f,
+                    "external token `{name}` in `mergeable_externals` is {detail}. This entry has no effect."
+                )?;
+            }
+            Self::AllExternalsValidAfterMerge => {
+                write!(
+                    f,
+                    "merging external tokens caused a non-error parse state to mark all external \
+                    tokens as valid simultaneously. if the scanner detects error recovery by \
+                    checking whether all `valid_symbols` are true, add a dedicated unused \
+                    error-sentinel token to `externals`."
+                )?;
+            }
         }
         Ok(())
     }
@@ -545,6 +629,15 @@ impl Diagnostic {
 pub enum NullCharacterSource {
     String(Box<str>),
     Pattern(Box<str>),
+}
+
+/// Why an entry in `mergeable_externals` has no effect in a
+/// [`Diagnostic::RedundantMergeableExternal`].
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub enum RedundantMergeableExternalReason {
+    Duplicate,
+    Extra,
+    Unused,
 }
 
 /// Where the string or pattern in a [`Diagnostic::NullCharacter`] is, if it isn't a token on its
@@ -793,12 +886,8 @@ fn generate_parser_for_grammar_with_opts(
         node_types_json,
         str_pool,
     } = generate_node_types_from_grammar(input_grammar, diagnostics)?;
-    let supertype_symbol_map = node_types::get_supertype_symbol_map(
-        &syntax_grammar,
-        &simple_aliases,
-        &variable_info,
-        &inlines,
-    );
+    let supertype_symbol_map =
+        node_types::get_supertype_symbol_map(&syntax_grammar, &variable_info);
     inlines.discard_fully_inlined();
     let tables = build_tables(
         &syntax_grammar,

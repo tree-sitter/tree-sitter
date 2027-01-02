@@ -6,17 +6,16 @@ use thiserror::Error;
 
 use crate::{
     grammars::{
-        InlinedProductionMap, InlinedProductionRange, InputGrammar, LexicalVariable, Production,
-        ProductionStep, ProductionStore,
+        InlinedProductionMap, InlinedProductionRange, LexicalVariable, Production, ProductionStep,
+        SyntaxGrammar,
     },
-    prepare_grammar::extract_tokens::ExtractedGrammarMeta,
     rules::{Precedence, Symbol, SymbolView},
+    strpool::StrPool,
 };
 
 struct InlineBuilder<'a> {
-    out: &'a mut ProductionStore,
+    out: &'a mut SyntaxGrammar,
     first_inlined: u32,
-    inline: &'a [Symbol],
     map: FxHashMap<(u32, u32), Vec<u32>>,
     memo: FxHashMap<u64, Vec<u32>>,
 }
@@ -48,7 +47,7 @@ impl InlineBuilder<'_> {
                 while i < worklist.len() {
                     let (prod_id, step_index) = worklist[i];
                     if let Some(step) = self.production_step_for_id(prod_id, step_index) {
-                        if self.inline.contains(&step.symbol()) {
+                        if self.out.variables_to_inline.contains(&step.symbol()) {
                             did_inline = true;
                             let ids = self.inline_production_at_step(prod_id, step_index);
                             worklist.splice(i..=i, ids.into_iter().map(|id| (id, step_index)));
@@ -101,7 +100,7 @@ impl InlineBuilder<'_> {
         let mut i = 0;
         while i < scratch.len() {
             let symbol = match scratch[i].steps.get(si) {
-                Some(s) if self.inline.contains(&s.symbol()) => s.symbol(),
+                Some(s) if self.out.variables_to_inline.contains(&s.symbol()) => s.symbol(),
                 _ => {
                     i += 1;
                     continue;
@@ -206,52 +205,55 @@ pub enum ProcessInlinesError {
 }
 
 pub(super) fn process_inlines(
-    g: &InputGrammar,
-    meta: &ExtractedGrammarMeta,
+    syntax_grammar: &mut SyntaxGrammar,
     lexical_variables: &[LexicalVariable],
-    out: &mut ProductionStore,
+    str_pool: &StrPool,
 ) -> ProcessInlinesResult<InlinedProductionMap> {
-    if meta.inline.is_empty() {
+    if syntax_grammar.variables_to_inline.is_empty() {
         return Ok(InlinedProductionMap::default());
     }
-    for symbol in &meta.inline {
+    for symbol in &syntax_grammar.variables_to_inline {
         match symbol.view() {
             SymbolView::External(index) => Err(ProcessInlinesError::ExternalToken(
-                g.pool
-                    .resolve(meta.external_tokens[usize::from(index)].name)
+                str_pool
+                    .resolve(syntax_grammar.external_tokens[usize::from(index)].name)
                     .into(),
             ))?,
             SymbolView::Terminal(index) => Err(ProcessInlinesError::Token(
-                g.pool
+                str_pool
                     .resolve(lexical_variables[usize::from(index)].name)
                     .into(),
             ))?,
-            SymbolView::NonTerminal(index) if u32::from(index) == 0 => Err(
-                ProcessInlinesError::FirstRule(g.pool.resolve(g.variables[0].name).into()),
-            )?,
+            SymbolView::NonTerminal(index) if u32::from(index) == 0 => {
+                Err(ProcessInlinesError::FirstRule(
+                    str_pool.resolve(syntax_grammar.variables[0].name).into(),
+                ))?;
+            }
             SymbolView::NonTerminal(_) => {}
             SymbolView::End | SymbolView::EndOfNonTerminalExtra => unreachable!(),
         }
     }
 
     let (map, dead) = InlineBuilder {
-        first_inlined: out.productions.len() as u32,
-        out: &mut *out,
-        inline: &meta.inline,
+        first_inlined: syntax_grammar.productions.len() as u32,
+        out: &mut *syntax_grammar,
         map: FxHashMap::default(),
         memo: FxHashMap::default(),
     }
     .build();
 
     if !dead.is_empty() {
-        for (i, &(p_start, p_end)) in out.var_prods.iter().enumerate() {
+        for (i, &(p_start, p_end)) in syntax_grammar.var_prods.iter().enumerate() {
             if p_start == p_end || !(p_start..p_end).all(|p| dead.contains(&p)) {
                 continue;
             }
             let symbol = Symbol::non_terminal(i);
-            if i == 0 || out.steps.iter().any(|s| s.symbol() == symbol) {
+            if i == 0 || syntax_grammar.steps.iter().any(|s| s.symbol() == symbol) {
                 Err(ProcessInlinesError::NoReachableProductions(
-                    g.pool.resolve(g.variables[i].name).to_string().into(),
+                    str_pool
+                        .resolve(syntax_grammar.variables[i].name)
+                        .to_string()
+                        .into(),
                 ))?;
             }
         }
@@ -264,16 +266,19 @@ pub(super) fn process_inlines(
 mod tests {
     use super::*;
     use crate::{
-        grammars::VariableType,
+        grammars::{SyntaxVariable, VariableType},
         nfa::NfaStateId,
-        rules::{Alias, Associativity, RulePool, Symbol},
+        rules::{Alias, Associativity, Symbol},
     };
 
     #[test]
     fn test_basic_inlining() {
         // var0: [t10, nt1, t11] (nt1 is inlined)
         // var1: [t12, t13] | [t14]
-        let mut out = ProductionStore::default();
+        let mut out = SyntaxGrammar {
+            variables_to_inline: vec![Symbol::non_terminal(1)],
+            ..Default::default()
+        };
         add_variable(
             &mut out,
             &[(
@@ -296,13 +301,9 @@ mod tests {
             ],
         );
 
-        let mut g = InputGrammar::default();
-        let meta = ExtractedGrammarMeta {
-            inline: vec![Symbol::non_terminal(1)],
-            ..Default::default()
-        };
-        let lexical_variables = make_lexical_variables_through(&mut g.pool, 14);
-        let map = process_inlines(&g, &meta, &lexical_variables, &mut out).unwrap();
+        let mut pool = StrPool::default();
+        let lexical_variables = make_lexical_variables_through(&mut pool, 14);
+        let map = process_inlines(&mut out, &lexical_variables, &pool).unwrap();
         let prod0 = out.var_prods[0].0;
 
         // Nothing to inline at step 0.
@@ -340,7 +341,14 @@ mod tests {
         // var1: [t13] | [nt3, t14]           (nt3 inlined)
         // var2: [t15]
         // var3: [t16]
-        let mut out = ProductionStore::default();
+        let mut out = SyntaxGrammar {
+            variables_to_inline: vec![
+                Symbol::non_terminal(1),
+                Symbol::non_terminal(2),
+                Symbol::non_terminal(3),
+            ],
+            ..Default::default()
+        };
         add_variable(
             &mut out,
             &[(
@@ -367,17 +375,9 @@ mod tests {
         add_variable(&mut out, &[(vec![plain(Symbol::terminal(15))], 0)]);
         add_variable(&mut out, &[(vec![plain(Symbol::terminal(16))], 0)]);
 
-        let mut g = InputGrammar::default();
-        let meta = ExtractedGrammarMeta {
-            inline: vec![
-                Symbol::non_terminal(1),
-                Symbol::non_terminal(2),
-                Symbol::non_terminal(3),
-            ],
-            ..Default::default()
-        };
-        let lexical_variables = make_lexical_variables_through(&mut g.pool, 16);
-        let map = process_inlines(&g, &meta, &lexical_variables, &mut out).unwrap();
+        let mut pool = StrPool::default();
+        let lexical_variables = make_lexical_variables_through(&mut pool, 16);
+        let map = process_inlines(&mut out, &lexical_variables, &pool).unwrap();
         let prod0 = out.var_prods[0].0;
 
         let (ids, prods) = inlined(&out, &map, prod0, 1).unwrap();
@@ -430,8 +430,11 @@ mod tests {
         // var0: [ nt1{prec 1, left}, t10, nt2{alias outer} ]     (nt1, nt2 inlined)
         // var1: [ r11{prec 2, alias inner}, t12 ]
         // var2: [ t13 ]
-        let mut pool = RulePool::default();
-        let mut out = ProductionStore::default();
+        let mut pool = StrPool::default();
+        let mut out = SyntaxGrammar {
+            variables_to_inline: vec![Symbol::non_terminal(1), Symbol::non_terminal(2)],
+            ..Default::default()
+        };
         add_variable(
             &mut out,
             &[(
@@ -473,13 +476,8 @@ mod tests {
         );
         add_variable(&mut out, &[(vec![plain(Symbol::terminal(13))], 0)]);
 
-        let mut g = InputGrammar::default();
-        let meta = ExtractedGrammarMeta {
-            inline: vec![Symbol::non_terminal(1), Symbol::non_terminal(2)],
-            ..Default::default()
-        };
-        let lexical_variables = make_lexical_variables_through(&mut g.pool, 13);
-        let map = process_inlines(&g, &meta, &lexical_variables, &mut out).unwrap();
+        let lexical_variables = make_lexical_variables_through(&mut pool, 13);
+        let map = process_inlines(&mut out, &lexical_variables, &pool).unwrap();
         let prod0 = out.var_prods[0].0;
 
         let (ids, prods) = inlined(&out, &map, prod0, 0).unwrap();
@@ -552,25 +550,20 @@ mod tests {
 
     #[test]
     fn test_error_when_inlining_tokens() {
-        let mut pool = RulePool::default();
+        let mut pool = StrPool::default();
         let name = pool.intern("something");
-        let g = InputGrammar {
-            pool,
-            ..Default::default()
-        };
-        let meta = ExtractedGrammarMeta {
-            inline: vec![Symbol::terminal(0)],
-            ..Default::default()
-        };
         let lexical_variables = [LexicalVariable {
             name,
             kind: VariableType::Named,
             implicit_precedence: 0,
             start_state: NfaStateId::default(),
         }];
-        let mut out = ProductionStore::default();
+        let mut out = SyntaxGrammar {
+            variables_to_inline: vec![Symbol::terminal(0)],
+            ..Default::default()
+        };
 
-        let result = process_inlines(&g, &meta, &lexical_variables, &mut out);
+        let result = process_inlines(&mut out, &lexical_variables, &pool);
         assert!(result.is_err());
         let err = result.unwrap_err();
         assert_eq!(
@@ -580,7 +573,7 @@ mod tests {
     }
 
     fn make_lexical_variables_through(
-        pool: &mut RulePool,
+        pool: &mut StrPool,
         last_index: usize,
     ) -> Vec<LexicalVariable> {
         (0..=last_index)
@@ -594,7 +587,7 @@ mod tests {
     }
 
     /// Append one variable's productions to `out` and record its production id range.
-    fn add_variable(out: &mut ProductionStore, prods: &[(Vec<ProductionStep>, i32)]) {
+    fn add_variable(out: &mut SyntaxGrammar, prods: &[(Vec<ProductionStep>, i32)]) {
         let start = out.productions.len() as u32;
         for (steps, dynamic_prc) in prods {
             let steps_start = out.steps.len() as u32;
@@ -615,7 +608,7 @@ mod tests {
     /// Inlining results recorded at `(prod_id, step`: the replacement ids and each
     /// one's steps and dynamic precedence.
     fn inlined(
-        out: &ProductionStore,
+        out: &SyntaxGrammar,
         map: &InlinedProductionMap,
         prod_id: u32,
         step: u32,
@@ -638,7 +631,18 @@ mod tests {
         // var1: [nt2, t10] (nt2 is inlined)
         // var2: one empty eof-gated production, like a flattened `_eof: _ => eof()`
         // Inlining var2 into var1 drops var1's only production.
-        let mut out = ProductionStore::default();
+        let mut pool = StrPool::default();
+        let variables = ["rule0", "rule1", "rule2"]
+            .map(|name| SyntaxVariable {
+                name: pool.intern(name),
+                kind: VariableType::Named,
+            })
+            .to_vec();
+        let mut out = SyntaxGrammar {
+            variables,
+            variables_to_inline: vec![Symbol::non_terminal(2)],
+            ..Default::default()
+        };
         add_variable(&mut out, &[(vec![plain(Symbol::non_terminal(1))], 0)]);
         add_variable(
             &mut out,
@@ -656,26 +660,9 @@ mod tests {
         });
         out.var_prods.push((start, start + 1));
 
-        let mut pool = RulePool::default();
-        let variables = ["rule0", "rule1", "rule2"]
-            .map(|name| {
-                let name = pool.intern(name);
-                let root = pool.push_node(crate::rules::Rule::Blank);
-                crate::grammars::Variable { name, root }
-            })
-            .to_vec();
         let lexical_variables = make_lexical_variables_through(&mut pool, 10);
-        let g = InputGrammar {
-            pool,
-            variables,
-            ..Default::default()
-        };
-        let meta = ExtractedGrammarMeta {
-            inline: vec![Symbol::non_terminal(2)],
-            ..Default::default()
-        };
         assert_eq!(
-            process_inlines(&g, &meta, &lexical_variables, &mut out).unwrap_err(),
+            process_inlines(&mut out, &lexical_variables, &pool).unwrap_err(),
             ProcessInlinesError::NoReachableProductions("rule1".to_string().into())
         );
     }
@@ -685,7 +672,7 @@ mod tests {
     }
 
     fn decorated(
-        pool: &mut RulePool,
+        pool: &mut StrPool,
         symbol: Symbol,
         prec: Precedence,
         assoc: Option<Associativity>,

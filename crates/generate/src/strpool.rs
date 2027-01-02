@@ -4,8 +4,11 @@ use hashbrown::{HashTable, hash_table::Entry};
 use rustc_hash::FxBuildHasher;
 
 /// Interned string id, a 1-based index into the pool's string table
-#[derive(Clone, Copy, PartialEq, PartialOrd, Ord, Hash, Debug, Eq)]
+#[derive(Clone, Copy, PartialEq, PartialOrd, Ord, Debug, Eq)]
+#[repr(transparent)]
 pub struct StrId(NonZeroU32);
+
+crate::impl_u32_slice_hash!(StrId);
 
 impl StrId {
     /// Dense 0-based index (ids are 1-based).
@@ -38,21 +41,15 @@ impl Default for StrId {
     }
 }
 
-/// Byte ranges for interned strings.
-#[derive(Clone, Copy, Debug)]
-struct StrSpan {
-    start: u32,
-    end: u32,
-}
-
 /// An append-only pool containing UTF-8 strings. Supports up to [`u32::MAX`] bytes
 /// of unique strings.
 #[derive(Clone, Debug)]
 pub struct StrPool {
     /// Bytes of _every_ interned string, concatenated in intern order.
     buf: String,
-    /// Byte ranges into `buf` for each string, indexed by [`StrId::index`]
-    spans: Vec<StrSpan>,
+    /// End byte offset in `buf` of each string, preceded by `0`. String `id` spans
+    /// `offsets[id.index()]..offsets[id.index() + 1]`.
+    offsets: Vec<u32>,
     /// [`StrId`]s of every interned string
     ids: HashTable<StrId>,
 }
@@ -61,7 +58,7 @@ impl Default for StrPool {
     fn default() -> Self {
         let mut pool = Self {
             buf: String::new(),
-            spans: Vec::new(),
+            offsets: vec![0],
             ids: HashTable::default(),
         };
         let empty_id = pool.intern("");
@@ -77,37 +74,35 @@ impl StrPool {
     pub const END_NAME_ID: StrId = StrId::from_raw(2);
 
     pub fn intern(&mut self, s: &str) -> StrId {
-        let Self { buf, spans, ids } = self;
+        let Self { buf, offsets, ids } = self;
         let hash = FxBuildHasher.hash_one(s);
         match ids.entry(
             hash,
-            |&id| Self::span_str(buf, spans, id) == s,
-            |&id| FxBuildHasher.hash_one(Self::span_str(buf, spans, id)),
+            |&id| Self::span_str(buf, offsets, id) == s,
+            |&id| FxBuildHasher.hash_one(Self::span_str(buf, offsets, id)),
         ) {
             Entry::Occupied(entry) => *entry.get(),
             Entry::Vacant(entry) => {
                 // The pool is specialized for use only in the generate crate. A
                 // pool that has accumulated more than 4GB of data is not a use
                 // case we support.
-                let start = buf.len();
-                let end = start
+                let end = buf
+                    .len()
                     .checked_add(s.len())
                     .and_then(|end| u32::try_from(end).ok())
                     .unwrap();
-                // The first two `StrId`s bootstrap `""` and `"end"`. After that,
-                // every new string is unique and nonempty, so the entry count remains
-                // strictly below the buffer length. The checked `end` bound then
-                // also proves that the next 1-based `StrId` fits in a `u32`.
-                let raw = spans.len() as u32 + 1;
-                // Checking the end proves that both the `start` and `end` fit.
-                let start = start as u32;
+                // `offsets` starts with `[0]`, so `offsets.len()` is always >= 1 and equals
+                // the next 1-based `StrId`. After bootstrapping `""` (len 0) and `"end"` (len 3),
+                // every new string is unique and nonempty, so `offsets.len() <= buf.len() < end`.
+                // The checked `end <= u32::MAX` bound therefore proves `raw` does not wrap and
+                // stays in `1..=u32::MAX`.
+                let raw = offsets.len() as u32;
 
-                // SAFETY: `raw` >= 1
+                // SAFETY: `raw` is in `1..=u32::MAX` by the invariant above.
                 let id = StrId(unsafe { NonZeroU32::new_unchecked(raw) });
-                let span = StrSpan { start, end };
 
                 buf.push_str(s);
-                spans.push(span);
+                offsets.push(end);
                 entry.insert(id);
                 id
             }
@@ -115,16 +110,33 @@ impl StrPool {
     }
 
     #[must_use]
-    pub fn resolve(&self, id: StrId) -> &str {
-        Self::span_str(&self.buf, &self.spans, id)
+    pub fn get(&self, s: &str) -> Option<StrId> {
+        let hash = FxBuildHasher.hash_one(s);
+        self.ids
+            .find(hash, |&id| {
+                Self::span_str(&self.buf, &self.offsets, id) == s
+            })
+            .copied()
     }
 
-    fn span_str<'a>(buf: &'a str, spans: &[StrSpan], id: StrId) -> &'a str {
-        let span = spans[id.index()];
-        let range = span.start as usize..span.end as usize;
-        // SAFETY: Spans are private and are only added by `intern`, where `start`
-        // and `end` are the buffer lengths before and after appending a complete
-        // `str`. Both offsets are therefore in bounds and on UTF-8 boundaries.
+    #[must_use]
+    pub const fn len(&self) -> usize {
+        self.offsets.len() - 1
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn resolve(&self, id: StrId) -> &str {
+        Self::span_str(&self.buf, &self.offsets, id)
+    }
+
+    #[inline]
+    fn span_str<'a>(buf: &'a str, offsets: &[u32], id: StrId) -> &'a str {
+        let i = id.index();
+        let range = offsets[i] as usize..offsets[i + 1] as usize;
+        // SAFETY: Offsets are private and only pushed by `intern`, recording `buf.len()`
+        // after appending each complete `&str`. Every adjacent pair is therefore in bounds,
+        // ordered, and on UTF-8 boundaries.
         unsafe { buf.get_unchecked(range) }
     }
 }

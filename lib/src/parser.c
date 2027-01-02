@@ -519,6 +519,82 @@ static bool ts_parser__external_scanner_scan(
   }
 }
 
+#ifdef TREE_SITTER_SCANNER_ORACLE
+typedef bool (*TSScannerOracleRescanFn)(
+  void *ctx,
+  const bool *valid_symbols,
+  TSSymbol *out_symbol,
+  uint32_t *out_start_byte,
+  uint32_t *out_end_byte,
+  char *out_state,
+  uint32_t *out_state_len
+);
+
+typedef void (*TSScannerOracleCheckFn)(
+  const TSLanguage *language,
+  const bool *valid_symbols,
+  bool orig_found,
+  TSSymbol orig_symbol,
+  uint32_t orig_start_byte,
+  uint32_t orig_end_byte,
+  const char *orig_state,
+  uint32_t orig_state_len,
+  TSScannerOracleRescanFn rescan,
+  void *ctx
+);
+
+static TSScannerOracleCheckFn ts_scanner_oracle_fn = NULL;
+
+TS_PUBLIC void ts_set_scanner_oracle(TSScannerOracleCheckFn fn);
+TS_PUBLIC void ts_set_scanner_oracle(TSScannerOracleCheckFn fn) {
+  ts_scanner_oracle_fn = fn;
+}
+
+typedef struct {
+  TSParser *parser;
+  Length position;
+  ColumnData column_data;
+  Subtree external_token;
+} TSScannerOracleCtx;
+
+static bool ts_parser__oracle_rescan(
+  void *ctx_ptr,
+  const bool *valid_symbols,
+  TSSymbol *out_symbol,
+  uint32_t *out_start_byte,
+  uint32_t *out_end_byte,
+  char *out_state,
+  uint32_t *out_state_len
+) {
+  TSScannerOracleCtx *ctx = (TSScannerOracleCtx *)ctx_ptr;
+  TSParser *self = ctx->parser;
+  ts_lexer_reset(&self->lexer, ctx->position);
+  self->lexer.column_data = ctx->column_data;
+  ts_lexer_start(&self->lexer);
+  ts_parser__external_scanner_deserialize(self, ctx->external_token);
+  bool found = self->language->external_scanner.scan(
+    self->external_scanner_payload,
+    &self->lexer.data,
+    valid_symbols
+  );
+  if (found) {
+    uint32_t dummy_lookahead = 0;
+    ts_lexer_finish(&self->lexer, &dummy_lookahead);
+    uint32_t start_byte = self->lexer.token_start_position.bytes;
+    uint32_t end_byte = self->lexer.token_end_position.bytes;
+    if (end_byte < start_byte) start_byte = end_byte;
+    *out_symbol = self->lexer.data.result_symbol;
+    *out_start_byte = start_byte;
+    *out_end_byte = end_byte;
+    *out_state_len = ts_parser__external_scanner_serialize(self);
+    if (*out_state_len > 0) {
+      memcpy(out_state, self->lexer.debug_buffer, *out_state_len);
+    }
+  }
+  return found;
+}
+#endif
+
 static bool ts_parser__can_reuse_first_leaf(
   TSParser *self,
   TSStateId state,
@@ -633,7 +709,45 @@ static Subtree ts_parser__lex(
           self->lexer.debug_buffer,
           external_scanner_state_len
         );
+      }
 
+#ifdef TREE_SITTER_SCANNER_ORACLE
+      if (ts_scanner_oracle_fn && !error_mode && !ts_language_is_wasm(self->language)) {
+        Length saved_start = self->lexer.token_start_position;
+        Length saved_end = self->lexer.token_end_position;
+        TSSymbol saved_symbol = self->lexer.data.result_symbol;
+        char saved_state[TREE_SITTER_SERIALIZATION_BUFFER_SIZE];
+        if (found_token && external_scanner_state_len > 0) {
+          memcpy(saved_state, self->lexer.debug_buffer, external_scanner_state_len);
+        }
+        uint32_t orig_start = saved_start.bytes;
+        uint32_t orig_end = saved_end.bytes;
+        if (orig_end < orig_start) orig_start = orig_end;
+        TSScannerOracleCtx oracle_ctx = {self, current_position, column_data, external_token};
+        ts_scanner_oracle_fn(
+          self->language,
+          ts_language_enabled_external_tokens(self->language, lex_mode.external_lex_state),
+          found_token,
+          saved_symbol,
+          orig_start,
+          orig_end,
+          saved_state,
+          found_token ? external_scanner_state_len : 0,
+          ts_parser__oracle_rescan,
+          &oracle_ctx
+        );
+        if (found_token) {
+          self->lexer.token_start_position = saved_start;
+          self->lexer.token_end_position = saved_end;
+          self->lexer.data.result_symbol = saved_symbol;
+          if (external_scanner_state_len > 0) {
+            memcpy(self->lexer.debug_buffer, saved_state, external_scanner_state_len);
+          }
+        }
+      }
+#endif
+
+      if (found_token) {
         // Avoid infinite loops caused by the external scanner returning empty tokens.
         // Empty tokens are needed in some circumstances, e.g. indent/dedent tokens
         // in Python. Ignore the following classes of empty tokens:

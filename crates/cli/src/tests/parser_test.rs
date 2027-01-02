@@ -1283,6 +1283,40 @@ fn test_parsing_after_editing_text_before_tokens_under_other_reserved_words() {
 }
 
 #[test]
+fn test_parsing_after_editing_text_before_mergeable_externals() {
+    let mut parser = Parser::new();
+    parser
+        .set_language(&get_test_fixture_language("mergeable_externals"))
+        .unwrap();
+
+    let mut code = b"a x; x; x;".to_vec();
+    let mut tree = parser.parse(&code, None).unwrap();
+
+    // Because `ext_a` and `ext_b` are in `mergeable_externals`, the states for `repeat1($.item)`
+    // after `a` and `b` merge into the same external lex state, so replacing `a` with `b` reuses
+    // the `item` nodes without reading them again.
+    perform_edit(
+        &mut tree,
+        &mut code,
+        &Edit {
+            position: 0,
+            deleted_length: 1,
+            inserted_text: b"b".to_vec(),
+        },
+    )
+    .unwrap();
+    let mut recorder = ReadRecorder::new(&code);
+    let tree = parser
+        .parse_with_options(&mut |i, _| recorder.read(i), Some(&tree), None)
+        .unwrap();
+    assert_eq!(
+        tree.root_node().to_sexp(),
+        "(source_file (item) (item) (item))"
+    );
+    assert_eq!(recorder.strings_read(), vec!["b "]);
+}
+
+#[test]
 fn test_parsing_after_editing_text_before_a_node_starting_with_a_keyword() {
     let mut parser = Parser::new();
     parser

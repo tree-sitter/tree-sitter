@@ -1,0 +1,39 @@
+=============================
+branch a with external token
+=============================
+
+a x; x; !
+
+---
+
+(source_file (item) (item) (ext_a))
+
+=============================
+branch b with external token
+=============================
+
+b x; x; ?
+
+---
+
+(source_file (item) (item) (ext_b))
+
+================================
+branch a without external token
+================================
+
+a x;
+
+---
+
+(source_file (item))
+
+================================
+branch b without external token
+================================
+
+b x;
+
+---
+
+(source_file (item))

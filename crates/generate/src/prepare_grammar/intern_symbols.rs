@@ -21,6 +21,8 @@ pub enum InternSymbolsError {
     UndefinedExtra(Box<str>),
     #[error("Undefined symbol `{0}` in grammar's externals array")]
     UndefinedExternal(Box<str>),
+    #[error("Undefined symbol `{0}` in grammar's mergeable_externals array")]
+    UndefinedMergeableExternal(Box<str>),
     #[error("Undefined symbol `{symbol}` in reserved word set `{reserved_word_set}`")]
     UndefinedReservedWord {
         symbol: Box<str>,
@@ -56,6 +58,7 @@ pub(super) fn intern_symbols(
         pool,
         variables,
         external_roots,
+        mergeable_external_roots,
         extra_roots,
         reserved_sets,
         ..
@@ -112,6 +115,11 @@ pub(super) fn intern_symbols(
     for &root in external_roots.iter() {
         intern_root(pool, root, None, &name_of_symbol, diagnostics, &mut stack)
             .map_err(|sid| InternSymbolsError::UndefinedExternal(pool.resolve(sid).into()))?;
+    }
+    for &root in mergeable_external_roots.iter() {
+        intern_root(pool, root, None, &name_of_symbol, diagnostics, &mut stack).map_err(|sid| {
+            InternSymbolsError::UndefinedMergeableExternal(pool.resolve(sid).into())
+        })?;
     }
     for &root in extra_roots.iter() {
         intern_root(pool, root, None, &name_of_symbol, diagnostics, &mut stack)

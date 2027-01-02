@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::{
-    Diagnostic,
+    Diagnostic, RedundantMergeableExternalReason,
     grammars::{ExternalToken, InputGrammar, LexicalGrammar, VariableType},
     prepare_grammar::{
         LexicalToken,
@@ -30,6 +30,10 @@ Tree-sitter does not support syntactic rules that contain an empty string."
     ExternalTokenNonTerminal(Box<str>),
     #[error("Non-symbol rules cannot be used as external tokens")]
     NonSymbolExternalToken,
+    #[error("Non-symbol rules cannot be used in `mergeable_externals`")]
+    NonSymbolMergeableExternal,
+    #[error("Rule '{0}' in `mergeable_externals` is not listed in `externals`")]
+    NonExternalMergeableExternal(Box<str>),
     #[error(transparent)]
     WordToken(NonTerminalWordTokenError),
     #[error("Reserved word '{0}' must be a token")]
@@ -326,6 +330,7 @@ impl PendingTokenExtraction<'_> {
 pub(super) fn extract_tokens<'g>(
     g: &'g mut InputGrammar,
     interned: &InternedGrammarMeta,
+    diagnostics: &mut Vec<Diagnostic>,
 ) -> ExtractTokensResult<PendingTokenExtraction<'g>> {
     let mut extractor = TokenExtractor::default();
     let mut stack = Vec::new();
@@ -465,17 +470,76 @@ pub(super) fn extract_tokens<'g>(
                     name,
                     kind,
                     corresponding_internal_token: None,
+                    mergeable: false,
                 }
             }
             SymbolView::Terminal(index) => ExternalToken {
                 name: extractor.lexical[usize::from(index)].name,
                 kind,
                 corresponding_internal_token: Some(s),
+                mergeable: false,
             },
             SymbolView::NonTerminal(_) | SymbolView::End | SymbolView::EndOfNonTerminalExtra => {
                 unreachable!()
             }
         });
+    }
+
+    for &root in &g.mergeable_external_roots {
+        let Some(ext_idx) = g
+            .external_roots
+            .iter()
+            .position(|&ext_root| g.pool.subtree_eq(ext_root, root))
+        else {
+            match g.pool.node(root) {
+                Rule::Sym(s) => {
+                    let name = match replace_symbol(s).view() {
+                        SymbolView::NonTerminal(index) => {
+                            g.pool.resolve(g.variables[usize::from(index)].name)
+                        }
+                        SymbolView::Terminal(index) => {
+                            g.pool.resolve(extractor.lexical[usize::from(index)].name)
+                        }
+                        // INVARIANT: `intern_symbols` only creates `Symbol::External(i)` from a
+                        // `NamedSymbol` in `external_roots[i]`, which `subtree_eq` above already
+                        // matched. `End` and `EndOfNonTerminalExtra` are never produced by
+                        // `intern_symbols` or `replace_symbol`.
+                        SymbolView::External(_)
+                        | SymbolView::End
+                        | SymbolView::EndOfNonTerminalExtra => unreachable!(),
+                    };
+                    return Err(ExtractTokensError::NonExternalMergeableExternal(
+                        name.into(),
+                    ));
+                }
+                Rule::String(s) | Rule::Pattern(s, _) => {
+                    return Err(ExtractTokensError::NonExternalMergeableExternal(
+                        g.pool.resolve(s).into(),
+                    ));
+                }
+                Rule::Metadata { params, .. } if g.pool.params(params).is_token => {
+                    return Err(ExtractTokensError::NonExternalMergeableExternal(
+                        "token(...)".into(),
+                    ));
+                }
+                // INVARIANT: `intern_symbols` rewrites every `NamedSymbol` in
+                // `mergeable_external_roots` to `Rule::Sym`.
+                Rule::NamedSymbol(_) => unreachable!(),
+                #[rustfmt::skip]
+                Rule::Blank | Rule::Eof | Rule::Seq(_) | Rule::Choice(_)
+                | Rule::Repeat(_) | Rule::Reserved { .. }
+                | Rule::Metadata { .. } =>  return Err(ExtractTokensError::NonSymbolMergeableExternal),
+            }
+        };
+        if external_tokens[ext_idx].mergeable {
+            diagnostics.push(Diagnostic::RedundantMergeableExternal {
+                name: g.pool.resolve(external_tokens[ext_idx].name).into(),
+                reason: RedundantMergeableExternalReason::Duplicate,
+                source: None,
+            });
+        } else {
+            external_tokens[ext_idx].mergeable = true;
+        }
     }
 
     let word = interned.word.map(replace_symbol);
@@ -832,18 +896,21 @@ mod test {
                     name: external_0,
                     kind: VariableType::Named,
                     corresponding_internal_token: None,
+                    mergeable: false,
                 },
                 // "a" is also extracted internally (terminal 0), so it links to it
                 ExternalToken {
                     name: a,
                     kind: VariableType::Anonymous,
                     corresponding_internal_token: Some(Symbol::terminal(0)),
+                    mergeable: false,
                 },
                 // rule_2 shadowed a variable that got absorbed to terminal 2
                 ExternalToken {
                     name: rule_2,
                     kind: VariableType::Named,
                     corresponding_internal_token: Some(Symbol::terminal(2)),
+                    mergeable: false,
                 },
             ]
         );
@@ -1001,7 +1068,7 @@ mod test {
 
     fn extract_pending(g: &mut InputGrammar) -> ExtractTokensResult<PendingTokenExtraction<'_>> {
         let meta = intern_symbols(g, &mut Vec::new()).unwrap();
-        extract_tokens(g, &meta)
+        extract_tokens(g, &meta, &mut Vec::new())
     }
 
     fn extract(

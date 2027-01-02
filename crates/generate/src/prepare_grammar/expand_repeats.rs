@@ -154,8 +154,7 @@ impl ZeroWidth {
     /// that reaches itself reads back  "matches nothing", so flags are only set by
     /// a path that truly matches zero width.
     fn new(pool: &RulePool, variables: &[Variable], lexical_grammar: &LexicalGrammar) -> Self {
-        let mut empty_tokens = BitVec::new();
-        empty_tokens.resize(lexical_grammar.variables.len(), false);
+        let mut empty_tokens = BitVec::with_capacity(lexical_grammar.variables.len());
         let mut reached = Vec::new();
         for i in 0..lexical_grammar.variables.len() {
             if lexical_grammar.token_matches_empty(i, &mut reached) {
@@ -343,22 +342,13 @@ fn wrap_in_binary_tree(pool: &mut RulePool, symbol: Symbol, inner: RuleId) -> Ru
     let s2 = pool.push_node(Rule::from(symbol));
     let range = pool.push_children(&[s1, s2]);
     let seq = pool.push_node(Rule::Seq(range));
-    let mut elements = vec![seq];
-    let mut stack = vec![inner];
-    while let Some(id) = stack.pop() {
-        if let Rule::Choice(range) = pool.node(id) {
-            let base = stack.len();
-            stack.extend_from_slice(pool.child_slice(range));
-            stack[base..].reverse();
-        } else if !elements.iter().any(|&e| pool.subtree_eq(e, id)) {
-            elements.push(id);
-        }
-    }
-    if elements.len() == 1 {
-        elements[0]
+    let choice = pool.choice(&[seq, inner]);
+    if let Rule::Choice(range) = pool.node(choice)
+        && range.len == 1
+    {
+        pool.child_slice(range)[0]
     } else {
-        let range = pool.push_children(&elements);
-        pool.push_node(Rule::Choice(range))
+        choice
     }
 }
 

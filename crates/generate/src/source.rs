@@ -85,7 +85,8 @@ mod native {
     use super::{SourceLocation, SourceSnippet};
     use crate::{
         Diagnostic, GenerateError, NullCharacterLocation, NullCharacterSource, ParseGrammarError,
-        ParseTableBuilderError, PrepareGrammarError, VariableInfoError,
+        ParseTableBuilderError, PrepareGrammarError, RedundantMergeableExternalReason,
+        VariableInfoError,
         parse_grammar::{PrecedenceValueJSON, RuleJSON},
         prepare_grammar::{
             ExpandRepeatsError, ExpandRuleError, ExpandTokensError, ExtractTokensError,
@@ -194,6 +195,8 @@ mod native {
         #[serde(default)]
         externals: Vec<SourceNode>,
         #[serde(default)]
+        mergeable_externals: Vec<SourceNode>,
+        #[serde(default)]
         reserved: FxHashMap<Box<str>, Vec<SourceNode>>,
         #[serde(default)]
         precedences: Vec<Vec<SourceNode>>,
@@ -234,6 +237,8 @@ mod native {
         conflicts: Vec<Vec<String>>,
         #[serde(default)]
         externals: Vec<RuleJSON>,
+        #[serde(default)]
+        mergeable_externals: Vec<RuleJSON>,
         #[serde(default)]
         extras: Vec<RuleJSON>,
         #[serde(default)]
@@ -599,6 +604,17 @@ mod native {
             )
             .map(|(_, l)| l)
             .or(root),
+            ParseGrammarError::UnexpectedRuleInMergeableExternal(symbol) => find_in_list(
+                &grammar.mergeable_externals,
+                &tree.mergeable_externals,
+                root,
+                &empty,
+                &|r, in_token| {
+                    in_token && matches!(r, RuleJSON::SYMBOL { name } if name == symbol.as_ref())
+                },
+            )
+            .map(|(_, l)| l)
+            .or(root),
             ParseGrammarError::UnexpectedRuleInReserved {
                 symbol,
                 reserved_word_set,
@@ -673,6 +689,7 @@ mod native {
                 InternSymbolsError::UndefinedExternal(symbol) => {
                     find_symbol_in_list(&grammar.externals, &tree.externals, root, symbol).or(root)
                 }
+                InternSymbolsError::UndefinedMergeableExternal(symbol) => find_symbol_in_list(&grammar.mergeable_externals, &tree.mergeable_externals, root, symbol).or(root),
                 InternSymbolsError::UndefinedReservedWord {
                     symbol,
                     reserved_word_set,
@@ -724,6 +741,41 @@ mod native {
                     root,
                     &empty,
                     &|r, _| !matches!(r, RuleJSON::SYMBOL { .. }),
+                )
+                .map(|(_, l)| l)
+                .or(root),
+                ExtractTokensError::NonSymbolMergeableExternal => find_in_list(
+                    &grammar.mergeable_externals,
+                    &tree.mergeable_externals,
+                    root,
+                    &empty,
+                    &|r, _| {
+                        !matches!(
+                            r,
+                            RuleJSON::SYMBOL { .. }
+                                | RuleJSON::STRING { .. }
+                                | RuleJSON::PATTERN { .. }
+                                | RuleJSON::TOKEN { .. }
+                                | RuleJSON::IMMEDIATE_TOKEN { .. }
+                        )
+                    },
+                )
+                .map(|(_, l)| l)
+                .or(root),
+                ExtractTokensError::NonExternalMergeableExternal(name) => find_in_list(
+                    &grammar.mergeable_externals,
+                    &tree.mergeable_externals,
+                    root,
+                    &empty,
+                    &|r, _| match r {
+                        RuleJSON::SYMBOL { name: n }
+                        | RuleJSON::STRING { value: n }
+                        | RuleJSON::PATTERN { value: n, .. } => n == name.as_ref(),
+                        RuleJSON::TOKEN { .. } | RuleJSON::IMMEDIATE_TOKEN { .. } => {
+                            name.as_ref() == "token(...)"
+                        }
+                        _ => false,
+                    },
                 )
                 .map(|(_, l)| l)
                 .or(root),
@@ -867,6 +919,15 @@ mod native {
                             find_in_list(&grammar.externals, &tree.externals, root, claimed, &pred)
                         })
                         .or_else(|| {
+                            find_in_list(
+                                &grammar.mergeable_externals,
+                                &tree.mergeable_externals,
+                                root,
+                                claimed,
+                                &pred,
+                            )
+                        })
+                        .or_else(|| {
                             grammar.reserved.iter().find_map(|(k, set)| {
                                 let srcs =
                                     tree.reserved.get(k.as_str()).map_or(&[][..], Vec::as_slice);
@@ -935,7 +996,35 @@ mod native {
                         .map(|(id, l)| (Some(id), l)),
                 }
             }
-            Diagnostic::UnnecessaryConflicts(_) => None,
+            Diagnostic::RedundantMergeableExternal { name, reason, .. } => {
+                let mut seen_first = false;
+                for (i, rule) in grammar.mergeable_externals.iter().enumerate() {
+                    let matches = match rule {
+                        RuleJSON::SYMBOL { name: n }
+                        | RuleJSON::STRING { value: n }
+                        | RuleJSON::PATTERN { value: n, .. } => n == name.as_ref(),
+                        _ => false,
+                    };
+                    if !matches {
+                        continue;
+                    }
+                    if *reason == RedundantMergeableExternalReason::Duplicate && !seen_first {
+                        seen_first = true;
+                        continue;
+                    }
+                    let id = std::ptr::from_ref(rule) as usize;
+                    if !claimed.contains(&id) {
+                        let loc = tree
+                            .mergeable_externals
+                            .get(i)
+                            .and_then(|s| s.loc.as_ref())
+                            .or(root);
+                        return loc.map(|l| (Some(id), l));
+                    }
+                }
+                root.map(|l| (None, l))
+            }
+            Diagnostic::UnnecessaryConflicts(_) | Diagnostic::AllExternalsValidAfterMerge => None,
         }
     }
 
